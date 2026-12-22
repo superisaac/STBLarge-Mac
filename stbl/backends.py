@@ -87,8 +87,7 @@ def metal(sysctl=None):
 
 
 def _metal_doctor(d):
-    # Full macOS doctor checks are Phase 1 step 1.2 (docs/metal.md). This stub is replaced then.
-    pass
+    d.metal()
 
 
 BACKENDS = [

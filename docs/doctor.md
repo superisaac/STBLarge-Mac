@@ -14,7 +14,7 @@ A repo id is looked for only where it already is on this machine, as `stblarge r
 
 It changes nothing on the machine. It writes no file, changes no setting, needs no root, and uses no network. To look, it reads files under `/proc` and the state directory, opens and closes one io_uring and one `O_DIRECT` descriptor, loads the engine library that `stblarge run` would use and the driver's `libcuda`, and runs `nvidia-smi`. The read speed comes from the engine's own calibration file. The doctor does not measure the drive.
 
-It checks Linux machines only, because the engine reads weights through io_uring, a Linux interface. On another system it says so and exits with status 2.
+On Linux it checks the io_uring and NVIDIA driver details. On macOS (Apple Silicon) it checks the macOS version, the chip, the available RAM, the page size, the Metal toolchain, and whether the checkpoint opens with `F_NOCACHE`. On another system it says so and exits with status 2.
 
 ## The checks
 
@@ -36,6 +36,20 @@ Each line is `ok`, `note` (a fact to know), `warn` (the engine runs, with the fa
 | read speed | `calib.json` in the state directory (`STBL_STATE_DIR`, default `~/.cache/stblarge`): the drive speed the engine measured on this host | note when not measured yet. The first load measures it. |
 
 The thresholds come from the engine's source and the model's files, not from one machine. Where a number cannot be derived, such as the drive's speed or the memory a model needs, the doctor reports it without a verdict.
+
+## macOS checks
+
+On macOS (Apple Silicon, Metal backend) the Linux-specific checks are replaced:
+
+| Check | What it looks at | When it is not met |
+|---|---|---|
+| macOS | The macOS version and chip from `sysctl machdep.cpu.brand_string` | note when below macOS 13 (Ventura). |
+| RAM | Total from `sysctl hw.memsize`; available (free + inactive) from `vm_stat` | FAIL when less than the engine's headroom is available. |
+| page size | The kernel's page size (16 KiB on Apple Silicon) | FAIL only with `STBL_UPLOAD_STAGE=0` (same threshold as Linux). |
+| Metal toolchain | `xcrun metal --version` | FAIL. The fix is `xcode-select --install` or Xcode from the App Store. |
+| F_NOCACHE reads | The first checkpoint shard opens with `F_NOCACHE` (bypass the page cache on reads) | warn. Expert reads go through the page cache. Keep the checkpoint on a local APFS or HFS+ volume. |
+
+The `io_uring`, `locked memory`, `GPU`, `memory` and `direct reads` checks are Linux-only and do not appear on macOS.
 
 ## Exit status
 

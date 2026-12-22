@@ -58,11 +58,17 @@ class Fake(doctor.Host):
                 os.makedirs(os.path.dirname(os.path.join(root, p)), exist_ok=True)
                 with open(os.path.join(root, p), "w") as f:
                     f.write(text)
+        # macOS (Metal) stand-in defaults; changed via kw as the CUDA defaults are
+        mac_memsize = 32 * 2**30   # 32 GiB (M2 Max)
+        mac_avail   = 10 * 2**30   # 10 GiB free + inactive
+        xcrun_metal = "Apple metal version 32000.360.0 (metalfe-32000.360.0)"
         self.a = {"sys": ("Linux", "6.17.0-test", "aarch64"), "page": 4096, "memlock": (-1, -1), "uring": 0,
                   "smi": [("NVIDIA GB10", "12.1", "580.178.04")], "cudav": 13000, "lib_error": None, "odirect": 0,
                   "py": (3, 12, 3), "pkgs": {"tokenizers": "0.22.2", "numpy": "2.5.3", "huggingface_hub": "0.36.2", "torch": "2.15.0",
                                              "transformers": "4.57.6", "sympy": "1.14.0", "safetensors": "0.8.0", "pillow": "12.3.0"},
-                  "host": "spark-test", "user": "someone", **kw}
+                  "host": "spark-test", "user": "someone",
+                  "mac_memsize": mac_memsize, "mac_avail": mac_avail, "xcrun_metal": xcrun_metal, "f_nocache": 0,
+                  **kw}
 
     def system(self): return self.a["sys"]
     def hostname(self): return self.a["host"]
@@ -70,7 +76,10 @@ class Fake(doctor.Host):
     def memlock(self): return self.a["memlock"]
     def uring(self): return self.a["uring"]
     def smi(self): return self.a["smi"]
-    def probe(self, b): return doctor.backends.nvidia(self.a["smi"])
+    def probe(self, b):
+        if b["name"] == "metal":
+            return (True, "Apple M2 Max") if self.a["sys"][0] == "Darwin" else (False, "not macOS")
+        return doctor.backends.nvidia(self.a["smi"])
     def cuda_driver(self): return self.a["cudav"]
     def lib_error(self, lib): return self.a["lib_error"]
     def o_direct(self, path): return self.a["odirect"]
@@ -78,6 +87,10 @@ class Fake(doctor.Host):
     def python(self): return self.a["py"]
     def user(self): return self.a["user"]
     def group(self, gid): return "iouring"
+    def metal_memsize(self): return self.a["mac_memsize"]
+    def metal_avail_bytes(self): return self.a["mac_avail"]
+    def xcrun_metal_ver(self): return self.a["xcrun_metal"]
+    def f_nocache_open(self, path): return self.a["f_nocache"]
 
 
 def run(host, *argv):
@@ -263,11 +276,17 @@ calib(h, "spark-test")
 c, r, _ = rows(h)
 check("STBL_CALIB=0: note", r["read speed"]["status"] == "note" and "STBL_CALIB=0" in r["read speed"]["now"], r["read speed"])
 
-c, text = run(Fake("mac", sys=("Darwin", "25.6.0", "arm64")))
-check("not Linux: exit 2, says what it runs on", c == 2 and "runs on Linux" in text and "nothing was checked" in text, text)
+h = Fake("mac", sys=("Darwin", "25.6.0", "arm64"), built=False)
+open(os.path.join(h.where, "libstbl-metal.dylib"), "wb").close()
+c, r, _ = rows(h)
+check("macOS (Darwin): Metal backend runs the macOS checks, no io_uring or /proc lines",
+      c == 0 and "macOS" in r and "RAM" in r and "Metal toolchain" in r
+      and "io_uring" not in r and "memory" not in r, (c, sorted(r)))
 c, text = run(doctor.Host())
-check(f"this machine ({os.uname().sysname}): " + ("not Linux, exit 2" if os.uname().sysname != "Linux" else "runs"),
-      c == 2 if os.uname().sysname != "Linux" else c in (0, 1, 2), text)
+_sysname = os.uname().sysname
+_known = _sysname in ("Linux", "Darwin")  # backends.BACKENDS covers both now
+check(f"this machine ({_sysname}): " + ("runs (Linux or macOS)" if _known else "exit 2 (no backend for this system)"),
+      c in (0, 1, 2) if _known else c == 2, text)
 
 # ---- a model's files
 ds = checkpoint("DeepSeek-V4.1-Flash-1214", "deepseek_v41", ["encoding/encoding.py"])

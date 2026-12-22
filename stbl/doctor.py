@@ -1,7 +1,8 @@
 """stblarge doctor: what this machine (and, given MODEL, a model's files) has of what the engine needs. Read-only: it reads
 files under /proc, /sys and the state directory, opens and closes one io_uring and one O_DIRECT descriptor, loads the engine
 library and the driver's libcuda, and runs nvidia-smi; it writes nothing, needs no root and uses no network. A check that is
-not met prints the command that fixes it, for the user to run.
+not met prints the command that fixes it, for the user to run. On macOS it reads sysctl and vm_stat, opens one F_NOCACHE
+descriptor, and runs xcrun metal --version.
 
   stblarge doctor [MODEL] [--json]
 
@@ -150,6 +151,59 @@ class Host:
         except (ImportError, KeyError):
             return str(gid)
 
+    # ---- macOS-only helpers (called only from Doctor.metal / Doctor.f_nocache) ----
+
+    def metal_memsize(self):
+        """Total RAM in bytes from sysctl hw.memsize, or None."""
+        import subprocess
+        try:
+            r = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5)
+            return int(r.stdout.strip()) if r.returncode == 0 else None
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+
+    def metal_avail_bytes(self):
+        """Available (free + inactive) RAM in bytes from vm_stat, or None."""
+        import subprocess
+        try:
+            r = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5)
+            pages = {}
+            for ln in r.stdout.splitlines():
+                m = re.match(r"Pages\s+(\w+):\s+([\d]+)", ln)
+                if m:
+                    pages[m[1]] = int(m[2])
+            ps = self.page_size()
+            return (pages.get("free", 0) + pages.get("inactive", 0)) * ps
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+
+    def xcrun_metal_ver(self):
+        """The Metal compiler version string from xcrun, or an error string."""
+        import subprocess
+        try:
+            r = subprocess.run(["xcrun", "metal", "--version"], capture_output=True, text=True, timeout=10)
+            out = (r.stdout + r.stderr).strip()
+            first = out.splitlines()[0] if out else "no output"
+            return first if r.returncode == 0 else f"xcrun metal exited {r.returncode}: {first}"
+        except FileNotFoundError:
+            return "xcrun not found (Xcode command-line tools not installed)"
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"xcrun: {type(e).__name__}: {e}"
+
+    def f_nocache_open(self, path):
+        """0 when path opens and F_NOCACHE sets (closed at once), else its errno."""
+        F_NOCACHE = 48  # sys/fcntl.h on macOS; Darwin-specific
+        try:
+            import fcntl as _fcntl
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                _fcntl.fcntl(fd, F_NOCACHE, 1)
+            finally:
+                os.close(fd)
+            return 0
+        except OSError as e:
+            return e.errno
+
 
 class Doctor:
     def __init__(self, host):
@@ -268,6 +322,64 @@ class Doctor:
                             "a driver of CUDA " + tk.split(".")[0] + " or later, or build with the toolkit of the driver's CUDA version "
                             "(make -C stbl CUDA_HOME=DIR)", "stbl/run.py:73-74: the library needs the CUDA runtime it was built against")
         self.add("ok", "GPU", now + (f"; CUDA toolkit {tk} in {home}" if tk else ""))
+
+    def metal(self):
+        """macOS (Metal backend) machine checks: the macOS version and chip, the available RAM, the page size, and the
+        Metal toolchain. Called from backends._metal_doctor, which is the Metal row's doctor (Phase 1 step 1.2)."""
+        sysname, rel, mach = self.h.system()
+        chip = None
+        try:
+            import subprocess
+            r = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=5)
+            chip = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        mac_ver = platform.mac_ver()[0]  # e.g. "14.3.1" or "26.6.2"
+        try:
+            mac_major = int(mac_ver.split(".")[0])
+        except (ValueError, IndexError):
+            mac_major = 0
+        chip_line = chip or mach
+        now = f"macOS {mac_ver}, {chip_line}"
+        if mac_major and mac_major < 13:
+            self.add("note", "macOS", now + ": macOS 13 (Ventura) or later is recommended for Metal")
+        else:
+            self.add("ok", "macOS", now)
+
+        total = self.h.metal_memsize()
+        avail = self.h.metal_avail_bytes()
+        if total is None:
+            self.add("note", "RAM", "sysctl hw.memsize did not answer")
+        else:
+            head = (TURBO_BASE_GIB + CTX * HOST_PER_POS / 2**30) * 2**30
+            now_ram = f"{gib(total)} total"
+            if avail is not None:
+                now_ram += f", {gib(avail)} available (free + inactive; Metal's working set takes the rest)"
+            if avail is not None and avail <= head:
+                self.add("FAIL", "RAM", now_ram + f": less than {gib(head)} available", "stop programs that hold memory",
+                         "stbl/core/engine_types.h:44, stbl/run.py:33-38")
+            else:
+                self.add("ok", "RAM", now_ram)
+
+        self.pages()
+
+        ver = self.h.xcrun_metal_ver()
+        if ver.startswith("xcrun") or ver.startswith("metal:"):
+            self.add("FAIL", "Metal toolchain", ver, "xcode-select --install  (or install Xcode from the App Store)",
+                     "stbl/Makefile: the Metal backend needs xcrun metal (Xcode command-line tools)")
+        else:
+            self.add("ok", "Metal toolchain", ver)
+
+    def f_nocache(self, path, shards):
+        """The checkpoint opens with F_NOCACHE (the macOS equivalent of O_DIRECT on Linux)."""
+        p = os.path.join(path, shards[0])
+        e = self.h.f_nocache_open(p)
+        if e:
+            return self.add("warn", "F_NOCACHE reads", f"{p} does not open with F_NOCACHE ({os.strerror(e)}): expert reads "
+                            "go through the page cache",
+                            "keep the checkpoint on a local APFS or HFS+ volume",
+                            "stbl/metal/reader.cpp (Phase 1 step 1.3): pread + F_NOCACHE")
+        self.add("ok", "F_NOCACHE reads", "the checkpoint opens with F_NOCACHE")
 
     def engine(self, model=None):
         """The picked backend's GPU line and machine checks (its row's doctor; none picked: those of the backends whose device
@@ -474,7 +586,9 @@ class Doctor:
                 if any(s.get("copy") == ".entx64" and s.get("done") and os.path.isfile(os.path.join(ckpt + s["copy"], s["done"])) for s in steps):
                     gh = self.h.env.get("STBL_GDEC_HOLD")
                     extra = max(1, atoi(gh) if gh else 32)
-        linux = self.h.system()[0] == "Linux"  # (io_uring, the locked memory, the page size, /proc: the Linux engines')
+        sysname = self.h.system()[0]
+        linux = sysname == "Linux"   # io_uring, locked memory, page size, /proc: Linux engines
+        darwin = sysname == "Darwin"  # F_NOCACHE, Metal toolchain, vm_stat: Metal engine
         if linux:
             self.uring()
             self.memlock(extra)
@@ -490,6 +604,8 @@ class Doctor:
             self.copies(path, t, v)
             if linux:
                 self.direct(path, shards)
+            elif darwin:
+                self.f_nocache(path, shards)
             try:
                 d = os.stat(os.path.join(path, shards[0])).st_dev
                 drive = f"{os.major(d)}:{os.minor(d)}"
