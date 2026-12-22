@@ -1,0 +1,644 @@
+<!-- docs/metal.md is this page in English: change them together. -->
+# macOS 上的 Metal：计划
+
+STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Metal 在 Apple 芯片的 Mac 上运行的计划。**这只是计划，其中没有任何东西已经实现。** STBLarge 今天不能在 macOS 上运行：在 Mac 上，`stblarge doctor` 会说引擎运行在 Linux 上，什么也不检查，并以状态 2 退出。
+
+[第 3 节](#3-实测结果)是在一台 Mac 上测得的，每一行都写明了是怎么测的。其余各节都是计划、提议或待决的问题，并且都会注明是哪一种。一个阶段完成后，它那一节会改写成实际检查过的内容，这个文件也就变成 macOS 移植的文档。README 把“AMD 与 macOS 端的适配，社区在做”列为进行中；本文是 macOS 这一半的提案。
+
+| 阶段 | 内容 | 规模 | 状态 |
+|---|---|---|---|
+| 0 | 用测量把待决的问题定下来 | M | 第 3 节的测量是起点。阶段 0 里列出的预研还没做。 |
+| 1 | 不带 GPU 的 Mac 主机端：构建、`doctor`、读盘模块、内存估算 | M | 未开始 |
+| 2 | Metal 上的 CUDA runtime（shim） | M | 未开始 |
+| 3 | NemoChonk 的解码与预填，结果正确 | L | 未开始 |
+| 4 | Mac 上的 `run` 与 `serve` | M | 未开始 |
+| 5 | 速度 | L | 未开始 |
+| 6 | 更多模型 | 每个 L | 未开始 |
+
+S、M、L 只用来在各阶段之间比较大小，不是日期。各阶段的步骤，以及哪一步要等哪一步，见第 6 节末尾的[步骤与依赖关系](#步骤与依赖关系)。
+
+## 1. 目标与范围
+
+按 README 的安装步骤装好后，一条 `stblarge run MODEL` 或 `stblarge serve MODEL` 就下载模型并在 Apple 芯片的 Mac 上跑起来，和在 DGX Spark 上一样（[CONTRIBUTING](../CONTRIBUTING.md#changes-for-other-hardware)）。`stblarge doctor` 和 `stblarge list` 在那里也能用。
+
+引擎的设计不变。专家留在 SSD 上，流入一块 CPU 与 GPU 共享的内存里的专家缓存，权重保持发布版的精确比特。Apple 芯片和 DGX Spark 一样，两种处理器用同一块内存，设计因此能沿用：一块由 `pread` 填好的 buffer，GPU 不用拷贝就读到了（第 3.4 节）。
+
+**第一个模型是 NemoChonk-Nano-95B-A7B-Preview**（`mistral_large5`），下文称 M1：
+
+- 下载 63 GB，是 README 里最小的（下一个是 106 GB），而且 `stbl/models/mistral_large5/model.json` 没有列任何转换副本：MXFP4 专家按发布时的样子读取。
+- 它的代码在一个目录里：17 个 CUDA 与 C++ 文件，39 个 `__global__` 核函数。
+- 它的主机端代码（`stbl/core/`、`stbl/model.cu` 和它自己的主机端文件）提到了共享的 `stbl/kernels.h` 所声明的 185 个入口里的 50 个，以及 `stbl/models/mistral_large5/kernels.h` 的全部 33 个。这 50 个是上限，因为 `stbl/core/` 为每个模型服务；阶段 0 第 11 项会列出一次运行真正启动的那些。
+- 它的草稿头和图片，在文本能跑之后再做。
+
+**第一版移植包含：** Apple 芯片的 Mac（只测过一款芯片，M2 Max；其他芯片和最低的 macOS 版本由阶段 0 决定）、M1，以及 `run`、`serve`、`doctor`、`list` 这几个命令。
+
+**第一版移植不包含**（在 macOS 上它们仍是“不支持”）：
+
+- Intel Mac，以及任何不是 Apple 的 GPU。
+- 其他模型。
+- 基于 RDMA 的集群模式（`docs/cluster/`）。
+- `STBL_PF_FAST`，经 cuBLAS 的预填（4 个文件里 21 处 cuBLAS 调用）。
+- 检查点的派生副本（`ent`、`f11`、`f12`、`gdec`、`kc10`、`p7` 格式）。M1 不需要。
+- 建立在 CUDA 虚拟内存调用上的功能（`cuMem*`，6 个文件里 63 处调用）。`STBL_DIRECT_SLOT` 是其中之一，默认关闭。
+
+## 2. 本计划遵守的规则
+
+| CONTRIBUTING 里的规则 | 本计划怎么做 |
+|---|---|
+| Same weights（权重不变） | Mac 读发布版的精确比特，在着色器里解码 MXFP4、MXFP8 和 E8M0。第一版移植不为 Metal 重新量化或重新打包。 |
+| Existing kernels stay as they are（已有核函数保持原样） | 不编辑任何 `.cu` 核函数文件。Metal 核函数是它们旁边的新文件。主机端文件里带设备代码的，由 Makefile 的 macOS 分支换成对应的 Metal 文件。用条件编译包住的短钩子是第二选择（阶段 1）。 |
+| Same output（输出不变） | Mac 没法在同一硬件上和 `main` 比。CONTRIBUTING 规定这时附上什么：只附本分支的原始数据。本计划自己加了两项检查：Metal 能不能给出与 CUDA 相同的比特（阶段 0 第 4 项），以及与技术报告第 5.6 节所述的官方实现做对比（第 7 节）。 |
+| Not slower, same measurement（不更慢，测法不变） | CUDA 构建必须不变：维护者会把构建出的库与 `main` 的逐函数对比，`scripts/cmp_build.sh` 就是干这个的脚本。macOS 上的速度检查需要一个不用 root 的冷启动协议（第 9 节问题 2）。 |
+| No machine-specific numbers, nothing needs root（不写死与机器相关的数，不需要 root） | 缓存大小来自引擎载入时的测量。调过的常数要写明是在哪台 Mac 上调的。不改 `iogpu.wired_limit_mb`（设置 sysctl 要 root）。 |
+| Model-specific code stays with its model（模型专有代码跟着模型走） | M1 的 Metal 核函数放在 `stbl/models/mistral_large5/`，共享的放在 `stbl/metal/`。 |
+| No renames（不改名） | C 入口、选项、环境变量和日志行的名字都不变。库仍叫 `libstbl.so`；`ctypes` 加载过一个同名的 Mach-O dylib（第 3.7 节）。 |
+| New dependencies（新依赖） | Python 侧没有。构建需要 Xcode 的 Metal 工具链（第 9 节问题 4）。 |
+| Clear errors（报错要清楚） | macOS 版 `doctor` 指出缺什么：Xcode、Metal 工具链、3.12 或更新的 Python。 |
+| Documentation says only what was checked（文档只写检查过的） | 凡是计划，本文都写明是“计划”。 |
+
+## 3. 实测结果
+
+第 3 节的全部数据都在一台机器上测得：Apple M2 Max（12 个 CPU 核）、32 GiB 内存、macOS 26.6.2、16 KiB 的页、机器自带的 SSD、Xcode 27.2 及其 Metal 工具链（`xcrun metal --version` 输出 Apple metal version 32023.922）、Apple clang 21.0.0，以及 Homebrew 装的 Python 3.14.6。用来识别这样一台 Mac 的命令：
+
+```sh
+sw_vers
+sysctl -n machdep.cpu.brand_string
+sysctl -n hw.memsize
+sysctl -n hw.pagesize
+xcrun --find metal
+xcrun metal --version
+```
+
+**没有跑过任何模型。** 这些是编译检查和微基准。探测程序都是用完即弃的，不在仓库里。每一行都写明数字是怎么测的，以便重测；阶段 0 会把设计所依赖的那几项变成留在仓库里的测试。
+
+### 3.1 这台 Mac 与 DGX Spark
+
+| | DGX Spark（技术报告第 2.1 节） | 这台 Mac（为本计划实测） |
+|---|---|---|
+| 内存 | 121.7 GiB，CPU 与 GPU 共享 | 32 GiB，共享。Metal 的 `recommendedMaxWorkingSetSize` 为 24.96 GiB。 |
+| SSD，读 2 MiB 的块 | 11.35 GiB/s：io_uring、`O_DIRECT`、16 个读在途，读 DeepSeek-V4.1-Flash-1017 最大的那个文件 | 6.2 GiB/s：带 `F_NOCACHE` 的 `pread`，4 到 32 个读在途，在一个 48 GiB 文件里随机偏移读（是内存的 1.5 倍，页缓存装不下），每档设置测 4 秒 |
+| GPU 读内存 | 222.0 GiB/s：三块 2 GiB buffer 里的最好值（厂商标称 273 GB/s） | 344 GiB/s：一个对 4 GiB 共享 buffer 求和的核函数，6 次里最好的，按 GPU 时间戳（Apple 给 M2 Max 标的是 400 GB/s） |
+
+所以这台 Mac 读 SSD 的速度约为 Spark 的 55%，读内存约为 155%。被 SSD 限制的引擎，在这里被限得更厉害。只测了这台 Mac 的 SSD 和 GPU。
+
+### 3.2 Metal 报告了什么
+
+| 属性 | 值 |
+|---|---|
+| 内存 | 统一内存。`recommendedMaxWorkingSetSize` 24.96 GiB。 |
+| 单个 buffer 的上限（`maxBufferLength`） | 18.72 GiB |
+| Threadgroup 内存（`maxThreadgroupMemoryLength`） | 32,768 字节 |
+| 每个 threadgroup 的线程数 | 最多 1024 |
+| SIMD-group 宽度（`threadExecutionWidth`） | 32 |
+| GPU family | apple7、apple8、metal3、metal4。没有 apple9。 |
+| `sysctl iogpu.wired_limit_mb` | 0（默认值） |
+
+### 3.3 着色器语言接受了什么
+
+每一项都是一个小核函数，在这台 Mac 上于运行时编译（`makeLibrary(source:)`）。某一行写“已运行”时，表示这个核函数还运行过，并且得到了预期的结果。
+
+| 项 | 结果 |
+|---|---|
+| 离线构建：`xcrun -sdk macosx metal -std=metal3.1 -c kernel.metal -o kernel.air`，再 `xcrun -sdk macosx metallib kernel.air -o kernel.metallib` | 两条命令都按原样运行，并生成了库。 |
+| `bfloat` 的加载、转换与存储（Metal Shading Language 3.1） | 已编译 |
+| 8 乘 8 的 `simdgroup_matrix`，元素类型为 `half`、`float`、`bfloat` | 已编译 |
+| `atomic<float>` 的 `fetch_add`；32 位 `atomic_fetch_max` | 已编译 |
+| `simd_shuffle_xor`、`simd_shuffle_down`、`simd_broadcast`、`simd_ballot`、`simd_sum`、前缀和 | 已编译 |
+| `fma`、`precise::exp`、`precise::tanh`、`precise::log`、`precise::sin`、`rsqrt` | 已编译 |
+| `popcount`、`clz`、`ctz`、`reverse_bits`、`mulhi`、`extract_bits`；`half`；模板化的核函数；32,768 字节的 threadgroup 数组 | 已编译 |
+| `#pragma METAL fp contract(off)`；`#pragma METAL fp math_mode(safe)`（语言 3.2）；`MTLCompileOptions.mathMode = .safe` 加 precise 函数 | 已编译 |
+| 语言 4.0，带 `metal_tensor` 和 `MetalPerformancePrimitives` 头文件 | 只编译了 |
+| 一个核函数，通过一张 64 位值的表读数据，这些值取自 `MTLBuffer.gpuAddress`，用 `reinterpret_cast<device const float*>(ulong)` 转成指针 | 已运行，对这些 buffer 调用了 `useResource` |
+| 对 `atomic_ulong` 的 64 位 `atomic_fetch_max_explicit` | **编译不通过。** CUDA 源码里的 64 位原子操作只有对计数器的 `atomicAdd`（例如自检核函数的不一致计数）；64 位加没有试。 |
+
+### 3.4 搬运权重：SSD、CPU 与 GPU
+
+| 测了什么 | 结果 |
+|---|---|
+| 带 `F_NOCACHE` 的 `pread`，在那个 48 GiB 文件里随机偏移读 2 MiB | 2 个读在途：3.91 GiB/s。4、8、16、32 个读在途：6.19 到 6.22 GiB/s。 |
+| `MTLIOCommandQueue` 读进一块共享 buffer，同一个文件 | 7.3 到 8.9 GiB/s，**但它经过页缓存**：它跑完之后，对同一个文件的 `pread` 读到 8.0 GiB/s，而不是 6.2。它不能替代 `O_DIRECT`，本计划不用它。 |
+| 用 `pread` 把 2 MiB 的块直接读进一块 1 GiB、用 `makeBuffer(bytesNoCopy:)` 包起来的匿名 `mmap` 区域 | CPU 算出的这些字节的校验和与 GPU 算出的相等。GPU 读到的就是 `pread` 写进去的，没有拷贝。 |
+| 16 个 `pread` 读线程以 6.17 GiB/s 读一个冷的 48 GiB 文件，同时 GPU 核函数在流式读内存 | GPU 核函数：中位数 330 GiB/s，最好 336。比单独跑的 344 GiB/s 低约 4%。 |
+
+### 3.5 CPU 与 GPU 之间的往返
+
+| 测了什么 | 结果 |
+|---|---|
+| 等一个很小的核函数，`waitUntilCompleted` | 中位数 138.6 µs（第 10 到第 90 百分位：110.9 到 214.9） |
+| 同上，在 command buffer 的 `status` 上自旋 | 132.9 µs（119.2 到 158.4） |
+| 同上，用 completion handler 加信号量 | 149.8 µs（120.3 到 211.0） |
+| 同上，GPU 对一个 `MTLSharedEvent` 发信号，CPU 对它自旋 | 121.7 µs（99.0 到 146.7） |
+| 一个 command buffer 里 1、25、100 个相互依赖的小核函数，再自旋 | 133、212、449 µs |
+| 同一个串行 compute encoder 里相互依赖的 dispatch | 每个占 1.2 到 1.6 µs 的 GPU 时间和 0.10 到 0.17 µs 的 CPU 时间；1000 个共 1.5 到 1.7 ms |
+| 2000 个小 command buffer 依次提交 | 每个 16 到 17 µs，含 CPU 的编码 |
+| 一个核函数存下的值，在同一个 command buffer 里跟在它后面的核函数还在跑时，由 CPU 去读 | 要等那个核函数结束才可见：CPU 在 8112 µs 看到它，那是在一个 8 ms 的核函数之后，command buffer 在 8150 µs 结束。没有测：后面的核函数放在另一个 command buffer 里，或中间夹一个 event 信号。 |
+| 一个核函数对 CPU 之后才写的标志自旋 | 10 次里只有 2 次看到了标志。其余几次一直跑到迭代上限（约 18 秒）。 |
+
+引擎能依赖的是：CPU 与 GPU 之间一次往返花 0.12 到 0.21 ms，一个 command buffer 里的核函数每个花几微秒，而且任何一方都不能在工作进行时轮询对方的内存。CUDA 引擎在主机端等每一层的 router 分数（`stbl/core/moe_sched.cu` 里的 `cudaEventSynchronize(m->route_ev[il & 1])`），并在那里决定专家读哪些。这意味着每层至少一次往返。对一个 40 层的模型，仅这些数字就是每个 token 5 到 8 ms。
+
+### 3.6 一个 4 位解码核函数
+
+一个对 MXFP4 权重（E2M1 编码，每 32 个一个 E8M0 缩放）的 GEMV：1,048,576 行，k = 4096，共 2.125 GiB，每行一个 SIMD-group，fp32 解码加 FMA。它的结果与 double 精度的 CPU 参考相比，相对误差约 2e-7。
+
+| 核函数 | GiB/s |
+|---|---|
+| 访问模式相同的只读核函数（对字节求和） | 356 到 363 |
+| 用查找表解码；用算术解码 | 131.4；131.3 |
+| 每个 lane 有更多互不依赖的工作；所有 load 先发出 | 126.7；123.9 |
+| 每个 SIMD-group 处理 2、4、8 行，共用激活 | 132 到 134 |
+| threadgroup 内存里一张 256 项的表 | 133.1 |
+
+每种变体都只读到 124 到 134 GiB/s，是只读核函数的 34% 到 37%。原因没找到。把解码循环原样移植，只能用到约三分之一的内存带宽。
+
+### 3.7 macOS 上的主机端代码
+
+| 测了什么 | 结果 |
+|---|---|
+| `ent_decode.o`、`img_resize.o`、`gdec_cpu.o`、`entconv`、`entxconv`、`f12conv`、`f12resconv`，用 Makefile 的参数手工构建（包括 `-march=armv8-a+crc`，Makefile 在 arm64 上用它） | 7 个都编译通过，没有改动，没有任何诊断信息。`make` 本身没有运行。 |
+| CONTRIBUTING 里的 20 个仅 CPU 的测试，在一个新建的虚拟环境里（`requirements.txt`、图片相关的包、`jinja2`） | 19 个通过。`test_mistral_images.py` 有一项检查失败：65 张图里有 3 张与官方的 BF16 像素值不逐位相等（55 乘 57、seed 5 的 PNG RGB 图，333 乘 777、seed 7 的，以及 1000 乘 999、seed 8 的；网格相同），用的是 Pillow 12.3.0 和 opencv-python-headless 5.1.0。原因没有查。两个测试需要联网（它们去 Hugging Face 查文件大小），两个需要 `jinja2`。 |
+| `ctypes.CDLL` 加载一个名为 `libstbl.so` 的 dylib | 加载成功，一个探测函数返回了预期的值。链接器对它做了 ad hoc 签名。 |
+| `stblarge doctor` | “this is Darwin; the engine runs on Linux (it reads the checkpoint through io_uring, a Linux interface), so nothing was checked”。退出状态 2。 |
+| `stblarge list` | 运行了，输出“No models here”和它查找过的位置，退出状态 0。这台 Mac 上没有下载过任何模型；有模型时的情形没有试。 |
+| Python | `/usr/bin/python3` 是 3.9.6。`pyproject.toml` 要求 3.12 或更新，所以 macOS 上安装需要另一个 Python（这里测的那个来自 Homebrew）。 |
+| 用一个约 60 行的头文件声明 CUDA 类型后的主机端代码：`model.cu` 及其包含的文件，经 `clang++ -std=c++17 -fsyntax-only -x c++` | 194 个错误。93 个在 `core/pf_fast.cu`（cuBLAS，不在第一版移植里），28 个在 io_uring 读盘模块（阶段 1 替换），26 个在派生存储（`ent_store.cu`、`gdec_store.cu`），8 个在 `models/mistral_large5/prefill.cu`，其余在 `row_table.cu`、`optlib.cu`、`moe_sched.cu`（`cudaEventRecordExternal`）、`calib.cu`、`engine_load.cu` 和另外几个。**只是语法检查：什么都没有构建或运行。** |
+| 这类主机端文件的情况 | 130 个不是核函数文件的 `.cu` 文件里，112 个完全不含设备代码。 |
+
+## 4. 引擎与 CUDA、与 Linux 的耦合
+
+数字取自提交 8d9c3b3，范围是 `stbl/` 下 271 个已跟踪的 `.cu` 和 `.cuh` 文件。所用的模式就是传给 `grep -E` 的那个。
+
+| 构造（模式） | 用法数 / 文件数 | 在 Metal 上 |
+|---|---|---|
+| 核函数（`__global__`） | 476 / 124（`ops/` 里 154 个，`mistral_large5` 里 39 个） | 用 Metal Shading Language 重写。这是工作量的主体。 |
+| Tensor core 指令（`mma.sync` 60 / 33，`ldmatrix` 20 / 4）与 `cp.async`（90 / 17） | 在预填路径里 | 不翻译。Metal 有 `simdgroup_matrix`，没有异步拷贝，所以这些核函数要重新设计（阶段 5）。 |
+| Warp shuffle（`__shfl*_sync`） | 235 / 61 | `simd_shuffle*`、`simd_sum`、`simd_ballot` |
+| 原子操作（`atomicAdd`、`atomicMin`、`atomicMax` 等） | 61 / 30 | Metal 原子操作。64 位的用法是对计数器的 `atomicAdd`；64 位加没有试（第 3.3 节）。 |
+| 显式舍入（`__fadd_rn`、`__fmul_rn`、`__fmaf_rn`、`__fdiv_rn`、`__fsqrt_rn`、`__frcp_rn`） | 1317 / 89 | `fma` 与 precise 函数，配 `fp contract(off)` 和 safe math |
+| Programmatic dependent launch（`cudaGridDependencySynchronize`、`cudaTriggerProgrammaticLaunchCompletion`、`cudaLaunchAttributeProgrammaticStreamSerialization`） | 4 处调用，在 `ops/common.cuh` 和另一个文件里 | 普通的 dispatch。`STBL_PDL=0` 已经能把它关掉。 |
+| CUDA graph（`cudaGraph*`）与 `cuStreamWriteValue32` | 4 / 2 和 8 / 3 | 不用 graph。`STBL_GRAPH=0` 已经是普通启动，而且一次 dispatch 很便宜（第 3.5 节）。 |
+| 动态共享内存（`extern __shared__` 68 / 45，`cudaFuncSetAttribute` 39 / 19） | | 这里测到的上限是每个 threadgroup 32 KiB（阶段 0 第 8 项）。 |
+| Runtime（`cudaMalloc` 129 / 49，`cudaMallocHost` 45 / 24，`cudaMemcpyAsync` 253 / 72，`cudaStreamSynchronize` 122 / 55） | | shim（第 5.3 节） |
+| cuBLAS（21 处调用 / 4 个文件），`cuMem*`（63 / 6） | | 不在第一版移植里 |
+
+与 Linux 的耦合：`stbl/core`、`stbl/ops`、`stbl/model.cu` 和 `stbl/models/mistral_large5` 下，提到 io_uring（22 个文件）、`O_DIRECT`（10）、`/proc/`（8）、`MemAvailable`（8）、`posix_fadvise`（6）、`cpu_set_t`（5）、`MAP_POPULATE`（1）和 `STATX_DIOALIGN`（1）的文件。Python 里有 `doctor.py`（只支持 Linux）、`run.py`（`RLIMIT_MEMLOCK`，以及 `nvcc` 和 `CUDA_HOME` 的提示）、`serve.py`（`/proc/self/status`）和 `scripts/bench_suite.py`（`/proc/uptime`、boot id、`/proc/buddyinfo`）。`vision_mem.py` 已经有不依赖 `/proc` 的后备路径。
+
+有一个事实让这个计划成为可能。recipe 用到的每个核函数，都是 `kernels.h` 里的一个 C 函数，参数是裸指针和一个 stream，例如 `stbl_ml5_mx_gemv(y, W, E, x, rows, k, n, m->st)`。这条线以下是 CUDA；以上是主机端 C++：专家缓存、逐出、预取和调度器。
+
+## 5. 策略
+
+### 5.1 决定
+
+**保留引擎的主机端代码，把 Metal 放到它下面。** 要变的是三层，它们之上的一切不变。
+
+```
+Python：run、serve、doctor、list           doctor、run、serve 里加少量 macOS 分支
+   |  ctypes，stbl/stbl.h
+libstbl.so（同名的 Mach-O dylib）
+   |- 引擎的主机端代码                      不变：stbl/core/*.cu、models/*/recipe.cu、model.cu
+   |      在 macOS 上当 C++ 编译，对着
+   |- Metal 上的 CUDA runtime shim          新增：stbl/metal/
+   |- kernels.h 的核函数入口                新增：同样的 C 函数，用 Metal Shading Language 写
+   |- 读盘模块                              新增：带 F_NOCACHE 的 pread，取代 io_uring
+```
+
+专家缓存、逐出、预取、调度器和加载器都在 `stbl/core/` 里：114 个文件，约 23,400 行。在这些 C 函数之下做移植，这些代码就只保留一份。
+
+### 5.2 备选方案
+
+| 方案 | 为什么不选 |
+|---|---|
+| A. 在引擎里做一层后端接口，CUDA 代码放在接口后面 | 它几乎要改动 `stbl/core/` 的每个文件和每个 recipe：这些正是 `scripts/cmp_build.sh` 要对比的文件，也违反“Existing kernels stay as they are”这条规则。 |
+| B. 另写一个 Metal 引擎 | 缓存、逐出、预取和调度都要再写一遍。两份代码会越走越远。 |
+| C. 在 C 函数之下用 shim 加 Metal 核函数（选这个） | 主机端代码共用。代价是一个 runtime shim 和核函数的重写。 |
+| D. 用 MLX、ggml 或 llama.cpp 作为计算后端 | 它会引入一个很大的依赖，并把算术放进别人的核函数里，于是精确性的论证和技术报告第 5.6 节的对比，说的都是那些核函数。 |
+| E. 用工具翻译 `.cu` 核函数 | 没有试。这些核函数是围绕 Metal 里没有对应物的指令写的（`mma.sync`、`cp.async`、分块缩放的 FP4 和 FP8 MMA），翻译到头来还是重写。 |
+
+### 5.3 各个部分
+
+**macOS 上的主机端代码。** 主机端的 `.cu` 文件按 C++ 编译（`-x c++`），头文件换成 shim 的，它们代替 `cuda_runtime.h`、`cuda.h`、`cuda_bf16.h` 和 `cuda_fp8.h`。shim 不定义设备内建变量和函数（`threadIdx`、`__shfl_sync` 等）：留在主机端文件里的设备代码会编译失败，不会悄悄地在 CPU 上跑起来。M1 的路径上有三个主机端文件含设备代码：`core/leaf.cu`（3 个核函数）、`core/sample.cu`（4 个）和 `models/mistral_large5/prefill.cu`（1 个核函数、2 处启动）。按它们的头部注释，`leaf.cu` 是验证前向里草稿头的次优候选，`sample.cu` 是 `serve.py` 的 Sampler 在 GPU 上做的采样，`prefill.cu` 是逐层预填，所以计划把每个对应文件放在它所服务的功能那里做（阶段 1 第 6 项、阶段 3 和阶段 4）。`core/pf_fast.cu` 和 `models/mistral_large5/prefill_fast.cu`（cuBLAS）不在第一版移植里。
+
+**内存与指针**（提议；阶段 0 第 1 项）。buffer 归 shim 所有。引擎手里的设备指针，是某个 shim 持有的 `MTLBuffer` 的 GPU 地址（`gpuAddress` 加偏移）；核函数把它当 64 位值收下，再转成指针（第 3.3 节：这个跑通了）。锁页主机内存（`cudaMallocHost`）是指向 shim 所有的 buffer 的 CPU 指针；启动核函数时，launcher 用一张区间表把这样的指针换成它的 GPU 地址，因为引擎把 `route_h` 直接传给核函数。`cudaMemcpy` 和 `cudaMemset` 对所属的 buffer 就是 `memcpy` 和 `memset`，或者 blit。专家缓存是用 `makeBuffer(bytesNoCopy:)` 包起来的匿名 `mmap` 内存，分成每块最大 18.72 GiB 的 buffer，读盘模块直接往它的槽里填。引擎里最接近的路径是 `STBL_DIRECT_SLOT`（默认关闭）：那里缓存是映射给两种处理器的主机内存，用 `cuMemCreate` 创建，读进来的数据直接落进它的槽。阶段 1 要查一下，这条路径有多少能在 Mac 上复用，办法是用 `mmap` 分配代替 `cuMemCreate`。
+
+**stream、event 与 graph。** 一个 stream 是一个 command queue，带一个打开着的 command buffer 和一个打开着的串行 compute encoder。`cudaEventRecord` 编码一个对 `MTLSharedEvent` 的 signal。`cudaEventSynchronize` 结束这个 command buffer 并等待：测到最快的等法，是 GPU 发出 event 信号、CPU 自旋（第 3.5 节）。`cudaStreamWaitEvent` 编码一个 wait。`cuStreamWriteValue32` 的调用变成一个单线程核函数。CUDA graph 关闭（`STBL_GRAPH=0`），programmatic dependent launch 也关闭（`STBL_PDL=0`）。
+
+**核函数。** `kernels.h` 里的每个 C 函数得到一个 Metal 核函数（`.metal`）和一个 launcher（Objective-C++，`.mm`：测的这台 Mac 上没有装 metal-cpp，所以这不增加依赖）。launcher 找到这个入口及其模板参数对应的 pipeline，设置参数，在 stream 的 encoder 上 dispatch。模板变成显式的 Metal 实例化，或 function constant。库在离线时构建（`xcrun metal`，再 `metallib`；第 3.3 节），引擎载入时读入。源文件用 `fp contract(off)` 和 safe math 编译，因为 Metal 默认是 fast math，不带这些参数构建的核函数会悄悄改变舍入，不会有任何报错。一个 canary 核函数——它的结果在 contraction 或 fast math 下会变——负责守住这些参数（第 7 节）。
+
+**读盘模块。** 一个线程池，对用 `F_NOCACHE` 打开的文件调用 `pread`，每块 2 MiB，先让 8 个读在途（4 到 32 个速度相同，第 3.4 节）。它实现与 `core/io_uring.h` 相同的接口（`Piece`、`UrReq`、`Uring`、`PfJob`、`IoStats`），所以它上面的调度器不用改。那个头文件里只属于 Linux 的声明，加一个用条件编译包住的短钩子。
+
+**内存估算。** 引擎现在按 `/proc/meminfo` 里的 `MemAvailable` 定专家缓存的大小，而 macOS 没有这样的计数器。第 5.4 节写明用什么代替它，以及怎样限制引擎占用的内存。
+
+**Python。** `doctor`、`run`、`serve` 加 macOS 分支。库仍叫 `libstbl.so`。`make` 加一个 Darwin 分支；Linux 的规则不动。
+
+### 5.4 它占多少内存，怎么限制
+
+Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就是它在两边占用的总和。本节写下两件事：CUDA 引擎现在受什么限制，以及计划在 Mac 上怎么做。
+
+**现在，在 Linux 上。** 读自 `stbl/core/engine_load.cu`、`stbl/run.py`、`stbl/serve.py` 和 README；选项在这台 Mac 上用 `--help` 核对过。这里没有任何测量。引擎先分配常驻权重、它自己的 buffer，以及 `--ctx` 对应的 KV 与状态 buffer。专家缓存拿到的是这时可用的内存（`MemAvailable`）减去一份留白：默认是 4 GiB 加每个位置 4 KiB（`--ctx` 个位置），在 `stblarge run` 默认的 32,768 下约 4.1 GiB。缓存不会做得比它能填满的更大（`cache_cap`）。`stblarge run` 默认不再多留，所以它取能放下的最大缓存；`stblarge serve` 默认一共留出 15 GiB 空闲。
+
+| 选项 | 限制什么 |
+|---|---|
+| `--reserve GIB`（`run`、`serve`） | 在留白之外再多留这么多内存。README 说答案不变。 |
+| `--headroom GIB`（`serve`） | 取代引擎自己的留白；`--reserve` 加在它上面。 |
+| `--cache-max-gib GIB`（`serve`） | 专家缓存的上限。`run` 没有这个选项；引擎读环境变量 `STBL_CACHE_MAX_GIB`，`serve` 用这个选项来设它。 |
+| `--ctx N` | 缓存定大小之前就分配好的 KV 与状态 buffer。 |
+| `--session-budget-gib GIB`（`serve`） | 留给其他对话已存状态的主机内存（默认 2）。 |
+
+没有任何选项能限制常驻权重和固定的 buffer：它们是模型至少需要的内存。
+
+**在 Mac 上，计划是：**
+
+- 这些选项和变量保持原样。它们在 Python 文件里，以及 `engine_load.cu` 里定缓存大小的那一块里；计划只替换那一块起算的那个数。
+- 缓存拿到两个数里较小的：Metal 的工作集减去 shim 已经占用的部分（测的这台 Mac 上是 24.96 GiB，第 3.2 节），以及载入之后系统空闲的内存减去留白。所以默认不会把内存全用掉。macOS 上哪些计数器能说明还有多少空闲，还没定（阶段 0 第 10 项）。
+- shim 分配每一块设备 buffer，所以它能计数；一次会超出预算的分配，会带着点明该改哪个选项的信息失败。
+- 用户要抬高工作集，只能靠一个要 root 的系统设置，`iogpu.wired_limit_mb`（测的这台 Mac 上是 0，即默认值）。引擎不改它。Metal 的工作集是否跟着它变，没有测。
+- 这些选项必须只改变速度，不改变输出，像 README 对 `--reserve` 说的那样。第 7 节在 Mac 上检查这一点。
+
+缓存小了，每个 token 就要从 SSD 多读一些专家，速度会下降。每个没命中缓存的专家，读起来也比在 DGX Spark 上慢：测的这块 SSD 读 6.2 GiB/s，Spark 的是 11.35 GiB/s（第 3.1 节）。M1 会慢多少，没有测。macOS 上 `run` 默认留多少空闲，是要问维护者的问题（第 9 节问题 8）。
+
+## 6. 各阶段
+
+### 阶段 0：把待决的问题定下来（M）
+
+每一项包括：一个会改变设计的问题、回答它的办法，以及什么情况下算做完。
+
+1. **指针与驻留。** 第 5.3 节的模型，能不能配合约 25 GiB 的缓存、每块最大 18.72 GiB 的 buffer 工作？一个 command buffer 通过 `useResource` 或 residency set 能用多少个 buffer？读主机端建好的指针表的核函数（分组的专家核函数），怎么把 GPU 地址放进这些表里？测的这台 32 GiB 的 Mac 必须保持在工作集（24.96 GiB）以下，所以更大的测试要用内存更大的 Mac。*完成标志：* 一个测试，用 M1 载入时会用的 buffer 个数和大小来做这件事。
+2. **CPU 能看到什么，什么时候看到。** 引擎每层的模式是：router 分数写到主机可见的内存，记录一个 event，主机等待并决定要读哪些，GPU 则接着做排在 event 后面的共享专家。要测的是：流里后面的工作仍在运行时，CPU 看到 event 之后，event 信号之前写的数据是否可见——信号放在两个 encoder 之间、放在两个 command buffer 之间，两种情况都测；并测出在每个这样的 event 处结束 command buffer 的开销。*完成标志：* shim 在 `cudaEventRecord` 处遵守的规则，以及它每层的开销。
+3. **每层的往返。** 每层至少 0.12 到 0.21 ms（第 3.5 节）。第一版移植接受它，还是值得先做一个 GPU 端的专家缓存查找（一层的专家全在缓存里时，不需要主机端这一步）？*完成标志：* 每秒 token 数的一个上限，在这里写成由实测数字推出的算式（往返次数，以及每个 token 读的字节数除以 6.2 GiB/s），再加上这个决定。
+4. **Metal 在哪些地方给出与 CUDA 相同的比特。** M1 的核函数把每个求和的顺序按 lane 逐个固定下来。`kernels_ml5_mx.cu` 里的注释说：一个 warp 的第 l 个 lane，沿 i = l、l + 32、… 做 FMA 链，然后 warp 做 xor 蝶形归约，步长 16、8、4、2、1。这块 GPU 上的 SIMD-group 同样是 32 个 lane 宽，而且 `simd_shuffle_xor` 编译通过了，所以同样的顺序可以用 Metal 写出来。只用 IEEE 运算（加、乘、`fma`、正确舍入的除法与平方根、类型转换）的核函数，就可以给出与它的 CUDA 对应版本相同的比特。不要求两边一致的，是库函数：M1 的核函数文件里 `expf` 调了 10 次，`rsqrtf` 7 次，`exp2f` 3 次，`tanhf` 2 次，`log1pf` 1 次，而这次构建用到的共享 ops 里 `expf` 29 次，`rsqrtf` 6 次，`exp2f` 4 次（源码里的调用处数）。Makefile 没有用 fast math，所以 CUDA 这边用的是精确版的库。CUDA 核函数里写了乘和加而没用显式内建函数的地方，编译器可能把它们融合了；DGX Spark 构建的 SASS 能说明它有没有融合（`scripts/cmp_build.sh` 已经会读 SASS）。把每个这样的函数，用同样的输入在 DGX Spark 和 Mac 上各跑一遍（在能把函数单独拿出来的地方，对 2^32 个 float 全部跑），然后比较。*完成标志：* 下面两种结果之一，都写在这里。对 M1 调的每个函数，比特都一致：移植就以 DGX Spark 上 `main` 的 token 为目标，直接检查“Same output”。不一致：Mac 版本有自己的输出，对照官方实现检查（第 7 节），并把有差异的函数列在这里。
+5. **4 位解码核函数。** 见第 3.6 节。可以试的：在结果仍然精确的地方用打包的算术（一个 E2M1 值与一个 E4M3 值的乘积最多 6 位有效数字，所以在 `half` 里是精确的）、每个值更少的指令、在一步的各个位置上用 `simdgroup_matrix`（`kMaxPos` 是 8）、每个 threadgroup 处理更多行，以及 Xcode 里的 GPU 计数器。*完成标志：* 一个达到只读核函数 70% 或更高的核函数（这是建议的门槛），或者能解释这个上限的计数器数据。
+6. **版本。** 最低的 macOS、Xcode 和 Metal 语言版本，以及最低的 Apple GPU family（这台 Mac 有 apple7 和 apple8）。在只装了 Command Line Tools 的 Mac 上，`makeLibrary(source:)` 能不能用？如果能，构建里就可以不要 Xcode（第 9 节问题 4）。*完成标志：* 写明的最低版本，以及在这个版本上跑过的测试。
+7. **GPU 时间上限。** 一个 command buffer 最长能跑多久，macOS 才会把它停掉；显示器与它共用 GPU。它决定预填怎么切分。*完成标志：* 实测的最长安全时长，以及切分的规则。
+8. **Threadgroup 内存。** 把 M1 路径上的核函数请求的动态共享内存列出来（`ops/prefill_xsum.cu`、`ops/expert_cols.cu`、`kernels_ml5.cu`、`kernels_ml5_pf.cu`、`kernels_vision.cu` 等里的 `cudaFuncSetAttribute` 调用处），与 32 KiB 对照。*完成标志：* 需要换一种布局的那些核函数。
+9. **参考数据与速度协议。** M1 的官方实现要在一台装得下这个模型的机器上跑。有 DGX Spark 的人，对每个 prompt 把它跑两次（官方跑一次，官方再跑一次，如技术报告第 5.6 节所要求），并用同样的 prompt 跑 `main`。macOS 上速度检查的冷启动协议需要开一个 issue（CONTRIBUTING，“Same measurement”）。*完成标志：* 参考文件，以及这个 issue。
+10. **内存限制。** (a) 一个进程的 Metal 分配超过 `recommendedMaxWorkingSetSize` 时会怎样：报错、变慢，还是被换页？要测超过 24.96 GiB，得用内存更多的 Mac（第 3 节用的那台必须保持在它以下，如第 1 项所说）。(b) `MTLDevice.currentAllocatedSize` 是否跟着 shim 的分配走，从而让 shim 能守住预算？(c) macOS 的哪些计数器（`vm_statistics64` 里的空闲、inactive、speculative 和 purgeable 页数，压缩器，`memory_pressure`），能说明在读过分片的载入之后，能拿多少而不引起 swap？(d) M1 的固定部分：常驻权重、stage buffer，以及 `--ctx` 下的 KV 与状态 buffer。(e) `--cache-max-gib`、`--reserve`、`--headroom` 和 `--ctx` 是否只改变速度？*完成标志：* 预算的公式，以及它对 `run` 和 `serve` 的默认值，M1 能跑的最小内存，以及守住这些的测试。
+11. **核函数清单与测试向量。** M1 的一次运行启动了哪些入口，CUDA 核函数读写的又是什么？阶段 3 第 1 项需要前者，阶段 3 第 2 项需要后者。在 DGX Spark 上用阶段 3 第 4 项的设置跑一次 M1，把对 `kernels.h` 里每个入口的每次启动都记录下来：名字、形状，以及它的输入与输出。*完成标志：* 入口清单（共享的和 M1 的），每个都带它被调用时的形状，以及记录下来的输入与输出，作为核函数测试要读的向量。记录用的工具是探测程序，不放进仓库。
+
+### 阶段 1：不带 GPU 的 Mac 主机端（M）
+
+1. Darwin 的 `Makefile` 分支。仅主机端的程序能构建（第 3.7 节），库对着一个 shim 构建，shim 里的 GPU 调用会带着清楚的报错失败。
+2. macOS 版 `doctor`。它检查：macOS 版本、芯片及其 GPU family、内存与 Metal 的工作集、页大小、Metal 工具链、库、Python 包与版本、模型、它的副本、对检查点的 `F_NOCACHE` 读是否可用，以及读速度。沿用 `docs/doctor.md` 里的 ok、note、warn、FAIL 和同样的退出状态，该文档在同一次改动里加一个 macOS 小节。
+3. 第 5.3 节的读盘模块，带一个测试：读各种块的组合，把每个字节与文件对比。
+4. 第 5.4 节的内存估算，以及现有的限制。
+5. POSIX 方面的缺口：带 `POSIX_FADV_DONTNEED` 的 `posix_fadvise`、`O_DIRECT`、`cpu_set_t`、`MAP_POPULATE`、`STATX_DIOALIGN`，以及 `serve.py` 和 `scripts/bench_suite.py` 里的 `/proc`。页是 16 KiB：`doctor` 现在只在 `STBL_UPLOAD_STAGE=0` 时，才把页大于 4 KiB 的内核判为失败。
+6. 主机端文件里的设备代码：`core/leaf.cu`、`core/sample.cu`、`models/mistral_large5/prefill.cu` 各有一个对应的 Metal 文件，由 Makefile 在 macOS 上采用。在一个对应文件所服务的功能做出来之前（逐层预填在阶段 3，采样器和草稿头在阶段 4），它的设备部分会带着清楚的报错失败。带条件编译的短钩子是第二选择。
+7. 第 3.7 节的 3 处像素不一致，弄清原因并修好，或者写明这是 macOS 的差异。
+
+*退出标准：* Mac 上的 `stblarge doctor` 给出结论。`stblarge list` 能用。20 个仅 CPU 的测试通过，或者例外被记录下来。读盘模块的测试通过。Linux 构建用 `scripts/cmp_build.sh` 与 `main` 的构建对比。
+
+### 阶段 2：Metal 上的 CUDA runtime（M）
+
+1. shim 的核心，全都按第 5.3 节所说，分成互不等待的两部分。(a) 内存：分配、CPU 指针与 GPU 地址之间的对应表、锁页主机内存、`cudaMemcpy` 和 `cudaMemset`。它遵循阶段 0 第 1 项得出的指针模型。(b) stream、event、错误（带 `CK()` 打印的名字）和引擎做的设备查询。它遵循阶段 0 第 2 项得出的 event 规则。
+2. launch 辅助函数：找到 pipeline、转换指针、设置参数并 dispatch。`cuStreamWriteValue32` 的调用变成一个单线程核函数，经由它启动。它需要第 4 项的库。
+3. 在现有入口旁边加几个新的 C 入口，供测试用：分配、拷进、拷出。`stbl/test_kernels.py` 用的是 torch 的 CUDA 张量，所以 Mac 上的测试用 numpy 和 `ctypes`。
+4. Metal 库：离线构建 `.metal` 文件，带 `fp contract(off)` 和 safe math（第 5.3 节），引擎载入时读入这个库，以及第 7 节的 canary 核函数。
+5. 第 5.4 节的预算：shim 对占用的字节计数，一次会超出预算的分配，会带着点明该改哪个选项的信息失败。一个测试把分配撑过一个很小的预算。
+
+*退出标准：* 对每个 shim 函数各有一个对照 CPU 的测试。一个用两个 stream 和 event 把工作跨 stream 排好顺序的测试。指针表核函数。每条错误路径都打印出失败的是什么。canary 核函数在带构建参数时给出不融合的 IEEE 运算的结果，不带时给出另一个结果。
+
+### 阶段 3：NemoChonk 的解码与预填，结果正确（L）
+
+1. 核函数按一次前向遇到它们的顺序来做：wide residual 的读和写（三条 BF16 流）、MXFP8 激活量化、clamped squared ReLU、Gated DeltaProduct（卷积、records、递推、gated norm）、带 fp8 缓存的稀疏 MQA 与 DSA indexer、router、被选中的专家的 MXFP4 乘积、RMSNorm 模块，以及输出头（`stbl_step` 返回它的 argmax）。这就是 M1 头文件里的 33 个入口，加上阶段 0 第 11 项列出的共享入口，再加 `prefill.cu` 的对应文件。M1 预填的两个 tensor core 形式（`stbl_ml5_xtc_limbs` 和 `stbl_ml5_xtc`）等到阶段 5 第 3 项：`STBL_ML5_PF_XTC=0` 改用 `stbl_ml5_xpf`，二者的输出逐位相同（`prefill.cu` 里这么写）。采样器（`core/sample.cu`）随阶段 4，草稿头的 leaf（`core/leaf.cu`）随草稿头。
+2. 每个核函数都带一个测试：对照 double 精度的 CPU 参考，也对照 CUDA 核函数在 DGX Spark 上产生的参考向量。转换（E4M3、E8M0、BF16）对它们的全部编码做测试，编码方向对全部 2^32 个 float 做测试。
+3. 逐层预填是精确路径：`prefill.cu` 说它的每个输出与解码路径对那个位置算出的结果逐位相同。Metal 版本对它自己的解码路径保持这一性质。
+4. 全部用 `STBL_GRAPH=0`、`STBL_PDL=0`、`STBL_ML5_PF_XTC=0`（第 1 项）和 `STBL_CALIB=0`（校准是阶段 5 第 4 项）、不带草稿头（`STBL_DSPARK=0`）、不带图片来跑。
+
+*退出标准：* M1 在 Mac 上能生成。Mac 的 logits 按第 7 节所说去对比。预填、验证和解码在 Mac 上给出相同的比特，不管一批有几个位置。
+
+### 阶段 4：Mac 上的 `run` 与 `serve`（M）
+
+1. `run` 和 `serve` 里的会话与采样。`core/sample.cu` 的对应文件在这里做成真的（4 个核函数）：它是 `serve.py` 的 Sampler 在 GPU 上的那一部分。
+2. 草稿头（`mtp.cu`；在 CUDA 上默认开；在这里默认开不开，用 Mac 的测量来定）。`core/leaf.cu` 的对应文件随它做成真的（3 个核函数）。
+3. 图片：视觉塔的核函数（`kernels_vision.cu`，6 个核函数）和它的主机端代码（`vision_tower.cpp`、`vision_pre.py`）；`docs/images.md` 加一条 macOS 说明。
+4. README 里 macOS 的安装步骤由维护者来写，步骤里每条命令都按原样运行过。
+
+*退出标准：* 从一份全新的克隆开始，按 README 的步骤，一次 `stblarge run` 和一次 `stblarge serve` 在 Mac 上能用，运行需要的副本由 `run` 和 `serve` 在第一次运行时做好。
+
+### 阶段 5：速度（L）
+
+1. 往返，按阶段 0 第 3 项的决定处理。
+2. 解码核函数，达到阶段 0 第 5 项的门槛。
+3. 基于 `simdgroup_matrix` 的预填。CUDA 的 tensor core 预填把每个对齐的 32 个乘积块精确地按整数相加（`kernels_ml5_xtc.cu`、`ops/prefill_xsum.cu`）。Metal 版本需要自己对累加做出论证，并用专门构造来击穿它的输入去测，而不是假定它成立。
+4. 校准（`core/calib.cu`）、对照 swap 与内存压力的缓存估算、预取深度，以及读与计算的重叠（第 3.4 节：16 个读线程在跑时，GPU 慢了约 4%）。
+5. 调过的常数，每个都写明是在哪台 Mac 上调的。
+
+*退出标准：* README 里的速度检查，在阶段 0 第 9 项的 macOS 协议下运行，每个数字旁边都写明机器和模型。
+
+### 阶段 6：更多模型与格式（每个 L）
+
+每个 PR 一个模型，按 CONTRIBUTING 的要求，顺序按模型大小和已经写好的核函数来排。派生副本放最后。
+
+### 步骤与依赖关系
+
+下面的步骤就是上面各阶段的条目。条目里的几个部分如果能各自开始或结束，就拆开（2.1a 与 2.1b、核函数分组 3.1a 到 3.1g、0.9a 与 0.9b）；一个阶段的退出标准，只要有别的步骤在等它，就单独算一步（E1、E3a、E3b）。编号是条目的编号，不是工作的先后顺序：2.2 要等 2.4，3.3 要等 3.4。这是对顺序的提议，依据是计划和对代码的阅读，没有任何测量。
+
+从 A 指向 B 的箭头表示 B 要从 A 的结果出发：A 没做完，B 就不能开始，或者不能做完。只画出、也只列出其他箭头推不出来的箭头，所以一个步骤列出的是它最后要等的东西，它同时也要等那些东西所等的一切。图把计划分成三部分来画，某张图里的灰色虚线框是另一张图里的步骤。圆角框是阶段 0 的预研，六边形收尾一个阶段或检查它，颜色是阶段。
+
+**图 1。** 阶段 0 到 2：预研、主机端和 shim。
+
+```mermaid
+flowchart LR
+    n0_1(["0.1 指针模型<br/>与驻留"])
+    n0_2(["0.2 CPU 在 event<br/>处能看到什么"])
+    n0_3(["0.3 每层的往返"])
+    n0_4(["0.4 与 CUDA<br/>比特是否一致<br/>(DGX Spark)"])
+    n0_5(["0.5 4 位解码<br/>吞吐"])
+    n0_6(["0.6 最低版本"])
+    n0_7(["0.7 GPU 时间上限"])
+    n0_8(["0.8 Threadgroup<br/>内存审查"])
+    n0_9a(["0.9a 官方<br/>参考数据<br/>(DGX Spark)"])
+    n0_9b(["0.9b macOS<br/>速度协议"])
+    n0_10(["0.10 内存限制"])
+    n0_11(["0.11 核函数清单<br/>与向量<br/>(DGX Spark)"])
+    n1_1["1.1 Darwin 构建<br/>与 stub shim"]
+    n1_2["1.2 macOS<br/>doctor"]
+    n1_3["1.3 读盘模块<br/>(pread)"]
+    n1_4["1.4 内存估算"]
+    n1_5["1.5 POSIX 缺口"]
+    n1_6["1.6 主机端文件的<br/>对应文件 (stub)"]
+    n1_7["1.7 像素<br/>不一致"]
+    nE1{{"E1 主机端<br/>能在 Mac 上跑<br/>(CUDA 工具链)"}}
+    n2_1a["2.1a shim<br/>内存"]
+    n2_1b["2.1b stream、event<br/>与错误"]
+    n2_4["2.4 Metal 库的<br/>构建与 canary"]
+    n2_2["2.2 launch<br/>辅助函数"]
+    n2_5["2.5 预算的<br/>强制执行"]
+    n2_3{{"2.3 shim 测试<br/>与测试框架"}}
+    n0_2 --> n0_3
+    n0_1 --> n0_10
+    n0_6 --> n1_2
+    n0_10 --> n1_2
+    n1_1 --> n1_2
+    n0_10 --> n1_4
+    n1_1 --> n1_4
+    n1_1 --> n1_5
+    n1_1 --> n1_6
+    n1_2 --> nE1
+    n1_3 --> nE1
+    n1_4 --> nE1
+    n1_5 --> nE1
+    n1_6 --> nE1
+    n1_7 --> nE1
+    n0_1 --> n2_1a
+    n1_1 --> n2_1a
+    n0_2 --> n2_1b
+    n1_1 --> n2_1b
+    n0_6 --> n2_4
+    n1_1 --> n2_4
+    n2_1a --> n2_2
+    n2_1b --> n2_2
+    n2_4 --> n2_2
+    n2_1a --> n2_5
+    n1_4 --> n2_5
+    n2_2 --> n2_3
+    classDef p0 fill:#e8eef7,stroke:#4a6fa5,color:#111111
+    classDef p1 fill:#e3f3e8,stroke:#3c8d5a,color:#111111
+    classDef p2 fill:#fff1d6,stroke:#c98a1b,color:#111111
+    class n0_1,n0_2,n0_3,n0_4,n0_5,n0_6,n0_7,n0_8,n0_9a,n0_9b,n0_10,n0_11 p0
+    class n1_1,n1_2,n1_3,n1_4,n1_5,n1_6,n1_7,nE1 p1
+    class n2_1a,n2_1b,n2_4,n2_2,n2_5,n2_3 p2
+```
+
+**图 2。** 阶段 3：M1 的结果正确。
+
+```mermaid
+flowchart LR
+    n2_3{{"2.3 shim 测试<br/>与测试框架"}}
+    n0_11(["0.11 核函数清单<br/>与向量<br/>(DGX Spark)"])
+    n0_4(["0.4 与 CUDA<br/>比特是否一致<br/>(DGX Spark)"])
+    n0_8(["0.8 Threadgroup<br/>内存审查"])
+    n1_6["1.6 主机端文件的<br/>对应文件 (stub)"]
+    nE1{{"E1 主机端<br/>能在 Mac 上跑<br/>(CUDA 工具链)"}}
+    n2_5["2.5 预算的<br/>强制执行"]
+    n0_7(["0.7 GPU 时间上限"])
+    n0_9a(["0.9a 官方<br/>参考数据<br/>(DGX Spark)"])
+    n3_2["3.2 核函数<br/>测试框架"]
+    n3_1a["3.1a 公共函数<br/>与转换"]
+    n3_1b["3.1b 残差、norm、<br/>逐元素"]
+    n3_1c["3.1c 稠密乘积、<br/>router、输出头"]
+    n3_1d["3.1d Gated<br/>DeltaProduct"]
+    n3_1e["3.1e 稀疏 MQA、<br/>DSA indexer"]
+    n3_1f["3.1f 被选专家<br/>(解码)"]
+    n3_1g["3.1g 预填形式、<br/>prefill.cu 的对应文件"]
+    n3_4["3.4 M1 在 Mac 上<br/>解码"]
+    n3_3["3.3 Mac 上的<br/>逐层预填"]
+    nE3a{{"E3a 相同比特：<br/>预填、验证、<br/>解码"}}
+    nE3b{{"E3b 与官方实现<br/>对比"}}
+    n2_3 --> n3_2
+    n0_11 --> n3_2
+    n3_2 --> n3_1a
+    n0_4 --> n3_1a
+    n3_1a --> n3_1b
+    n3_1a --> n3_1c
+    n3_1a --> n3_1d
+    n3_1a --> n3_1e
+    n3_1a --> n3_1f
+    n3_1c --> n3_1g
+    n3_1d --> n3_1g
+    n3_1e --> n3_1g
+    n3_1f --> n3_1g
+    n0_8 --> n3_1g
+    n1_6 --> n3_1g
+    nE1 --> n3_4
+    n2_5 --> n3_4
+    n3_1b --> n3_4
+    n3_1c --> n3_4
+    n3_1d --> n3_4
+    n3_1e --> n3_4
+    n3_1f --> n3_4
+    n3_4 --> n3_3
+    n3_1g --> n3_3
+    n0_7 --> n3_3
+    n3_3 --> nE3a
+    n3_3 --> nE3b
+    n0_9a --> nE3b
+    classDef p3 fill:#fbe3e3,stroke:#c0504d,color:#111111
+    classDef ext fill:#f5f5f5,stroke:#8a8a8a,color:#444444,stroke-dasharray: 4 3
+    class n3_2,n3_1a,n3_1b,n3_1c,n3_1d,n3_1e,n3_1f,n3_1g,n3_4,n3_3,nE3a,nE3b p3
+    class n2_3,n0_11,n0_4,n0_8,n1_6,nE1,n2_5,n0_7,n0_9a ext
+```
+
+**图 3。** 阶段 4 到 6：`run` 与 `serve`、速度、更多模型。
+
+```mermaid
+flowchart LR
+    nE3a{{"E3a 相同比特：<br/>预填、验证、<br/>解码"}}
+    n3_3["3.3 Mac 上的<br/>逐层预填"]
+    nE3b{{"E3b 与官方实现<br/>对比"}}
+    n0_3(["0.3 每层的往返"])
+    n3_4["3.4 M1 在 Mac 上<br/>解码"]
+    n0_5(["0.5 4 位解码<br/>吞吐"])
+    n3_1c["3.1c 稠密乘积、<br/>router、输出头"]
+    n3_1f["3.1f 被选专家<br/>(解码)"]
+    n3_1g["3.1g 预填形式、<br/>prefill.cu 的对应文件"]
+    n0_9b(["0.9b macOS<br/>速度协议"])
+    n4_1["4.1 会话<br/>与采样"]
+    n4_2["4.2 草稿头"]
+    n4_3["4.3 图片"]
+    n4_4{{"4.4 安装步骤、<br/>全新克隆"}}
+    n5_1["5.1 往返"]
+    n5_2["5.2 解码核函数<br/>达到门槛"]
+    n5_3["5.3 基于 simdgroup_matrix<br/>的预填"]
+    n5_4["5.4 校准、缓存、<br/>预取"]
+    n5_5{{"5.5 调过的常数、<br/>速度检查"}}
+    n6_1["6.1 更多模型"]
+    nE3a --> n4_1
+    nE3a --> n4_2
+    n3_3 --> n4_3
+    n4_1 --> n4_4
+    n4_2 --> n4_4
+    n4_3 --> n4_4
+    nE3b --> n4_4
+    n0_3 --> n5_1
+    n3_4 --> n5_1
+    n0_5 --> n5_2
+    n3_1c --> n5_2
+    n3_1f --> n5_2
+    n3_1g --> n5_3
+    n3_4 --> n5_4
+    n5_1 --> n5_5
+    n5_2 --> n5_5
+    n5_3 --> n5_5
+    n5_4 --> n5_5
+    n0_9b --> n5_5
+    nE3b --> n5_5
+    n4_2 --> n5_5
+    n4_4 --> n6_1
+    classDef p4 fill:#eee4f7,stroke:#7b5ea7,color:#111111
+    classDef p5 fill:#dff2f2,stroke:#2a8c8c,color:#111111
+    classDef p6 fill:#ececec,stroke:#666666,color:#111111
+    classDef ext fill:#f5f5f5,stroke:#8a8a8a,color:#444444,stroke-dasharray: 4 3
+    class n4_1,n4_2,n4_3,n4_4 p4
+    class n5_1,n5_2,n5_3,n5_4,n5_5 p5
+    class n6_1 p6
+    class nE3a,n3_3,nE3b,n0_3,n3_4,n0_5,n3_1c,n3_1f,n3_1g,n0_9b ext
+```
+
+各步骤及其所等的东西。最后一列写这一步在哪里做。
+
+| 步骤 | 内容 | 需要 | 在哪里做 |
+|---|---|---|---|
+| 0.1 | 第 5.3 节的指针模型，能不能配合约 25 GiB 的缓存、每块最大 18.72 GiB 的 buffer 工作？一个 command buffer 能用多少个 buffer？ | — | Mac |
+| 0.2 | event 信号之前写的数据，在流里后面的工作仍在运行时，CPU 看到 event 后是否可见？shim 在 `cudaEventRecord` 处遵守的规则。 | — | Mac |
+| 0.3 | 第一版移植接受每层 0.12 到 0.21 ms，还是先做 GPU 端的专家缓存查找？ | 0.2 | Mac |
+| 0.4 | M1 调用的库函数里，哪些在 DGX Spark 和 Mac 上跑出相同的比特？ | — | Mac 与 DGX Spark |
+| 0.5 | 4 位解码核函数只达到只读核函数的 34% 到 37%（第 3.6 节）：把它提到 70% 的门槛，或者用计数器数据解释这个上限。 | — | Mac |
+| 0.6 | 最低的 macOS、Xcode、Metal 语言版本和 GPU family；只装 Command Line Tools 时 `makeLibrary(source:)` 能不能用。 | — | Mac |
+| 0.7 | 一个 command buffer 最长能跑多久，macOS 才会把它停掉；切分预填的规则。 | — | Mac |
+| 0.8 | M1 路径上的核函数请求的动态共享内存，与 32 KiB 对照。 | — | 读源码 |
+| 0.9a | 官方实现对每个 prompt 跑两次，再用同样的 prompt 跑 `main`：参考文件。 | — | DGX Spark |
+| 0.9b | 提出 Mac 上速度检查的冷启动协议的那个 issue。 | — | 一个 issue |
+| 0.10 | 超过工作集会怎样；`currentAllocatedSize` 是否跟着 shim 走；哪些计数器能说明还有多少空闲；M1 的固定部分。 | 0.1 | Mac；超过工作集的那部分要用内存更多的 Mac |
+| 0.11 | 在 CUDA 构建上用阶段 3 第 4 项的设置跑一次 M1：它启动的入口及其形状，以及每个的输入与输出，作为测试向量。 | — | DGX Spark |
+| 1.1 | `Makefile` 的 Darwin 分支；shim 头文件，其中的 GPU 调用会带着清楚的报错失败；仅主机端的程序能构建。 | — | Mac |
+| 1.2 | macOS 版 `stblarge doctor`，带阶段 1 第 2 项的检查，以及 `docs/doctor.md` 里的 macOS 小节。 | 0.6, 0.10, 1.1 | Mac |
+| 1.3 | 第 5.3 节的读盘模块，接口同 `core/io_uring.h`，带一个把每个字节与文件对比的测试。 | — | Mac |
+| 1.4 | 用空闲内存和工作集代替 `MemAvailable`；第 5.4 节的预算。 | 0.10, 1.1 | Mac |
+| 1.5 | `posix_fadvise`、`O_DIRECT`、`cpu_set_t`、`MAP_POPULATE`、`STATX_DIOALIGN`，以及 `serve.py` 和 `scripts/bench_suite.py` 里的 `/proc`。 | 1.1 | Mac |
+| 1.6 | `core/leaf.cu`、`core/sample.cu` 和 `models/mistral_large5/prefill.cu` 的对应文件；它们的核函数在 4.2、4.1、3.1g 之前会带着清楚的报错失败。 | 1.1 | Mac |
+| 1.7 | `test_mistral_images.py` 里 3 张不一致的图：弄清原因并修好，或者写明这是 macOS 的差异。 | — | Mac |
+| E1 | 库能构建并加载；`doctor` 和 `list` 给出结论；20 个仅 CPU 的测试通过，或例外被记录；读盘模块的测试通过；`scripts/cmp_build.sh` 发现 CUDA 构建没变。 | 1.2, 1.3, 1.4, 1.5, 1.6, 1.7 | Mac；`scripts/cmp_build.sh` 要有 CUDA 工具链 |
+| 2.1a | 分配、CPU 指针与 GPU 地址之间的对应表、锁页主机内存、`cudaMemcpy` 和 `cudaMemset`。 | 0.1, 1.1 | Mac |
+| 2.1b | stream、event、错误（带 `CK()` 打印的名字）和引擎做的设备查询。 | 0.2, 1.1 | Mac |
+| 2.4 | 离线构建 `.metal` 文件（`fp contract(off)` 和 safe math）、启动时载入库，以及 canary 核函数。 | 0.6, 1.1 | Mac |
+| 2.2 | 找到 pipeline、转换指针、设置参数并 dispatch；`cuStreamWriteValue32` 背后的单线程核函数经由它启动。 | 2.1a, 2.1b, 2.4 | Mac |
+| 2.5 | shim 对占用计数，超出预算的分配带着点明选项的信息失败。 | 2.1a, 1.4 | Mac |
+| 2.3 | 对每个 shim 函数各有一个对照 CPU 的测试；用 event 排序的两个 stream；指针表核函数；每条错误路径；带与不带构建参数的 canary 核函数；`numpy` 与 `ctypes` 的测试框架。 | 2.2 | Mac |
+| 3.2 | double 精度的 CPU 参考，以及 0.11 的向量的加载器。 | 2.3, 0.11 | Mac |
+| 3.1a | `ops/common.cuh` 的 Metal 对应物（BF16 舍入、按 CUDA 的 lane 顺序做 SIMD-group 求和、除法与平方根、按 0.4 的结果处理库函数）；E4M3、E8M0、BF16 的转换，对全部编码和全部 2^32 个 float 做测试。 | 3.2, 0.4 | Mac |
+| 3.1b | 10 个入口：`stbl_ml5_read`、`_write`、`_layernorm`、`_rmsn`、`_add_rmsn`、`_qdq`、`_act`、`_add`、`_mx_weight`、`_mx_pack`。 | 3.1a | Mac |
+| 3.1c | `stbl_ml5_mx_gemv` 和 `_mx_gemv_strided`，以及 0.11 列出的共享 BF16 乘积、router 和输出头。 | 3.1a | Mac |
+| 3.1d | 4 个入口：`stbl_ml5_gdp_conv`、`_gdp_prep`、`_gdp_rec`、`_gdp_out`。 | 3.1a | Mac |
+| 3.1e | 5 个入口：`stbl_ml5_kv_write`、`_idx_post`、`_idx_select`、`_idx_select_at`、`_attn`。 | 3.1a | Mac |
+| 3.1f | 2 个入口：`stbl_ml5_xgemv` 和 `_xsum`；它们的参数结构最多放 16 个矩阵、每个 8 列，指针是 GPU 地址。 | 3.1a | Mac |
+| 3.1g | 8 个入口：`stbl_ml5_gdp_rec_pf`、`_attn_mh`、`_idx_score_t`、`_gemm_pf`、`_mx_gemm_pf`、`_xpf`、`_pf_scatter`、`_xsum_pre`；`prefill.cu` 的对应文件。tensor core 形式 `_xtc_limbs` 和 `_xtc` 在 5.3 之前会带着清楚的报错失败。 | 3.1c, 3.1d, 3.1e, 3.1f, 0.8, 1.6 | Mac |
+| 3.4 | 载入并解码文本，用 `STBL_GRAPH=0`、`STBL_PDL=0`、`STBL_DSPARK=0`、`STBL_ML5_PF_XTC=0` 和 `STBL_CALIB=0`，不带图片。 | E1, 2.5, 3.1b, 3.1c, 3.1d, 3.1e, 3.1f | Mac |
+| 3.3 | 一次的所有位置先过完一层再过下一层，按 0.7 的规则切成若干段。 | 3.4, 3.1g, 0.7 | Mac |
+| E3a | 预填、验证和解码，对同样的位置给出相同的比特，不管一批有几个位置。 | 3.3 | Mac |
+| E3b | `scripts/compare.py` 与官方实现对比；如果 0.4 以比特一致告终，也与 `main` 对比；附上原始数据。 | 3.3, 0.9a | Mac |
+| 4.1 | `run` 和 `serve` 里的会话与采样。`core/sample.cu` 的对应文件（4 个核函数，`serve.py` 的 Sampler 在 GPU 上的那一部分）在这里做成真的。 | E3a | Mac |
+| 4.2 | 草稿头（`mtp.cu`）。`core/leaf.cu` 的对应文件（3 个核函数）随它做成真的。 | E3a | Mac |
+| 4.3 | 图片：视觉塔的核函数（`kernels_vision.cu`，6 个核函数）和它的主机端代码（`vision_tower.cpp`、`vision_pre.py`）；`docs/images.md` 里加一条 macOS 说明。它还要等 1.7 的像素和 0.8 的审查，3.3 已经隐含了这两项。 | 3.3 | Mac |
+| 4.4 | 写进 README 的安装步骤（由维护者来写）；从全新的克隆开始，一次 `stblarge run` 和一次 `stblarge serve` 能用。 | 4.1, 4.2, 4.3, E3b | Mac |
+| 5.1 | 每层的往返，按 0.3 的结论处理。 | 0.3, 3.4 | Mac |
+| 5.2 | 4 位解码核函数和稠密乘积，达到 0.5 的门槛。 | 0.5, 3.1c, 3.1f | Mac |
+| 5.3 | 基于 `simdgroup_matrix` 的预填，自己对精确性做论证，并用专门构造来击穿它的输入去测；它取代 3.1g 里的 tensor core 形式。 | 3.1g | Mac |
+| 5.4 | Mac 上的 `core/calib.cu`、对照 swap 与内存压力的缓存估算、预取深度，以及读与计算的重叠。 | 3.4 | Mac |
+| 5.5 | 调过的常数，每个都写明是在哪台 Mac 上调的；README 里的速度检查，在 macOS 协议下运行。 | 5.1, 5.2, 5.3, 5.4, 0.9b, E3b, 4.2 | Mac |
+| 6.1 | 每个 PR 一个模型；派生副本放最后。 | 4.4 | Mac |
+
+箭头说明了什么：
+
+- 13 个步骤什么都不用等，可以马上开始：0.1、0.2、0.4、0.5、0.6、0.7、0.8、0.9a、0.9b、0.11、1.1、1.3、1.7。其中只有 0.4、0.9a 和 0.11 需要 DGX Spark。
+- 最长的链有 13 步，例如 0.1、2.1a、2.2、2.3、3.2、3.1a、3.1b 到 3.1f 中的一个、3.4、3.3、E3a、4.1、4.4、6.1。
+- 核函数分组 3.1b 到 3.1f 互不等待：每组只等 3.1a。3.4 等这五组全部做完，3.1g（预填形式）等 3.1c 到 3.1f。
+- 阶段 2 不用等阶段 1 结束。2.1a、2.1b 和 2.4 只需要 1.1 以及预研 0.1、0.2 和 0.6；2.5 还需要 1.4。
+- 5.2 和 5.3 针对单个核函数：5.2 需要 0.5、3.1c 和 3.1f，5.3 需要 3.1g。两者都不用等整个模型（3.4）。
+- 4.1 和 4.2 等 E3a，因为会话和草稿都依赖比特相同。4.3 等 3.3，不等那些检查。
+- 4.4 等 E3b，所以安装步骤要等与官方实现的对比，也就是要等需要 DGX Spark 的 0.9a。
+
+## 7. 每一步怎么检查
+
+| 检查什么 | 怎么检查 | 在哪里做 |
+|---|---|---|
+| 一个核函数 | 仓库里的一个测试（`stbl/metal/test_*.py`，以及各模型核函数旁的测试）：核函数对照 double 精度的 CPU 参考，也对照 CUDA 核函数的参考向量。只用 IEEE 运算的核函数要逐位相同；每个库函数用以末位单位（ULP）计的界，来自阶段 0 第 4 项。 | Mac |
+| 构建参数 | 一个 canary 核函数，在 contraction 或 fast math 打开时它的结果会变。 | Mac |
+| 权重 | 载入之后，缓存槽里的字节与文件的字节逐层相等。不量化，不调整。 | Mac |
+| 内存限制 | `--cache-max-gib` 取两个大小，再改 `--reserve` 和 `--ctx`：token 逐位相同，shim 占用的字节不超出预算。超出预算的分配会带着点明该改哪个选项的信息失败。 | Mac |
+| Mac 构建与它自己比 | 同样的位置，预填、验证和解码给出相同的比特，不管批怎么分。 | Mac |
+| Mac 与官方实现比 | `scripts/compare.py`，用阶段 0 第 9 项的参考文件：第一个不同的 token，以及每一步 logits 的最大差和 KL 散度。结果拿官方实现自己与自己的差异来衡量（技术报告第 5.6 节）。分支的原始 `SAMPLE.ids.json` 和 `SAMPLE.json` 作为附件，这是 CONTRIBUTING 对 `main` 在该硬件上跑不了的情形所要求的。prompt 用 `scripts/prompts_train.json`，不用那 13 个样本。 | Mac，参考数据要用 DGX Spark |
+| Mac 与 `main` 比 | 如果阶段 0 第 4 项以比特一致告终：同样的 prompt 在 DGX Spark 和 Mac 上各跑一遍，logits 逐位比较。 | Mac 和 DGX Spark |
+| CUDA 构建 | `scripts/cmp_build.sh`：改动前后，主机端代码逐条指令对比，每个核函数的 SASS 也逐个对比。 | 有 CUDA 工具链的地方；这个脚本不需要 GPU |
+| Python 一侧 | 20 个仅 CPU 的测试。 | Mac |
+| 速度 | README 里的速度检查，用 macOS 协议。 | Mac |
+| 用户的路径 | 一份全新的克隆，按 README 的步骤，一次 `stblarge run`。 | Mac |
+
+## 8. 风险
+
+| 风险 | 已知情况 | 怎么应对 |
+|---|---|---|
+| 每层一次主机端往返 | 每次 0.12 到 0.21 ms，每层至少一次（第 3.5 节） | 阶段 0 第 2、3 项；阶段 5 |
+| 4 位解码只有只读核函数的 34% 到 37% | 第 3.6 节；原因不明 | 阶段 0 第 5 项 |
+| SSD 比 Spark 的慢 | 6.2 对 11.35 GiB/s，只测了一台 Mac | 缓存和预取更重要；阶段 0 第 3 项的上限会说明重要多少。`doctor` 像现在这样报告读速度。 |
+| 内存 | 工作集是 32 GiB 里的 24.96 GiB。非专家权重、KV 缓存和专家缓存必须装得下，而 swap 会与 SSD 读取争抢带宽。 | 第 5.4 节；阶段 0 第 10 项；阶段 1 第 4 项；阶段 5 第 4 项。 |
+| 指针模型与驻留 | 一个核函数通过地址表跑通了；上限没有测。 | 阶段 0 第 1 项 |
+| CPU 能看到什么，什么时候看到 | 第 3.5 节 | 阶段 0 第 2 项 |
+| 舍入 | Metal 不特别指定就按 fast math 编译。库函数在末位上可能与 CUDA 的不一致。 | 编译参数和 canary（第 5.3 节）；阶段 0 第 4 项 |
+| 32 KiB 的 threadgroup 内存 | CUDA 核函数在 39 处申请了更多。 | 阶段 0 第 8 项 |
+| command buffer 跑得太久 | 没有测 | 阶段 0 第 7 项 |
+| 工具链 | 测的这台 Mac 有 Xcode 27.2 及其 Metal 工具链。系统自带的 Python 是 3.9.6，而项目要求 3.12。 | 阶段 0 第 6 项；`doctor` 指出缺的是哪一块 |
+| 只有一台机器 | 只测了一台 32 GiB 的 M2 Max 和一块 SSD。其他芯片、内存大小和 SSD 都没有测。 | 最低要求在阶段 0 第 6 项里定，每个调过的常数都写明是哪台 Mac。 |
+| 还没有跑过模型 | 第 3 节是编译检查和微基准。 | 阶段 3 |
+| 3 处像素不一致 | 第 3.7 节；原因不明 | 阶段 1 第 7 项 |
+
+## 9. 给维护者的问题
+
+1. shim 这个做法能接受吗：主机端代码不变，在 macOS 上当 C++ 编译；核函数是新的 Metal 文件；`Makefile` 里加一个 Darwin 分支；只有在对应文件行不通的地方，才在共享文件里加带条件编译的短钩子？
+2. Mac 上速度检查的冷启动协议是什么？`purge` 要 root，而带 `F_NOCACHE` 的读不会填满页缓存，但第一次运行还会做别的事。这需要开一个 issue（CONTRIBUTING，“Same measurement”）。
+3. 在 Mac 上，与官方实现对比、并参照官方自己的差异，够不够满足“Same output”？有 DGX Spark 的人可以来生成参考文件吗？如果阶段 0 第 4 项显示比特一致，`main` 的比特能不能作为标准？
+4. macOS 上的构建可以要求有带 Metal 工具链的 Xcode 吗？另一种办法是，如果 `makeLibrary(source:)` 不需要它也能用，就在引擎载入时编译着色器。
+5. 最低的 macOS 和 Apple GPU family 是什么？
+6. NemoChonk 是合适的第一个模型吗？它最小，而且不需要副本。
+7. macOS 上的安装步骤需要 Python 3.12 或更新，而系统自带的是 3.9.6。README 该指向哪个来源（Homebrew、python.org、uv）？
+8. Mac 默认该给引擎多少内存？计划从 Metal 的工作集和系统的空闲内存出发，并留出 DGX Spark 上 `run` 留的 4.1 GiB 留白。Mac 还要跑用户的其他程序，而 `serve` 已经默认一共留出 15 GiB 空闲。macOS 上 `run` 该多留一些吗？阶段 5 可以带来测量，比如每种缓存大小下的 swap 与内存压力。
+
+## 10. 建议的文件布局
+
+这是提议。除本文档的两个文件外，下面这些文件都还不存在。
+
+```
+stbl/metal/
+  shim/cuda_runtime.h, cuda.h, cuda_bf16.h, cuda_fp8.h   主机端代码调用的 CUDA runtime 与 driver 接口
+  runtime.mm                                             buffer、stream、event、launch 辅助函数
+  reader.cpp                                             带 F_NOCACHE 的 pread，接口同 core/io_uring.h
+  memory.cpp                                             工作集、空闲内存与预算（第 5.4 节），取代 /proc/meminfo
+  ops/*.metal, ops/*.mm                                  共享核函数，C 函数与 stbl/ops/*.cu 相同
+  test_*.py                                              对照 CPU 参考的核函数测试
+stbl/models/mistral_large5/
+  kernels_ml5*.metal, kernels_mtp.metal, kernels_vision.metal, *.mm, metal.mk
+stbl/Makefile                                            加一个 Darwin 分支；Linux 的规则不动
+stbl/doctor.py, run.py, serve.py                         macOS 分支
+docs/metal.md                                            本文的英文版
+docs/metal.zh-CN.md                                      本文件
+```
+
+`metal.mk` 的用法打算和 `arch_a.mk` 一样：模型在里面写出自己的 Metal 单元，Makefile 只在 Darwin 上包含它。

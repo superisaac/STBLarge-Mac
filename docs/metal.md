@@ -1,0 +1,644 @@
+<!-- docs/metal.zh-CN.md is this page in 简体中文: change them together. -->
+# Metal on macOS: the plan
+
+STBLarge runs on Linux with an NVIDIA GPU. This is the plan to run it on Apple-silicon Macs through Metal. **It is a plan, and nothing in it is implemented.** STBLarge does not run on macOS today: on a Mac, `stblarge doctor` says that the engine runs on Linux, checks nothing, and exits with status 2.
+
+[Section 3](#3-what-was-measured) was measured, on one Mac, and each row says how. Every other section is a plan, a proposal or an open question, and says which. When a phase is done, its section is rewritten as what was checked, and this file turns into the documentation of the macOS port. The README lists "AMD and macOS ports, by the community" as in progress; this is the proposal for the macOS half.
+
+| Phase | What | Size | State |
+|---|---|---|---|
+| 0 | Settle the open questions with measurements | M | The measurements of section 3 are the start. The spikes listed in Phase 0 are open. |
+| 1 | The host side on a Mac, without a GPU: build, `doctor`, the reader, memory sizing | M | Not started |
+| 2 | The CUDA runtime on Metal (the shim) | M | Not started |
+| 3 | NemoChonk decode and prefill, correct | L | Not started |
+| 4 | `run` and `serve` on a Mac | M | Not started |
+| 5 | Speed | L | Not started |
+| 6 | More models | L each | Not started |
+
+S, M and L compare the phases with each other. They are not dates. The steps of each phase, and which of them wait for which, are in [Steps and their dependencies](#steps-and-their-dependencies), at the end of section 6.
+
+## 1. Goal and scope
+
+After the install steps in the README, one `stblarge run MODEL` or `stblarge serve MODEL` downloads the model and runs it on an Apple-silicon Mac, the way it does on a DGX Spark ([CONTRIBUTING](../CONTRIBUTING.md#changes-for-other-hardware)). `stblarge doctor` and `stblarge list` work there too.
+
+The engine keeps its design. The experts stay on the SSD and stream into an expert cache in memory that the CPU and the GPU share, and the weights keep the exact bits of the release. Apple silicon, like the DGX Spark, has one memory for both processors, which is why the design carries over: a buffer that `pread` filled was read by the GPU without a copy (section 3.4).
+
+**The first model is NemoChonk-Nano-95B-A7B-Preview** (`mistral_large5`), called M1 below:
+
+- Its download is 63 GB, the smallest of the models in the README (the next is 106 GB), and `stbl/models/mistral_large5/model.json` lists no converted copy: the MXFP4 experts are read as released.
+- Its code sits in one directory: 17 CUDA and C++ files with 39 `__global__` kernels.
+- Its host code (`stbl/core/`, `stbl/model.cu` and its own host files) mentions 50 of the 185 entry points that the shared `stbl/kernels.h` declares, and all 33 of `stbl/models/mistral_large5/kernels.h`. The 50 are an upper bound, because `stbl/core/` serves every model; Phase 0, item 11 lists the ones that a run launches.
+- Its draft head and its images come after its text works.
+
+**In the first port:** Apple-silicon Macs (one chip was measured, an M2 Max; Phase 0 decides which others and the lowest macOS), M1, and the commands `run`, `serve`, `doctor` and `list`.
+
+**Not in the first port** (on macOS these stay "not supported"):
+
+- Intel Macs and any GPU that is not Apple's.
+- The other models.
+- The cluster mode over RDMA (`docs/cluster/`).
+- `STBL_PF_FAST`, the prefill through cuBLAS (21 cuBLAS calls in 4 files).
+- The derived copies of a checkpoint (the `ent`, `f11`, `f12`, `gdec`, `kc10` and `p7` formats). M1 needs none.
+- The features built on the CUDA virtual-memory calls (`cuMem*`, 63 call sites in 6 files). `STBL_DIRECT_SLOT` is one of them, and it is off by default.
+
+## 2. The rules this plan follows
+
+| Rule in CONTRIBUTING | In this plan |
+|---|---|
+| Same weights | The Mac reads the released bits and decodes MXFP4, MXFP8 and E8M0 in the shaders. No requantizing or repacking for Metal is planned in the first port. |
+| Existing kernels stay as they are | No `.cu` kernel file is edited. The Metal kernels are new files beside them. Where a host file holds device code, the macOS branch of the Makefile takes a Metal twin of it. A short guarded hook is the second choice (Phase 1). |
+| Same output | A Mac cannot be compared with `main` on the same hardware. CONTRIBUTING says what to attach then: the branch's raw data alone. This plan adds two checks of its own: whether Metal gives CUDA's bits (Phase 0, item 4), and the comparison with the official implementation of Section 5.6 of the technical report (section 7). |
+| Not slower, same measurement | The CUDA build must not change: the maintainers compare the built library with `main`'s function by function, and `scripts/cmp_build.sh` is the script for it. A macOS speed check needs a cold-start protocol that needs no root (open question 2). |
+| No machine-specific numbers, nothing needs root | The cache size comes from what the engine measures when it loads. A tuned constant says which Mac it was tuned on. `iogpu.wired_limit_mb` is not changed (setting a sysctl needs root). |
+| Model-specific code stays with its model | M1's Metal kernels go in `stbl/models/mistral_large5/`. The shared ones go in `stbl/metal/`. |
+| No renames | The C entry points, options, environment variables and log lines keep their names. The library is still called `libstbl.so`; `ctypes` loaded a Mach-O dylib of that name (section 3.7). |
+| New dependencies | None for Python. The build needs Xcode's Metal toolchain (open question 4). |
+| Clear errors | The macOS `doctor` names what is missing: Xcode, the Metal toolchain, a Python of 3.12 or later. |
+| Documentation says only what was checked | This file says "plan" wherever it is one. |
+
+## 3. What was measured
+
+All of section 3 was measured on one machine: an Apple M2 Max (12 CPU cores), 32 GiB of memory, macOS 26.6.2, pages of 16 KiB, its internal SSD, Xcode 27.2 with its Metal toolchain (`xcrun metal --version` prints Apple metal version 32023.922), Apple clang 21.0.0 and Python 3.14.6 from Homebrew. The commands that identify such a Mac:
+
+```sh
+sw_vers
+sysctl -n machdep.cpu.brand_string
+sysctl -n hw.memsize
+sysctl -n hw.pagesize
+xcrun --find metal
+xcrun metal --version
+```
+
+**No model was run.** These are compile checks and microbenchmarks. The probe programs were throwaway and are not in the repository. Each row says how its number was taken, so that it can be taken again, and Phase 0 turns the ones the design depends on into tests that stay.
+
+### 3.1 This Mac and the DGX Spark
+
+| | DGX Spark (technical report, Section 2.1) | This Mac (measured for this plan) |
+|---|---|---|
+| Memory | 121.7 GiB, shared by the CPU and the GPU | 32 GiB, shared. Metal's `recommendedMaxWorkingSetSize` is 24.96 GiB. |
+| SSD, reading 2 MiB pieces | 11.35 GiB/s: io_uring, `O_DIRECT`, 16 in flight, the largest file of DeepSeek-V4.1-Flash-1017 | 6.2 GiB/s: `pread` with `F_NOCACHE`, 4 to 32 in flight, random offsets of a 48 GiB file (1.5 times the memory, so the page cache cannot hold it), 4 seconds per setting |
+| GPU reading memory | 222.0 GiB/s: the best over three buffers of 2 GiB (the vendor's figure is 273 GB/s) | 344 GiB/s: a kernel that sums a 4 GiB shared buffer, the best of 6 runs, by GPU timestamps (Apple lists 400 GB/s for the M2 Max) |
+
+So this Mac reads its SSD at about 55% of the Spark's rate and its memory at about 155%. An engine that is limited by the SSD is limited more here. Only this Mac's SSD and GPU were measured.
+
+### 3.2 What Metal reports
+
+| Property | Value |
+|---|---|
+| Memory | Unified. `recommendedMaxWorkingSetSize` 24.96 GiB. |
+| Largest single buffer (`maxBufferLength`) | 18.72 GiB |
+| Threadgroup memory (`maxThreadgroupMemoryLength`) | 32,768 bytes |
+| Threads per threadgroup | 1024 at most |
+| SIMD-group width (`threadExecutionWidth`) | 32 |
+| GPU families | apple7, apple8, metal3, metal4. Not apple9. |
+| `sysctl iogpu.wired_limit_mb` | 0 (the default) |
+
+### 3.3 What the shader language accepted
+
+Each item is a small kernel that was compiled on this Mac at run time (`makeLibrary(source:)`). Where a row says "ran", the kernel also ran and gave the expected result.
+
+| Item | Result |
+|---|---|
+| Offline build: `xcrun -sdk macosx metal -std=metal3.1 -c kernel.metal -o kernel.air`, then `xcrun -sdk macosx metallib kernel.air -o kernel.metallib` | Both commands ran as written and made the library. |
+| `bfloat` load, convert and store (Metal Shading Language 3.1) | Compiled |
+| `simdgroup_matrix` of 8 by 8 in `half`, `float` and `bfloat` | Compiled |
+| `atomic<float>` with `fetch_add`; 32-bit `atomic_fetch_max` | Compiled |
+| `simd_shuffle_xor`, `simd_shuffle_down`, `simd_broadcast`, `simd_ballot`, `simd_sum`, prefix sums | Compiled |
+| `fma`, `precise::exp`, `precise::tanh`, `precise::log`, `precise::sin`, `rsqrt` | Compiled |
+| `popcount`, `clz`, `ctz`, `reverse_bits`, `mulhi`, `extract_bits`; `half`; templated kernels; a threadgroup array of 32,768 bytes | Compiled |
+| `#pragma METAL fp contract(off)`; `#pragma METAL fp math_mode(safe)` (language 3.2); `MTLCompileOptions.mathMode = .safe` with precise functions | Compiled |
+| Language 4.0 with `metal_tensor` and the `MetalPerformancePrimitives` header | Compiled only |
+| A kernel that reads through a table of 64-bit values taken from `MTLBuffer.gpuAddress`, cast with `reinterpret_cast<device const float*>(ulong)` | Ran, with `useResource` on the buffers |
+| 64-bit `atomic_fetch_max_explicit` on an `atomic_ulong` | **Did not compile.** The CUDA sources use 64-bit atomics only as `atomicAdd` on counters (for example the mismatch counters of the self-check kernels); 64-bit add was not tried. |
+
+### 3.4 Moving the weights: SSD, CPU and GPU
+
+| Measured | Result |
+|---|---|
+| `pread` with `F_NOCACHE`, 2 MiB at random offsets of the 48 GiB file | 2 in flight 3.91 GiB/s. 4, 8, 16 and 32 in flight 6.19 to 6.22 GiB/s. |
+| `MTLIOCommandQueue` loading into a shared buffer, the same file | 7.3 to 8.9 GiB/s, **but through the page cache**: after it ran, `pread` over the same file read 8.0 GiB/s instead of 6.2. It is not an `O_DIRECT` replacement and the plan does not use it. |
+| `pread` of 2 MiB pieces straight into a 1 GiB anonymous `mmap` region wrapped with `makeBuffer(bytesNoCopy:)` | The CPU's checksum of the bytes equals the GPU's. The GPU reads what `pread` wrote, with no copy. |
+| 16 `pread` readers at 6.17 GiB/s on a cold 48 GiB file while the GPU kernel streams | The GPU kernel: median 330 GiB/s, best 336. That is about 4% below 344 GiB/s alone. |
+
+### 3.5 Round trips between the CPU and the GPU
+
+| Measured | Result |
+|---|---|
+| Waiting for one tiny kernel, `waitUntilCompleted` | median 138.6 µs (10th to 90th percentile: 110.9 to 214.9) |
+| The same, spinning on the command buffer's `status` | 132.9 µs (119.2 to 158.4) |
+| The same, completion handler and a semaphore | 149.8 µs (120.3 to 211.0) |
+| The same, the GPU signals an `MTLSharedEvent` and the CPU spins on it | 121.7 µs (99.0 to 146.7) |
+| 1, 25 and 100 dependent tiny kernels in one command buffer, then a spin | 133, 212 and 449 µs |
+| Dependent dispatches in one serial compute encoder | 1.2 to 1.6 µs of GPU time and 0.10 to 0.17 µs of CPU time each; 1000 of them take 1.5 to 1.7 ms |
+| 2000 small command buffers one after another | 16 to 17 µs each, the CPU's encoding included |
+| A value stored by a kernel, read by the CPU while a kernel that follows it in the same command buffer still runs | Not visible until that kernel ended: the CPU saw it at 8112 µs, after an 8 ms kernel, and the command buffer ended at 8150 µs. Not measured: the later kernel in another command buffer, or an event signal in between. |
+| A kernel that spins on a flag the CPU stores later | It saw the flag in 2 of 10 runs. The others ran to their iteration limit (about 18 s). |
+
+What the engine can rely on: a round trip between the CPU and the GPU costs 0.12 to 0.21 ms, a kernel inside one command buffer costs microseconds, and neither side can poll the other's memory while work is running. The CUDA engine waits on the host for each layer's router scores (`cudaEventSynchronize(m->route_ev[il & 1])` in `stbl/core/moe_sched.cu`) and decides the expert reads there. That is at least one round trip per layer. For a model of 40 layers, these numbers alone make 5 to 8 ms per token.
+
+### 3.6 A 4-bit decode kernel
+
+A GEMV over MXFP4 weights (E2M1 codes and one E8M0 scale per 32): 1,048,576 rows of k = 4096, 2.125 GiB in all, one SIMD-group per row, fp32 decode and FMA. Its result matches a CPU reference in double to a relative error of about 2e-7.
+
+| Kernel | GiB/s |
+|---|---|
+| Read-only kernel with the same access pattern (it sums the bytes) | 356 to 363 |
+| Decode by a lookup table; by arithmetic | 131.4; 131.3 |
+| With more independent work per lane; all loads issued first | 126.7; 123.9 |
+| 2, 4 and 8 rows per SIMD-group sharing the activation | 132 to 134 |
+| A 256-entry table in threadgroup memory | 133.1 |
+
+Every variant reads 124 to 134 GiB/s, 34 to 37% of the read-only kernel. The cause was not found. A plain port of the decode loop would use about a third of the memory bandwidth.
+
+### 3.7 The host code on macOS
+
+| Measured | Result |
+|---|---|
+| `ent_decode.o`, `img_resize.o`, `gdec_cpu.o`, `entconv`, `entxconv`, `f12conv`, `f12resconv`, built by hand with the Makefile's flags (including `-march=armv8-a+crc`, which the Makefile uses on arm64) | All seven compiled, unchanged, with no diagnostic. `make` itself was not run. |
+| The 20 CPU-only tests of CONTRIBUTING, in a fresh virtual environment (`requirements.txt`, the images packages, `jinja2`) | 19 pass. `test_mistral_images.py` fails one check: 3 of 65 images do not equal the official BF16 pixel values bit for bit (the PNG RGB images of 55 by 57 with seed 5, 333 by 777 with seed 7 and 1000 by 999 with seed 8; the grids are equal), with Pillow 12.3.0 and opencv-python-headless 5.1.0. The cause was not looked into. Two tests need network access (they look up sizes on Hugging Face) and two need `jinja2`. |
+| `ctypes.CDLL` on a dylib named `libstbl.so` | It loaded, and a probe function returned the expected value. The linker signed it ad hoc. |
+| `stblarge doctor` | "this is Darwin; the engine runs on Linux (it reads the checkpoint through io_uring, a Linux interface), so nothing was checked". Exit status 2. |
+| `stblarge list` | It ran, printed "No models here" and the places it looked in, and exited with status 0. No model had been downloaded on this Mac; the case with a model present was not tried. |
+| Python | `/usr/bin/python3` is 3.9.6. `pyproject.toml` asks for 3.12 or later, so a macOS install needs another Python (the one measured here came from Homebrew). |
+| The host code with CUDA types declared by a header of about 60 lines: `model.cu` and what it includes, through `clang++ -std=c++17 -fsyntax-only -x c++` | 194 errors. 93 are in `core/pf_fast.cu` (cuBLAS, not in the first port), 28 in the io_uring reader (replaced in Phase 1), 26 in the derived stores (`ent_store.cu`, `gdec_store.cu`), 8 in `models/mistral_large5/prefill.cu`, and the rest in `row_table.cu`, `optlib.cu`, `moe_sched.cu` (`cudaEventRecordExternal`), `calib.cu`, `engine_load.cu` and a few more. **A syntax check only: nothing was built or run.** |
+| The files of that kind | Of 130 `.cu` files that are not kernel files, 112 contain no device code at all. |
+
+## 4. What ties the engine to CUDA and to Linux
+
+Counts are at commit 8d9c3b3, over the 271 tracked `.cu` and `.cuh` files under `stbl/`. The pattern is what `grep -E` was given.
+
+| Construct (pattern) | Uses / files | On Metal |
+|---|---|---|
+| Kernels (`__global__`) | 476 / 124 (154 in `ops/`, 39 in `mistral_large5`) | Written again in Metal Shading Language. This is the bulk of the work. |
+| Tensor-core instructions (`mma.sync` 60 / 33, `ldmatrix` 20 / 4) and `cp.async` (90 / 17) | in the prefill paths | Not translated. Metal has `simdgroup_matrix` and no asynchronous copy, so these kernels are designed again (Phase 5). |
+| Warp shuffles (`__shfl*_sync`) | 235 / 61 | `simd_shuffle*`, `simd_sum`, `simd_ballot` |
+| Atomics (`atomicAdd`, `atomicMin`, `atomicMax`, ...) | 61 / 30 | Metal atomics. The 64-bit uses are `atomicAdd` on counters; 64-bit add was not tried (section 3.3). |
+| Explicit rounding (`__fadd_rn`, `__fmul_rn`, `__fmaf_rn`, `__fdiv_rn`, `__fsqrt_rn`, `__frcp_rn`) | 1317 / 89 | `fma` and precise functions, with `fp contract(off)` and safe math |
+| Programmatic dependent launch (`cudaGridDependencySynchronize`, `cudaTriggerProgrammaticLaunchCompletion`, `cudaLaunchAttributeProgrammaticStreamSerialization`) | 4 call sites, in `ops/common.cuh` and one more file | An ordinary dispatch. `STBL_PDL=0` already turns it off. |
+| CUDA graphs (`cudaGraph*`) and `cuStreamWriteValue32` | 4 / 2 and 8 / 3 | No graphs. `STBL_GRAPH=0` already makes plain launches, and a dispatch is cheap (section 3.5). |
+| Dynamic shared memory (`extern __shared__` 68 / 45, `cudaFuncSetAttribute` 39 / 19) | | The limit measured here is 32 KiB per threadgroup (Phase 0, item 8). |
+| The runtime (`cudaMalloc` 129 / 49, `cudaMallocHost` 45 / 24, `cudaMemcpyAsync` 253 / 72, `cudaStreamSynchronize` 122 / 55) | | The shim (section 5.3) |
+| cuBLAS (21 calls / 4 files), `cuMem*` (63 / 6) | | Not in the first port |
+
+The link to Linux: files under `stbl/core`, `stbl/ops`, `stbl/model.cu` and `stbl/models/mistral_large5` that mention io_uring (22), `O_DIRECT` (10), `/proc/` (8), `MemAvailable` (8), `posix_fadvise` (6), `cpu_set_t` (5), `MAP_POPULATE` (1) and `STATX_DIOALIGN` (1). In Python, `doctor.py` (Linux only), `run.py` (`RLIMIT_MEMLOCK`, `nvcc` and `CUDA_HOME` messages), `serve.py` (`/proc/self/status`) and `scripts/bench_suite.py` (`/proc/uptime`, the boot id, `/proc/buddyinfo`). `vision_mem.py` already has a fallback without `/proc`.
+
+One fact makes the plan possible. Every kernel the recipes use is a C function in `kernels.h` that takes raw pointers and a stream, for example `stbl_ml5_mx_gemv(y, W, E, x, rows, k, n, m->st)`. Below that line is CUDA. Above it is host C++: the expert cache, eviction, prefetch and the scheduler.
+
+## 5. The strategy
+
+### 5.1 The decision
+
+**Keep the engine's host code, and put Metal under it.** Three layers change and everything above them stays.
+
+```
+Python: run, serve, doctor, list          small macOS branches in doctor, run and serve
+   |  ctypes, stbl/stbl.h
+libstbl.so (a Mach-O dylib under that name)
+   |- the engine's host code               unchanged: stbl/core/*.cu, models/*/recipe.cu, model.cu
+   |      compiled as C++ on macOS, against
+   |- a CUDA runtime shim on Metal         new: stbl/metal/
+   |- the kernel entry points of kernels.h new: the same C functions, in Metal Shading Language
+   |- the reader                           new: pread with F_NOCACHE, in place of io_uring
+```
+
+The expert cache, eviction, prefetch, the scheduler and the loaders live in `stbl/core/`: 114 files and about 23,400 lines. Porting under the C functions keeps one copy of them.
+
+### 5.2 The alternatives
+
+| Alternative | Why not |
+|---|---|
+| A. A backend interface through the engine, with the CUDA code behind it | It touches nearly every file of `stbl/core/` and every recipe: the files that `scripts/cmp_build.sh` compares, and the rule "Existing kernels stay as they are". |
+| B. A separate Metal engine | It writes the cache, eviction, prefetch and scheduling again. The two copies drift. |
+| C. The shim and Metal kernels under the C functions (chosen) | The host code is shared. The cost is a runtime shim and a rewrite of the kernels. |
+| D. MLX, ggml or llama.cpp as the compute backend | It adds a large dependency and puts the arithmetic in someone else's kernels, so the exactness arguments and the comparison of Section 5.6 would be about those kernels. |
+| E. Translating the `.cu` kernels by a tool | Not tried. The kernels are written around instructions without a Metal counterpart (`mma.sync`, `cp.async`, block-scaled FP4 and FP8 MMA), so a translation would end as a rewrite. |
+
+### 5.3 The pieces
+
+**The host code on macOS.** The `.cu` files of the host side are compiled as C++ (`-x c++`) against shim headers that stand in for `cuda_runtime.h`, `cuda.h`, `cuda_bf16.h` and `cuda_fp8.h`. The shim does not define the device built-ins (`threadIdx`, `__shfl_sync`, ...): device code that is left in a host file fails to compile, and cannot run silently on the CPU. On M1's path three host files hold device code: `core/leaf.cu` (3 kernels), `core/sample.cu` (4) and `models/mistral_large5/prefill.cu` (1 kernel and 2 launches). By their header comments, `leaf.cu` is the draft head's runner-up in the verify forward, `sample.cu` is the sampling of `serve.py`'s Sampler on the GPU, and `prefill.cu` is the layer-wise prefill, so the plan makes each twin with the feature it serves (Phase 1 item 6, Phase 3 and Phase 4). `core/pf_fast.cu` and `models/mistral_large5/prefill_fast.cu` (cuBLAS) are not in the first port.
+
+**Memory and pointers** (a proposal; Phase 0, item 1). The shim owns the buffers. A device pointer that the engine holds is the GPU address of a shim-owned `MTLBuffer` (`gpuAddress` plus an offset); kernels receive it as a 64-bit value and cast it (section 3.3: this ran). Pinned host memory (`cudaMallocHost`) is a CPU pointer into a shim-owned buffer; the launcher turns such a pointer into its GPU address from a table of intervals, since the engine passes `route_h` straight to kernels. `cudaMemcpy` and `cudaMemset` are `memcpy` and `memset`, or blits, on the owning buffer. The expert cache is anonymous `mmap` memory wrapped with `makeBuffer(bytesNoCopy:)`, in buffers of at most 18.72 GiB, and the reader fills its slots directly. The closest path the engine has is `STBL_DIRECT_SLOT` (off by default): there the cache is host memory mapped for both processors, made with `cuMemCreate`, and the reads land in its slots. Phase 1 checks how much of that path a Mac can reuse, with an `mmap` allocation in place of `cuMemCreate`.
+
+**Streams, events and graphs.** A stream is a command queue with one open command buffer and one open serial compute encoder. `cudaEventRecord` encodes a signal on an `MTLSharedEvent`. `cudaEventSynchronize` ends the command buffer and waits: the fastest wait that was measured is the GPU signalling an event while the CPU spins (section 3.5). `cudaStreamWaitEvent` encodes a wait. The `cuStreamWriteValue32` calls become a one-thread kernel. The CUDA graph is off (`STBL_GRAPH=0`), and so is programmatic dependent launch (`STBL_PDL=0`).
+
+**Kernels.** Each C function of `kernels.h` gets a Metal kernel (`.metal`) and a launcher (Objective-C++, `.mm`: metal-cpp is not installed on the measured Mac, so this adds no dependency). The launcher finds the pipeline for the entry point and its template arguments, sets the arguments, and dispatches on the stream's encoder. Templates become explicit Metal instantiations or function constants. The library is built offline (`xcrun metal`, then `metallib`; section 3.3) and read when the engine loads. Sources are compiled with `fp contract(off)` and safe math, because Metal's default is fast math and a kernel that is built without them changes its rounding without any error. A canary kernel whose result changes under contraction or fast math guards the flags (section 7).
+
+**The reader.** A pool of threads that call `pread` on a file opened with `F_NOCACHE`, in pieces of 2 MiB, with 8 reads in flight to start (4 to 32 gave the same rate, section 3.4). It implements the same interface as `core/io_uring.h` (`Piece`, `UrReq`, `Uring`, `PfJob`, `IoStats`), so the scheduler above it does not change. The Linux-only declarations in that header get a short guarded hook.
+
+**Memory sizing.** The engine sizes its expert cache from `MemAvailable` in `/proc/meminfo`, and macOS has no such counter. Section 5.4 says what replaces it, and how the memory the engine takes is limited.
+
+**Python.** `doctor`, `run` and `serve` get macOS branches. The library keeps the name `libstbl.so`. `make` gets one branch for Darwin; the rules for Linux are not touched.
+
+### 5.4 How much memory it takes, and how to limit it
+
+Apple silicon has one memory for the CPU and the GPU, so the memory the engine uses is what it holds on both sides together. This section writes down what limits the CUDA engine today, and what the plan does on a Mac.
+
+**Today, on Linux.** Read from `stbl/core/engine_load.cu`, `stbl/run.py`, `stbl/serve.py` and the README; the options were checked with `--help` on the Mac. Nothing here was measured. The engine allocates the resident weights, its buffers, and the KV and state buffers of `--ctx` first. The expert cache gets what is then available (`MemAvailable`) less a headroom: 4 GiB plus 4 KiB per position of `--ctx` by default, about 4.1 GiB at the 32,768 of `stblarge run`. The cache is not made larger than it can fill (`cache_cap`). `stblarge run` leaves nothing more free by default, so it takes the largest cache that fits. `stblarge serve` leaves 15 GiB free in all.
+
+| Option | What it limits |
+|---|---|
+| `--reserve GIB` (`run`, `serve`) | Leaves that much more memory free, beyond the headroom. The README says the answers stay the same. |
+| `--headroom GIB` (`serve`) | Replaces the engine's headroom; `--reserve` adds to it. |
+| `--cache-max-gib GIB` (`serve`) | An upper bound of the expert cache. `run` has no such option; the engine reads the variable `STBL_CACHE_MAX_GIB`, which `serve` sets from it. |
+| `--ctx N` | The KV and state buffers, which are allocated before the cache is sized. |
+| `--session-budget-gib GIB` (`serve`) | Host memory for the saved states of other conversations (default 2). |
+
+No option limits the resident weights and the fixed buffers: they are the least memory the model needs.
+
+**On a Mac, the plan:**
+
+- These options and variables stay as they are. They are in the Python files and in the one block of `engine_load.cu` that sizes the cache, and the plan replaces only the number that block starts from.
+- The cache gets the smaller of two numbers: Metal's working set less what the shim already holds (24.96 GiB on the measured Mac, section 3.2), and the memory that the system has free after the load, less the headroom. So the default does not use all of the memory. Which counters of macOS say how much is free is open (Phase 0, item 10).
+- The shim allocates every device buffer, so it can count them, and an allocation that would pass the budget fails with a message that names the option to change.
+- A user can raise the working set only with a system setting that needs root, `iogpu.wired_limit_mb` (0, the default, on the measured Mac). The engine does not change it. Whether Metal's working set follows it was not tested.
+- The options must change the speed and not the output, as the README says of `--reserve`. Section 7 checks that on the Mac.
+
+A smaller cache means more experts read from the SSD for each token, so the speed falls. Each expert that misses the cache also takes longer to read than on a DGX Spark: the measured SSD reads 6.2 GiB/s against 11.35 GiB/s (section 3.1). How much slower M1 gets was not measured. What `run` leaves free by default on a Mac is a question for the maintainers (section 9, question 8).
+
+## 6. The phases
+
+### Phase 0: settle the open questions (M)
+
+Each item is a question that changes the design, how to answer it, and what ends it.
+
+1. **Pointers and residency.** Can the model of section 5.3 work with a cache of about 25 GiB in buffers of at most 18.72 GiB? How many buffers can a command buffer use through `useResource` or a residency set? How do the kernels that read pointer tables built by the host (the grouped expert kernels) get GPU addresses into those tables? The measured 32 GiB Mac must stay below the working set (24.96 GiB), so a larger test needs a Mac with more memory. *Ends with:* a test that does this with the number and sizes of the buffers the M1 load will use.
+2. **What the CPU can see, and when.** The engine's layer pattern is: router scores are written to host-visible memory, an event is recorded, the host waits and decides the reads, and the GPU goes on with the shared expert queued behind the event. Measure whether data written before an event signal is visible once the CPU sees the event while later work of the stream still runs, with the signal between two encoders and between two command buffers, and what ending a command buffer at each such event costs. *Ends with:* the rule the shim follows at `cudaEventRecord`, and its cost per layer.
+3. **The round trip of each layer.** At least 0.12 to 0.21 ms per layer (section 3.5). Does the first port live with it, or is a GPU-side lookup of the expert cache worth building first (when every expert of a layer is cached, no host step)? *Ends with:* a ceiling on tokens per second, written here as arithmetic from measured numbers (the round trips, and the bytes read per token over 6.2 GiB/s), and the decision.
+4. **Where Metal gives CUDA's bits.** M1's kernels fix the order of each sum lane by lane. The comment in `kernels_ml5_mx.cu` says: lane l of a warp takes the FMA chain over i = l, l + 32, ..., then the warp's xor butterfly with 16, 8, 4, 2, 1. A SIMD-group on this GPU is 32 lanes wide, and `simd_shuffle_xor` compiled, so the same order can be written in Metal. A kernel that uses only IEEE operations (add, multiply, `fma`, division and square root with correct rounding, conversions) can then give the bits of its CUDA twin. The calls that are not required to agree are the library functions: M1's kernel files call `expf` 10 times, `rsqrtf` 7, `exp2f` 3, `tanhf` 2 and `log1pf` once, and the shared ops of the build call `expf` 29 times, `rsqrtf` 6 and `exp2f` 4 (call sites in the source). The Makefile does not use fast math, so the CUDA side is the accurate library. Where a CUDA kernel writes a multiply and an add without the explicit intrinsics, the compiler may have fused them; the SASS of the DGX Spark build says whether it did (`scripts/cmp_build.sh` already reads SASS). Run each such function with the same inputs on a DGX Spark and on the Mac (every one of the 2^32 floats, where the function can be isolated) and compare. *Ends with* one of two results, each written here. The bits agree for every function M1 calls: the port aims at the tokens of `main` on a DGX Spark, and "Same output" is checked directly. They do not: the Mac build has its own output, checked against the official implementation (section 7), and the differing functions are listed here.
+5. **The 4-bit decode kernel.** Section 3.6. Things to try: packed arithmetic where it stays exact (the product of an E2M1 and an E4M3 value has at most 6 significant bits, so it is exact in `half`), fewer instructions per value, `simdgroup_matrix` across the positions of a step (`kMaxPos` is 8), more rows per threadgroup, and the GPU counters in Xcode. *Ends with:* a kernel at 70% or more of the read-only kernel (a proposed bar), or the counter data that explain the limit.
+6. **Versions.** The lowest macOS, Xcode and Metal language version, and the lowest Apple GPU family (this Mac has apple7 and apple8). Does `makeLibrary(source:)` work on a Mac with only the Command Line Tools, which would remove Xcode from the build (open question 4)? *Ends with:* a stated minimum and the test on it.
+7. **The GPU time limit.** How long a command buffer can run before macOS stops it, since the display shares the GPU. It sets how prefill is cut up. *Ends with:* the longest safe duration, measured, and the rule for cutting.
+8. **Threadgroup memory.** List the dynamic shared memory that the kernels on M1's path request (the `cudaFuncSetAttribute` sites in `ops/prefill_xsum.cu`, `ops/expert_cols.cu`, `kernels_ml5.cu`, `kernels_ml5_pf.cu`, `kernels_vision.cu` and others) against 32 KiB. *Ends with:* the kernels that need another layout.
+9. **The reference data and the speed protocol.** The official implementation of M1 runs on a machine that can hold the model. Someone with a DGX Spark runs it twice for each prompt (the official and the official again, as Section 5.6 asks) and, with the same prompts, `main`. A macOS cold-start protocol for the speed check needs an issue (CONTRIBUTING, "Same measurement"). *Ends with:* the reference files, and the issue.
+10. **Memory limits.** (a) What happens when a process's Metal allocations pass `recommendedMaxWorkingSetSize`: an error, a slowdown, or paging? A test past 24.96 GiB needs a Mac with more memory (the one of section 3 must stay below it, as item 1 says). (b) Does `MTLDevice.currentAllocatedSize` follow what the shim allocates, so that the shim can hold the budget? (c) Which counters of macOS (the free, inactive, speculative and purgeable page counts of `vm_statistics64`, the compressor, `memory_pressure`) say how much can be taken without swapping, after a load that has read the shards? (d) M1's fixed part: the resident weights, the stage buffers, and the KV and state buffers at `--ctx`. (e) Do `--cache-max-gib`, `--reserve`, `--headroom` and `--ctx` change only the speed? *Ends with:* the formula of the budget and its default for `run` and `serve`, the least memory that M1 runs in, and the test that holds them.
+11. **The kernel list and the test vectors.** Which entry points does a run of M1 launch, and what do the CUDA kernels read and write? Phase 3 item 1 needs the first, and Phase 3 item 2 the second. One run of M1 on a DGX Spark, with the settings of Phase 3 item 4, records each launch of an entry point of `kernels.h`: its name, its shape and its inputs and outputs. *Ends with:* the list of entry points (the shared ones and M1's), each with the shapes it is called with, and the recorded inputs and outputs as the vectors that the kernel tests read. The recording tool is a probe and stays out of the repository.
+
+### Phase 1: the host side on a Mac, without a GPU (M)
+
+1. The `Makefile` branch for Darwin. The host-only programs build (section 3.7), and the library builds against a shim whose GPU calls fail with a clear error.
+2. A macOS `doctor`. Its checks: the macOS version, the chip and its GPU family, the memory and Metal's working set, the page size, the Metal toolchain, the library, the Python packages and version, the model, its copies, that an `F_NOCACHE` read of the checkpoint works, and the read speed. The same ok, note, warn and FAIL, and the same exit statuses as `docs/doctor.md`, which gets a macOS section in the same change.
+3. The reader of section 5.3, with a test that reads patterns of pieces and compares every byte with the file.
+4. The memory sizing of section 5.4, with the limits that exist today.
+5. The POSIX gaps: `posix_fadvise` with `POSIX_FADV_DONTNEED`, `O_DIRECT`, `cpu_set_t`, `MAP_POPULATE`, `STATX_DIOALIGN`, and `/proc` in `serve.py` and `scripts/bench_suite.py`. Pages are 16 KiB: `doctor` today fails a kernel with pages larger than 4 KiB only when `STBL_UPLOAD_STAGE=0`.
+6. The device code in host files: `core/leaf.cu`, `core/sample.cu` and `models/mistral_large5/prefill.cu` get Metal twins that the Makefile takes on macOS. Until the feature a twin serves is built (the layer-wise prefill in Phase 3, the sampler and the draft head in Phase 4), its device part fails with a clear error. A short guarded hook is the second choice.
+7. The three pixel mismatches of section 3.7, understood and fixed, or written down as a difference of macOS.
+
+*Exit:* `stblarge doctor` on a Mac gives a verdict. `stblarge list` works. The 20 CPU-only tests pass, or the exception is documented. The reader test passes. The Linux build is compared with `main`'s by `scripts/cmp_build.sh`.
+
+### Phase 2: the CUDA runtime on Metal (M)
+
+1. The core of the shim, all as section 5.3 says, in two parts that do not wait for each other. (a) Memory: allocation, the table between CPU pointers and GPU addresses, pinned host memory, `cudaMemcpy` and `cudaMemset`. It follows the pointer model that Phase 0 item 1 ends with. (b) Streams, events, errors (with the names that `CK()` prints) and the device queries the engine makes. It follows the event rule that Phase 0 item 2 ends with.
+2. The launch helper: it finds the pipeline, translates pointers, sets arguments and dispatches. The `cuStreamWriteValue32` calls become a one-thread kernel that goes through it. It needs the library of item 4.
+3. A few new C entry points beside the existing ones, for tests: allocate, copy in and out. `stbl/test_kernels.py` uses CUDA tensors from torch, so the Mac tests use numpy and `ctypes`.
+4. The Metal library: the offline build of the `.metal` files with `fp contract(off)` and safe math (section 5.3), the library read when the engine loads, and the canary kernel of section 7.
+5. The budget of section 5.4: the shim counts the bytes it holds, and an allocation that would pass the budget fails with a message that names the option to change. A test allocates past a small budget.
+
+*Exit:* a test of every shim function against the CPU. A test with two streams and events that orders work across them. The pointer-table kernel. Every error path prints the name of what failed. The canary kernel gives the result of unfused IEEE operations with the build flags, and another result without them.
+
+### Phase 3: NemoChonk decode and prefill, correct (L)
+
+1. The kernels in the order a forward pass meets them: the wide residual's reads and writes (three BF16 streams), MXFP8 activation quantization, the clamped squared ReLU, Gated DeltaProduct (convolution, records, recurrence, gated norm), the sparse MQA with its fp8 cache and the DSA indexer, the routers, the routed experts' MXFP4 products, the RMSNorm modules, and the output head (`stbl_step` returns its argmax). That is the 33 entry points of M1's header and the shared ones that Phase 0 item 11 lists, and the twin of `prefill.cu`. The two tensor-core forms of M1's prefill (`stbl_ml5_xtc_limbs` and `stbl_ml5_xtc`) wait for Phase 5 item 3: `STBL_ML5_PF_XTC=0` runs `stbl_ml5_xpf` instead, with the same outputs bit for bit (`prefill.cu` says so). The sampler (`core/sample.cu`) comes with Phase 4, and the draft head's leaf (`core/leaf.cu`) with the draft head.
+2. Each kernel comes with a test against a CPU reference in double, and against reference vectors that the CUDA kernel produced on a DGX Spark. The conversions (E4M3, E8M0, BF16) are tested over all of their codes, and over all 2^32 floats for encoding.
+3. The layer-wise prefill is the exact path: `prefill.cu` says each output is bit for bit what the decode path computes for that position. Metal's version keeps that property for its own decode path.
+4. Everything runs with `STBL_GRAPH=0`, `STBL_PDL=0`, `STBL_ML5_PF_XTC=0` (item 1) and `STBL_CALIB=0` (the calibration is Phase 5 item 4), without the draft head (`STBL_DSPARK=0`) and without images.
+
+*Exit:* M1 generates on the Mac. The Mac's logits are compared as section 7 says. Prefill, verification and decode give the same bits on the Mac, whatever the batch of positions.
+
+### Phase 4: `run` and `serve` on a Mac (M)
+
+1. Sessions and sampling in `run` and `serve`. The twin of `core/sample.cu` (4 kernels) is made real here: it is the GPU part of `serve.py`'s Sampler.
+2. The draft head (`mtp.cu`; on by default on CUDA; whether it is on by default here is decided with the Mac's measurements). The twin of `core/leaf.cu` (3 kernels) is made real with it.
+3. Images: the vision tower's kernels (`kernels_vision.cu`, 6 kernels) and its host code (`vision_tower.cpp`, `vision_pre.py`); `docs/images.md` gets a macOS note.
+4. The macOS install steps are written for the README by the maintainers, and every command in them is run as written.
+
+*Exit:* from a fresh clone, the README's steps and one `stblarge run` and one `stblarge serve` work on a Mac, and the copies a run needs are made by `run` and `serve` the first time.
+
+### Phase 5: speed (L)
+
+1. The round trips, as Phase 0 item 3 decides.
+2. The decode kernels at the bar of Phase 0 item 5.
+3. A prefill on `simdgroup_matrix`. The CUDA tensor-core prefill adds each aligned block of 32 products exactly as integers (`kernels_ml5_xtc.cu`, `ops/prefill_xsum.cu`). The Metal version needs its own argument for its accumulation, tested with inputs built to break it, and not assumed.
+4. The calibration (`core/calib.cu`), the cache sizing against swap and memory pressure, the prefetch depth, and the overlap of reads with compute (section 3.4: the GPU lost about 4% while 16 readers ran).
+5. Tuned constants, each with the Mac it was tuned on.
+
+*Exit:* the speed check of the README, run under the macOS protocol of Phase 0 item 9, with the machine and the model named next to every number.
+
+### Phase 6: more models and formats (L each)
+
+One model per pull request, as CONTRIBUTING asks, in the order of their size and of the kernels already written. The derived copies come last.
+
+### Steps and their dependencies
+
+The steps below are the items of the phases above. An item is split where its parts can start or end on their own (2.1a and 2.1b, the kernel groups 3.1a to 3.1g, 0.9a and 0.9b), and the exit of a phase is a step of its own when something waits for it (E1, E3a, E3b). The numbers are those of the items, and are not an order of work: 2.2 waits for 2.4, and 3.3 waits for 3.4. This is a proposal for the order, made from the plan and from reading the code. Nothing in it was measured.
+
+An arrow from A to B means that B starts from A's result: B cannot begin, or cannot be finished, before A is done. Only the arrows that other arrows do not imply are drawn and listed, so a step lists the last things it waits for, and it also waits for everything that those wait for. The figures show three parts of the plan, and a grey dashed box in one is a step of another. Boxes with round ends are the spikes of Phase 0, hexagons end a phase or check it, and the colours are the phases.
+
+**Figure 1.** Phases 0 to 2: the spikes, the host side and the shim.
+
+```mermaid
+flowchart LR
+    n0_1(["0.1 Pointer model<br/>and residency"])
+    n0_2(["0.2 What the CPU sees<br/>at an event"])
+    n0_3(["0.3 Round trip<br/>of each layer"])
+    n0_4(["0.4 Bits equal<br/>to CUDA's?<br/>(DGX Spark)"])
+    n0_5(["0.5 4-bit decode<br/>throughput"])
+    n0_6(["0.6 Minimum<br/>versions"])
+    n0_7(["0.7 GPU time<br/>limit"])
+    n0_8(["0.8 Threadgroup<br/>memory audit"])
+    n0_9a(["0.9a Official<br/>reference data<br/>(DGX Spark)"])
+    n0_9b(["0.9b macOS speed<br/>protocol"])
+    n0_10(["0.10 Memory<br/>limits"])
+    n0_11(["0.11 Kernel list<br/>and vectors<br/>(DGX Spark)"])
+    n1_1["1.1 Darwin build<br/>and stub shim"]
+    n1_2["1.2 macOS<br/>doctor"]
+    n1_3["1.3 Reader<br/>(pread)"]
+    n1_4["1.4 Memory<br/>sizing"]
+    n1_5["1.5 POSIX gaps"]
+    n1_6["1.6 Host-file<br/>twins (stubs)"]
+    n1_7["1.7 Pixel<br/>mismatches"]
+    nE1{{"E1 Host side<br/>runs on a Mac<br/>(CUDA toolchain)"}}
+    n2_1a["2.1a Shim<br/>memory"]
+    n2_1b["2.1b Streams,<br/>events, errors"]
+    n2_4["2.4 Metal library<br/>build, canary"]
+    n2_2["2.2 Launch<br/>helper"]
+    n2_5["2.5 Budget<br/>enforcement"]
+    n2_3{{"2.3 Shim tests<br/>and harness"}}
+    n0_2 --> n0_3
+    n0_1 --> n0_10
+    n0_6 --> n1_2
+    n0_10 --> n1_2
+    n1_1 --> n1_2
+    n0_10 --> n1_4
+    n1_1 --> n1_4
+    n1_1 --> n1_5
+    n1_1 --> n1_6
+    n1_2 --> nE1
+    n1_3 --> nE1
+    n1_4 --> nE1
+    n1_5 --> nE1
+    n1_6 --> nE1
+    n1_7 --> nE1
+    n0_1 --> n2_1a
+    n1_1 --> n2_1a
+    n0_2 --> n2_1b
+    n1_1 --> n2_1b
+    n0_6 --> n2_4
+    n1_1 --> n2_4
+    n2_1a --> n2_2
+    n2_1b --> n2_2
+    n2_4 --> n2_2
+    n2_1a --> n2_5
+    n1_4 --> n2_5
+    n2_2 --> n2_3
+    classDef p0 fill:#e8eef7,stroke:#4a6fa5,color:#111111
+    classDef p1 fill:#e3f3e8,stroke:#3c8d5a,color:#111111
+    classDef p2 fill:#fff1d6,stroke:#c98a1b,color:#111111
+    class n0_1,n0_2,n0_3,n0_4,n0_5,n0_6,n0_7,n0_8,n0_9a,n0_9b,n0_10,n0_11 p0
+    class n1_1,n1_2,n1_3,n1_4,n1_5,n1_6,n1_7,nE1 p1
+    class n2_1a,n2_1b,n2_4,n2_2,n2_5,n2_3 p2
+```
+
+**Figure 2.** Phase 3: M1, correct.
+
+```mermaid
+flowchart LR
+    n2_3{{"2.3 Shim tests<br/>and harness"}}
+    n0_11(["0.11 Kernel list<br/>and vectors<br/>(DGX Spark)"])
+    n0_4(["0.4 Bits equal<br/>to CUDA's?<br/>(DGX Spark)"])
+    n0_8(["0.8 Threadgroup<br/>memory audit"])
+    n1_6["1.6 Host-file<br/>twins (stubs)"]
+    nE1{{"E1 Host side<br/>runs on a Mac<br/>(CUDA toolchain)"}}
+    n2_5["2.5 Budget<br/>enforcement"]
+    n0_7(["0.7 GPU time<br/>limit"])
+    n0_9a(["0.9a Official<br/>reference data<br/>(DGX Spark)"])
+    n3_2["3.2 Kernel test<br/>harness"]
+    n3_1a["3.1a Helpers and<br/>conversions"]
+    n3_1b["3.1b Residual, norms,<br/>elementwise"]
+    n3_1c["3.1c Dense products,<br/>router, head"]
+    n3_1d["3.1d Gated<br/>DeltaProduct"]
+    n3_1e["3.1e Sparse MQA,<br/>DSA indexer"]
+    n3_1f["3.1f Routed experts<br/>(decode)"]
+    n3_1g["3.1g Prefill forms,<br/>prefill.cu twin"]
+    n3_4["3.4 M1 decodes<br/>on the Mac"]
+    n3_3["3.3 Layer-wise prefill<br/>on the Mac"]
+    nE3a{{"E3a Same bits:<br/>prefill, verify,<br/>decode"}}
+    nE3b{{"E3b Compared with<br/>the official<br/>implementation"}}
+    n2_3 --> n3_2
+    n0_11 --> n3_2
+    n3_2 --> n3_1a
+    n0_4 --> n3_1a
+    n3_1a --> n3_1b
+    n3_1a --> n3_1c
+    n3_1a --> n3_1d
+    n3_1a --> n3_1e
+    n3_1a --> n3_1f
+    n3_1c --> n3_1g
+    n3_1d --> n3_1g
+    n3_1e --> n3_1g
+    n3_1f --> n3_1g
+    n0_8 --> n3_1g
+    n1_6 --> n3_1g
+    nE1 --> n3_4
+    n2_5 --> n3_4
+    n3_1b --> n3_4
+    n3_1c --> n3_4
+    n3_1d --> n3_4
+    n3_1e --> n3_4
+    n3_1f --> n3_4
+    n3_4 --> n3_3
+    n3_1g --> n3_3
+    n0_7 --> n3_3
+    n3_3 --> nE3a
+    n3_3 --> nE3b
+    n0_9a --> nE3b
+    classDef p3 fill:#fbe3e3,stroke:#c0504d,color:#111111
+    classDef ext fill:#f5f5f5,stroke:#8a8a8a,color:#444444,stroke-dasharray: 4 3
+    class n3_2,n3_1a,n3_1b,n3_1c,n3_1d,n3_1e,n3_1f,n3_1g,n3_4,n3_3,nE3a,nE3b p3
+    class n2_3,n0_11,n0_4,n0_8,n1_6,nE1,n2_5,n0_7,n0_9a ext
+```
+
+**Figure 3.** Phases 4 to 6: `run` and `serve`, speed, more models.
+
+```mermaid
+flowchart LR
+    nE3a{{"E3a Same bits:<br/>prefill, verify,<br/>decode"}}
+    n3_3["3.3 Layer-wise prefill<br/>on the Mac"]
+    nE3b{{"E3b Compared with<br/>the official<br/>implementation"}}
+    n0_3(["0.3 Round trip<br/>of each layer"])
+    n3_4["3.4 M1 decodes<br/>on the Mac"]
+    n0_5(["0.5 4-bit decode<br/>throughput"])
+    n3_1c["3.1c Dense products,<br/>router, head"]
+    n3_1f["3.1f Routed experts<br/>(decode)"]
+    n3_1g["3.1g Prefill forms,<br/>prefill.cu twin"]
+    n0_9b(["0.9b macOS speed<br/>protocol"])
+    n4_1["4.1 Sessions<br/>and sampling"]
+    n4_2["4.2 Draft head"]
+    n4_3["4.3 Images"]
+    n4_4{{"4.4 Install steps,<br/>fresh clone"}}
+    n5_1["5.1 Round trips"]
+    n5_2["5.2 Decode kernels<br/>to the bar"]
+    n5_3["5.3 simdgroup_matrix<br/>prefill"]
+    n5_4["5.4 Calibration,<br/>cache, prefetch"]
+    n5_5{{"5.5 Tuned constants,<br/>speed check"}}
+    n6_1["6.1 More models"]
+    nE3a --> n4_1
+    nE3a --> n4_2
+    n3_3 --> n4_3
+    n4_1 --> n4_4
+    n4_2 --> n4_4
+    n4_3 --> n4_4
+    nE3b --> n4_4
+    n0_3 --> n5_1
+    n3_4 --> n5_1
+    n0_5 --> n5_2
+    n3_1c --> n5_2
+    n3_1f --> n5_2
+    n3_1g --> n5_3
+    n3_4 --> n5_4
+    n5_1 --> n5_5
+    n5_2 --> n5_5
+    n5_3 --> n5_5
+    n5_4 --> n5_5
+    n0_9b --> n5_5
+    nE3b --> n5_5
+    n4_2 --> n5_5
+    n4_4 --> n6_1
+    classDef p4 fill:#eee4f7,stroke:#7b5ea7,color:#111111
+    classDef p5 fill:#dff2f2,stroke:#2a8c8c,color:#111111
+    classDef p6 fill:#ececec,stroke:#666666,color:#111111
+    classDef ext fill:#f5f5f5,stroke:#8a8a8a,color:#444444,stroke-dasharray: 4 3
+    class n4_1,n4_2,n4_3,n4_4 p4
+    class n5_1,n5_2,n5_3,n5_4,n5_5 p5
+    class n6_1 p6
+    class nE3a,n3_3,nE3b,n0_3,n3_4,n0_5,n3_1c,n3_1f,n3_1g,n0_9b ext
+```
+
+The steps and what each waits for. The last column says where the step runs.
+
+| Step | What | Needs | Runs on |
+|---|---|---|---|
+| 0.1 | Can the pointer model of section 5.3 work with a cache of about 25 GiB in buffers of at most 18.72 GiB? How many buffers can a command buffer use? | — | Mac |
+| 0.2 | Is data written before an event signal visible when the CPU sees the event while later work still runs? The rule the shim follows at `cudaEventRecord`. | — | Mac |
+| 0.3 | Does the first port live with 0.12 to 0.21 ms per layer, or is a GPU-side lookup of the expert cache built first? | 0.2 | Mac |
+| 0.4 | Which of the library functions that M1 calls give the bits of CUDA's, run on a DGX Spark and on the Mac? | — | Mac and DGX Spark |
+| 0.5 | The 4-bit decode kernel reaches 34 to 37% of the read-only kernel (section 3.6): get it to the bar of 70%, or explain the limit with counter data. | — | Mac |
+| 0.6 | The lowest macOS, Xcode, Metal language version and GPU family; whether `makeLibrary(source:)` works with only the Command Line Tools. | — | Mac |
+| 0.7 | How long a command buffer can run before macOS stops it; the rule for cutting a prefill. | — | Mac |
+| 0.8 | The dynamic shared memory that the kernels on M1's path request, against 32 KiB. | — | Reading the source |
+| 0.9a | The official implementation run twice for each prompt, and `main` on the same prompts: the reference files. | — | DGX Spark |
+| 0.9b | The issue that proposes a cold-start protocol for the speed check on a Mac. | — | An issue |
+| 0.10 | What happens past the working set; whether `currentAllocatedSize` follows the shim; which counters say how much is free; M1's fixed part. | 0.1 | Mac; a Mac with more memory for the part past the working set |
+| 0.11 | One run of M1 on the CUDA build with the settings of Phase 3 item 4: the entry points it launches, with their shapes, and the inputs and outputs of each as test vectors. | — | DGX Spark |
+| 1.1 | A `Makefile` branch for Darwin; shim headers whose GPU calls fail with a clear error; the host-only programs build. | — | Mac |
+| 1.2 | `stblarge doctor` for macOS, with the checks of Phase 1 item 2, and a macOS section in `docs/doctor.md`. | 0.6, 0.10, 1.1 | Mac |
+| 1.3 | The reader of section 5.3 behind the interface of `core/io_uring.h`, with a test that compares every byte with the file. | — | Mac |
+| 1.4 | The free memory and the working set in place of `MemAvailable`; the budget of section 5.4. | 0.10, 1.1 | Mac |
+| 1.5 | `posix_fadvise`, `O_DIRECT`, `cpu_set_t`, `MAP_POPULATE`, `STATX_DIOALIGN`, and `/proc` in `serve.py` and `scripts/bench_suite.py`. | 1.1 | Mac |
+| 1.6 | Twin files for `core/leaf.cu`, `core/sample.cu` and `models/mistral_large5/prefill.cu`; their kernels fail with a clear error until 4.2, 4.1 and 3.1g. | 1.1 | Mac |
+| 1.7 | The three mismatched images of `test_mistral_images.py`: understood and fixed, or written down as a difference of macOS. | — | Mac |
+| E1 | The library builds and loads; `doctor` and `list` answer; the 20 CPU-only tests pass or the exception is documented; the reader test passes; `scripts/cmp_build.sh` finds the CUDA build unchanged. | 1.2, 1.3, 1.4, 1.5, 1.6, 1.7 | Mac; the CUDA toolchain for `scripts/cmp_build.sh` |
+| 2.1a | Allocation, the table between CPU pointers and GPU addresses, pinned host memory, `cudaMemcpy` and `cudaMemset`. | 0.1, 1.1 | Mac |
+| 2.1b | Streams, events, errors (with the names `CK()` prints) and the device queries the engine makes. | 0.2, 1.1 | Mac |
+| 2.4 | The offline build of the `.metal` files with `fp contract(off)` and safe math, the library loaded at start, and the canary kernel. | 0.6, 1.1 | Mac |
+| 2.2 | Finds the pipeline, translates pointers, sets the arguments and dispatches; the one-thread kernel behind `cuStreamWriteValue32` goes through it. | 2.1a, 2.1b, 2.4 | Mac |
+| 2.5 | The shim counts what it holds and fails an allocation over the budget, with a message that names the option. | 2.1a, 1.4 | Mac |
+| 2.3 | A test of every shim function against the CPU; two streams ordered by events; the pointer-table kernel; every error path; the canary kernel with and without the build flags; the `numpy` and `ctypes` harness. | 2.2 | Mac |
+| 3.2 | The CPU references in double, and the loader of the vectors of 0.11. | 2.3, 0.11 | Mac |
+| 3.1a | The Metal equivalents of `ops/common.cuh` (BF16 rounding, SIMD-group sums in the CUDA lane order, division and square root, the library functions as 0.4 ends); the E4M3, E8M0 and BF16 conversions tested over all codes and all 2^32 floats. | 3.2, 0.4 | Mac |
+| 3.1b | 10 entry points: `stbl_ml5_read`, `_write`, `_layernorm`, `_rmsn`, `_add_rmsn`, `_qdq`, `_act`, `_add`, `_mx_weight`, `_mx_pack`. | 3.1a | Mac |
+| 3.1c | `stbl_ml5_mx_gemv` and `_mx_gemv_strided`, and the shared BF16 products, router and output head that 0.11 lists. | 3.1a | Mac |
+| 3.1d | 4 entry points: `stbl_ml5_gdp_conv`, `_gdp_prep`, `_gdp_rec`, `_gdp_out`. | 3.1a | Mac |
+| 3.1e | 5 entry points: `stbl_ml5_kv_write`, `_idx_post`, `_idx_select`, `_idx_select_at`, `_attn`. | 3.1a | Mac |
+| 3.1f | 2 entry points: `stbl_ml5_xgemv` and `_xsum`; their argument structures hold up to 16 matrices of 8 columns, with GPU addresses as pointers. | 3.1a | Mac |
+| 3.1g | 8 entry points: `stbl_ml5_gdp_rec_pf`, `_attn_mh`, `_idx_score_t`, `_gemm_pf`, `_mx_gemm_pf`, `_xpf`, `_pf_scatter`, `_xsum_pre`; the twin of `prefill.cu`. The tensor-core forms `_xtc_limbs` and `_xtc` fail with a clear error until 5.3. | 3.1c, 3.1d, 3.1e, 3.1f, 0.8, 1.6 | Mac |
+| 3.4 | Load and decode text with `STBL_GRAPH=0`, `STBL_PDL=0`, `STBL_DSPARK=0`, `STBL_ML5_PF_XTC=0` and `STBL_CALIB=0`, without images. | E1, 2.5, 3.1b, 3.1c, 3.1d, 3.1e, 3.1f | Mac |
+| 3.3 | Every position of a pass goes through a layer before the next, in pieces cut by the rule of 0.7. | 3.4, 3.1g, 0.7 | Mac |
+| E3a | Prefill, verification and decode give the same bits for the same positions, whatever the batch. | 3.3 | Mac |
+| E3b | `scripts/compare.py` against the official implementation, and against `main` if 0.4 ends with equal bits; the raw data attached. | 3.3, 0.9a | Mac |
+| 4.1 | Sessions and sampling in `run` and `serve`. The twin of `core/sample.cu` (4 kernels), the GPU part of `serve.py`'s Sampler, is made real here. | E3a | Mac |
+| 4.2 | The draft head (`mtp.cu`). The twin of `core/leaf.cu` (3 kernels) is made real with it. | E3a | Mac |
+| 4.3 | Images: the vision tower's kernels (`kernels_vision.cu`, 6 kernels) and its host code (`vision_tower.cpp`, `vision_pre.py`); a macOS note in `docs/images.md`. It also waits for the pixels of 1.7 and the audit of 0.8, which 3.3 already implies. | 3.3 | Mac |
+| 4.4 | The install steps for the README, which the maintainers write; from a fresh clone, one `stblarge run` and one `stblarge serve` work. | 4.1, 4.2, 4.3, E3b | Mac |
+| 5.1 | The per-layer round trips, as 0.3 ends. | 0.3, 3.4 | Mac |
+| 5.2 | The 4-bit decode kernel and the dense products, at the bar of 0.5. | 0.5, 3.1c, 3.1f | Mac |
+| 5.3 | Prefill on `simdgroup_matrix` with its own exactness argument, tested with inputs built to break it; it takes the place of the tensor-core forms of 3.1g. | 3.1g | Mac |
+| 5.4 | `core/calib.cu` on the Mac, the cache sizing against swap and memory pressure, the prefetch depth, and the overlap of reads with compute. | 3.4 | Mac |
+| 5.5 | Tuned constants, each with the Mac it was tuned on; the speed check of the README under the macOS protocol. | 5.1, 5.2, 5.3, 5.4, 0.9b, E3b, 4.2 | Mac |
+| 6.1 | One model per pull request; the derived copies come last. | 4.4 | Mac |
+
+What the arrows say:
+
+- 13 steps wait for nothing and can start at once: 0.1, 0.2, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9a, 0.9b, 0.11, 1.1, 1.3 and 1.7. Of them, only 0.4, 0.9a and 0.11 need a DGX Spark.
+- The longest chains have 13 steps, for example 0.1, 2.1a, 2.2, 2.3, 3.2, 3.1a, one of 3.1b to 3.1f, 3.4, 3.3, E3a, 4.1, 4.4, 6.1.
+- The kernel groups 3.1b to 3.1f do not wait for each other: each waits only for 3.1a. 3.4 waits for all five, and 3.1g (the prefill forms) for 3.1c to 3.1f.
+- Phase 2 does not wait for the end of Phase 1. 2.1a, 2.1b and 2.4 need only 1.1 and the spikes 0.1, 0.2 and 0.6; 2.5 also needs 1.4.
+- 5.2 and 5.3 work on single kernels: 5.2 needs 0.5, 3.1c and 3.1f, and 5.3 needs 3.1g. Neither waits for the whole model (3.4).
+- 4.1 and 4.2 wait for E3a, because sessions and drafts rely on equal bits. 4.3 waits for 3.3 and not for the checks.
+- 4.4 waits for E3b, so the install steps wait for the comparison with the official implementation, and with it for 0.9a, which needs a DGX Spark.
+
+## 7. How each step is checked
+
+| What | Check | Where |
+|---|---|---|
+| A kernel | A test in the repository (`stbl/metal/test_*.py`, and tests beside each model's kernels): the kernel against a CPU reference in double, and against reference vectors from the CUDA kernel. Bit for bit where the kernel uses only IEEE operations, and a bound in units of the last place for each library function, from Phase 0 item 4. | A Mac |
+| The build flags | A canary kernel whose result changes when contraction or fast math is on. | A Mac |
+| The weights | After a load, the bytes in the cache slots equal the bytes of the file, layer by layer. No quantizing, no tuning. | A Mac |
+| The memory limits | `--cache-max-gib` at two sizes, and `--reserve` and `--ctx` changed: the tokens are equal bit for bit, and the bytes the shim holds stay within the budget. An allocation over it fails with a message that names the option. | A Mac |
+| The Mac build with itself | Prefill, verification and decode give the same bits for the same positions, whatever the batch. | A Mac |
+| The Mac against the official implementation | `scripts/compare.py` over the reference files of Phase 0 item 9: the first differing token, and per step the largest difference of the logits and the KL divergence. The result is judged against how much the official implementation differs from itself (Section 5.6). The raw `SAMPLE.ids.json` and `SAMPLE.json` of the branch are attached, as CONTRIBUTING asks when `main` does not run on the hardware. Prompts come from `scripts/prompts_train.json`, not from the 13 samples. | A Mac, and a DGX Spark for the reference |
+| The Mac against `main` | If Phase 0 item 4 ends with equal bits: the same prompts on a DGX Spark and on the Mac, and the logits compared bit for bit. | A Mac and a DGX Spark |
+| The CUDA build | `scripts/cmp_build.sh`: the host code instruction by instruction and every kernel's SASS, before and after the change. | Where the CUDA toolchain is; the script needs no GPU |
+| The Python side | The 20 CPU-only tests. | A Mac |
+| Speed | The speed check of the README, with the macOS protocol. | A Mac |
+| The user's path | A fresh clone, the README's steps, one `stblarge run`. | A Mac |
+
+## 8. Risks
+
+| Risk | What is known | What is done about it |
+|---|---|---|
+| A host round trip in each layer | 0.12 to 0.21 ms each, at least one per layer (section 3.5) | Phase 0 items 2 and 3; Phase 5 |
+| The 4-bit decode at 34 to 37% of the read-only kernel | Section 3.6; the cause is not known | Phase 0 item 5 |
+| An SSD slower than the Spark's | 6.2 against 11.35 GiB/s, one Mac measured | The cache and the prefetch matter more; the ceiling of Phase 0 item 3 says by how much. `doctor` reports the read speed, as it does today. |
+| Memory | The working set is 24.96 GiB of 32 GiB. The non-expert weights, the KV cache and the expert cache must fit, and swapping would compete with the SSD reads. | Section 5.4; Phase 0 item 10; Phase 1 item 4; Phase 5 item 4. |
+| The pointer model and residency | One kernel ran through a table of addresses; the limits were not measured. | Phase 0 item 1 |
+| What the CPU sees, and when | Section 3.5 | Phase 0 item 2 |
+| Rounding | Metal compiles with fast math unless told otherwise. Library functions may not agree with CUDA's in the last bits. | The flags and the canary (section 5.3); Phase 0 item 4 |
+| Threadgroup memory of 32 KiB | The CUDA kernels opt in to more at 39 sites. | Phase 0 item 8 |
+| A command buffer that runs too long | Not measured | Phase 0 item 7 |
+| The toolchain | The measured Mac has Xcode 27.2 and its Metal toolchain. The system Python is 3.9.6 and the project asks for 3.12. | Phase 0 item 6; `doctor` names the missing piece |
+| One machine | Only an M2 Max with 32 GiB and one SSD was measured. Other chips, memory sizes and SSDs are not measured. | The minimum is set in Phase 0 item 6, and every tuned constant names its Mac. |
+| No model has run | Section 3 is compile checks and microbenchmarks. | Phase 3 |
+| The 3 pixel mismatches | Section 3.7; the cause is not known | Phase 1 item 7 |
+
+## 9. Questions for the maintainers
+
+1. Is the shim approach acceptable: the host code unchanged and compiled as C++ on macOS, the kernels as new Metal files, one Darwin branch in the `Makefile`, and short guarded hooks in shared files only where a twin file does not do?
+2. What is the cold-start protocol of the speed check on a Mac? `purge` needs root, and a read with `F_NOCACHE` does not fill the page cache, but the first run does other work. This needs an issue (CONTRIBUTING, "Same measurement").
+3. Is the comparison with the official implementation, with the official's own spread, enough for "Same output" on a Mac, and may someone with a DGX Spark make the reference files? If Phase 0 item 4 shows equal bits, may the bits of `main` be the standard?
+4. May the build need Xcode with its Metal toolchain on macOS? The alternative, if `makeLibrary(source:)` works without it, is to compile the shaders when the engine loads.
+5. What is the lowest macOS and Apple GPU family?
+6. Is NemoChonk the right first model? It is the smallest and needs no copy.
+7. The install steps on macOS need Python 3.12 or later, and the system Python is 3.9.6. Which source does the README name (Homebrew, python.org, uv)?
+8. How much memory should a Mac give the engine by default? The plan starts from Metal's working set and the system's free memory, and leaves the 4.1 GiB headroom that a DGX Spark leaves for `run`. A Mac also runs the user's other programs, and `serve` already leaves 15 GiB free in all. Should `run` leave more on macOS? Phase 5 can bring measurements, such as the swap and the memory pressure at each cache size.
+
+## 10. Proposed layout
+
+A proposal. Apart from the two files of this document, none of these files exists.
+
+```
+stbl/metal/
+  shim/cuda_runtime.h, cuda.h, cuda_bf16.h, cuda_fp8.h   the CUDA runtime and driver calls the host code makes
+  runtime.mm                                             buffers, streams, events, the launch helper
+  reader.cpp                                             pread with F_NOCACHE, behind the interface of core/io_uring.h
+  memory.cpp                                             the working set, the free memory and the budget (section 5.4), in place of /proc/meminfo
+  ops/*.metal, ops/*.mm                                  the shared kernels, the same C functions as stbl/ops/*.cu
+  test_*.py                                              kernel tests against CPU references
+stbl/models/mistral_large5/
+  kernels_ml5*.metal, kernels_mtp.metal, kernels_vision.metal, *.mm, metal.mk
+stbl/Makefile                                            one branch for Darwin; the rules for Linux are not touched
+stbl/doctor.py, run.py, serve.py                         the macOS branches
+docs/metal.md                                            this file
+docs/metal.zh-CN.md                                      the same, in 简体中文
+```
+
+`metal.mk` is meant to work as `arch_a.mk` does: a model names its own Metal units there, and the Makefile includes it only on Darwin.
