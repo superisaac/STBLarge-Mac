@@ -126,3 +126,61 @@ kc10_gpu.o: kc10_gpu.cu core/kc10_layout.h core/kc11_meta.h core/kc10_api.h kern
 
 kc10_engine.o: kc10_engine.cu core/kc10_engine.h core/kc10_reader_view.h core/kc11_reader.cuh core/gdec_reader.cuh core/gdec_api.h core/kc10_layout.h core/kc10_api.h core/ent_format.h kernels.h models/glm5_next/kernels.h models/glm5_next/batch_p7.cuh
 	$(NVCC) $(FLAGS) -c $< -o $@
+
+ifeq ($(shell uname -s),Darwin)
+# Darwin (macOS) Metal backend, Phase 1 step 1.1 (docs/metal.md, section 5.3).
+# model.cu and the host code it #includes compile as C++ against metal/shim/cuda_runtime.h in place of
+# the CUDA headers. Metal kernel compile units (Phase 2 and 3) are not yet built; their symbols are
+# allowed to be absent at link time (-undefined dynamic_lookup) and resolved by Phase 2.
+.DEFAULT_GOAL := libstbl-metal.dylib
+
+DARWIN_CXX ?= $(CXX)
+DARWIN_FLAGS = -std=c++17 -O2 -fPIC -I. -Imetal/shim -march=armv8-a+crc \
+    -DSTBL_NO_CUBLAS -DSTBL_GRAPH=0 -DSTBL_PDL=0 \
+    -DSTBL_DIRECT_SLOT=0 -DSTBL_MEMGUARD=0 -DSTBL_CACHE_BANDS=0 \
+    -Wno-deprecated-declarations -Wno-unneeded-internal-declaration \
+    -include metal/shim/darwin_compat.h
+
+# model.cu compiled as C++ (the -x c++ flag is scoped to its object to avoid forcing .cpp files).
+metal/model.o: model.cu kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(MODELS_GEN) \
+    $(wildcard core/*.cu core/*.h core/*.cuh) \
+    $(wildcard models/mistral_large5/*.cu models/mistral_large5/*.h models/mistral_large5/*.cpp) \
+    metal/shim/cuda_runtime.h metal/shim/cuda.h metal/shim/cuda_bf16.h \
+    metal/shim/linux/io_uring.h metal/shim/darwin_compat.h
+	mkdir -p metal
+	$(DARWIN_CXX) $(DARWIN_FLAGS) -x c++ -c model.cu -o $@
+
+# Host-only compile units that have no CUDA device code (compiled by nvcc on Linux, clang++ here).
+metal/close_ledger.o: core/close_ledger.cpp core/close_ledger.h
+	$(DARWIN_CXX) $(DARWIN_FLAGS) -c core/close_ledger.cpp -o $@
+
+metal/upload_stage.o: core/upload_stage.cpp core/upload_stage.h
+	$(DARWIN_CXX) $(DARWIN_FLAGS) -c core/upload_stage.cpp -o $@
+
+metal/conc_rows.o: core/conc_rows.cu core/conc_rows.h
+	$(DARWIN_CXX) $(DARWIN_FLAGS) -x c++ -c core/conc_rows.cu -o $@
+
+metal/head_rows.o: core/head_rows.cpp core/head_rows.h
+	$(DARWIN_CXX) $(DARWIN_FLAGS) -c core/head_rows.cpp -o $@
+
+metal/safetensors.o: safetensors.cpp safetensors.h
+	$(DARWIN_CXX) $(DARWIN_FLAGS) -c safetensors.cpp -o $@
+
+metal/runtime_stub.o: metal/runtime_stub.cpp metal/shim/cuda_runtime.h metal/shim/cuda.h
+	$(DARWIN_CXX) $(DARWIN_FLAGS) -c metal/runtime_stub.cpp -o $@
+
+libstbl-metal.dylib: metal/model.o metal/close_ledger.o metal/upload_stage.o metal/conc_rows.o \
+    metal/head_rows.o metal/safetensors.o metal/runtime_stub.o ent_decode.o img_resize.o
+	$(DARWIN_CXX) $(DARWIN_FLAGS) -shared \
+	    metal/model.o metal/close_ledger.o metal/upload_stage.o metal/conc_rows.o \
+	    metal/head_rows.o metal/safetensors.o metal/runtime_stub.o \
+	    ent_decode.o img_resize.o \
+	    -Wl,-undefined,dynamic_lookup \
+	    -framework Metal -framework Foundation \
+	    -o $@
+
+clean::
+	rm -f libstbl-metal.dylib
+	rm -rf metal/*.o
+
+endif

@@ -13,7 +13,11 @@
 #include "load.cu"
 #elif STBL_MODEL_PART == STBL_PART_PREFILL
 #include "prefill_fast.cu"
-#include "prefill.cu"
+#ifndef __APPLE__
+#include "prefill.cu"      // STBL_ML5_PF_XTC check kernel; replaced by the stub on macOS (Phase 1 step 1.6)
+#else
+#include "prefill_metal.cpp"  // macOS stub: fails with a clear error until Phase 3 (docs/metal.md)
+#endif
 #include "mtp.cu"
 #elif STBL_MODEL_PART == STBL_PART_REGISTRY
 {"mistral_large5", "MistralLarge5ForCausalLM", mistral_large5_recipe},

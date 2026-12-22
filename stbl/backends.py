@@ -65,9 +65,40 @@ def nvcc_hint(tree, built):
             f"its directory as make -C {tree} CUDA_HOME=DIR")
 
 
+@functools.cache
+def _metal_sysctl():
+    """The chip name from sysctl, or a reason string."""
+    try:
+        r = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"],
+                           capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() or "Apple Silicon"
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"sysctl: {type(e).__name__}"
+
+
+def metal(sysctl=None):
+    """Metal's probe: Apple Silicon GPU on macOS (no GPU runtime started; docs/metal.md, Phase 0)."""
+    if SYSTEM != "Darwin":
+        return False, "not macOS"
+    chip = _metal_sysctl() if sysctl is None else sysctl
+    if isinstance(chip, str) and chip.startswith("Apple"):
+        return True, chip
+    return False, f"not Apple Silicon ({chip})"
+
+
+def _metal_doctor(d):
+    # Full macOS doctor checks are Phase 1 step 1.2 (docs/metal.md). This stub is replaced then.
+    pass
+
+
 BACKENDS = [
     {"name": "cuda", "label": "CUDA", "system": "Linux", "lib": "libstbl.so", "build": "make -C {stbl}", "device": "NVIDIA GPU",
      "models": None, "probe": nvidia, "doctor": lambda d: d.gpu(), "hint": nvcc_hint},
+    # macOS (Apple Silicon) Metal backend: docs/metal.md. Phase 1 step 1.1 adds the row; step 1.2
+    # replaces _metal_doctor with the full macOS checks.
+    {"name": "metal", "label": "Metal", "system": "Darwin", "lib": "libstbl-metal.dylib",
+     "build": "make -C {stbl} libstbl-metal.dylib", "device": "Apple GPU",
+     "models": ["mistral_large5"], "probe": metal, "doctor": _metal_doctor},
 ]
 
 
