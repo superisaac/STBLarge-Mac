@@ -104,35 +104,30 @@ cudaError_t cudaMemGetInfo(size_t *free_bytes, size_t *total_bytes) {
 }
 
 // ---- memory -----------------------------------------------------------------
-// Phase 2 step 2.1a: all allocations are MTLBuffer-backed (mem_runtime.mm).
-// Device pointers are gpuAddress values stored as void*.
-// Host pointers are CPU-side buffer.contents pointers.
-// cudaMemcpy resolves device pointers to CPU addresses via mtl_gpu_to_cpu, then uses memcpy;
-// no Metal blit is needed because Shared-mode buffers are always CPU/GPU coherent on Apple Silicon.
+// The allocations are metal/mem_runtime.mm's: the CPU and the GPU share them, so a copy is a memcpy between CPU addresses.
 
-// Translate a pointer to its CPU address given a memcpy kind side (src or dst).
-// For host sides: returned as-is.  For device sides: looked up in the MTL buffer table.
-// Falls back to the original pointer if not in the table (should not happen with correct usage).
-static void *cpu_ptr_of(const void *ptr, bool is_device) {
-    if (!is_device) return (void *)ptr;
-    void *cpu = mtl_gpu_to_cpu((uint64_t)(uintptr_t)ptr);
-    return cpu ? cpu : (void *)ptr;
+// The CPU address of the n bytes at p that a call names as device memory; null, with a line that names the call, when they are not in
+// one allocation. (Pinned memory counts too, as in CUDA.)
+static void *device_bytes(const void *p, size_t n, const char *call) {
+    const uint64_t a = (uint64_t)(uintptr_t)p;
+    if (mtl_host_to_gpu(p) && mtl_host_to_gpu((const char *)p + n - 1) == mtl_host_to_gpu(p) + n - 1) return (void *)p;
+    char *first = (char *)mtl_gpu_to_cpu(a), *last = (char *)mtl_gpu_to_cpu(a + n - 1);
+    if (first && last == first + n - 1) return first;
+    fprintf(stderr, "stbl: Metal: %s: %zu bytes at %p are not in one allocation of device memory\n", call, n, p);
+    return nullptr;
 }
 
-// Determine which side is a device pointer from the cudaMemcpyKind.
-static void mem_copy(void *dst, const void *src, size_t bytes, enum cudaMemcpyKind kind) {
-    bool dst_dev, src_dev;
-    switch (kind) {
-    case cudaMemcpyHostToHost:     dst_dev = false; src_dev = false; break;
-    case cudaMemcpyHostToDevice:   dst_dev = true;  src_dev = false; break;
-    case cudaMemcpyDeviceToHost:   dst_dev = false; src_dev = true;  break;
-    case cudaMemcpyDeviceToDevice: dst_dev = true;  src_dev = true;  break;
-    default:  // cudaMemcpyDefault: probe the GPU table
-        dst_dev = (mtl_gpu_to_cpu((uint64_t)(uintptr_t)dst) != nullptr);
-        src_dev = (mtl_gpu_to_cpu((uint64_t)(uintptr_t)src) != nullptr);
-        break;
-    }
-    memcpy(cpu_ptr_of(dst, dst_dev), cpu_ptr_of(src, src_dev), bytes);
+static bool to_device(enum cudaMemcpyKind k) { return k == cudaMemcpyHostToDevice || k == cudaMemcpyDeviceToDevice; }
+static bool from_device(enum cudaMemcpyKind k) { return k == cudaMemcpyDeviceToHost || k == cudaMemcpyDeviceToDevice; }
+
+static cudaError_t mem_copy(void *dst, const void *src, size_t n, enum cudaMemcpyKind kind, const char *call) {
+    if (!n) return cudaSuccess;
+    if (!dst || !src || (unsigned)kind > cudaMemcpyDeviceToDevice) return cudaErrorInvalidValue;  // (the engine always names both sides)
+    void *d = to_device(kind) ? device_bytes(dst, n, call) : dst;
+    const void *s = from_device(kind) ? device_bytes(src, n, call) : src;
+    if (!d || !s) return cudaErrorInvalidValue;
+    memcpy(d, s, n);
+    return cudaSuccess;
 }
 
 cudaError_t cudaMalloc(void **p, size_t bytes) {
@@ -147,67 +142,48 @@ cudaError_t cudaFree(void *p) {
 
 cudaError_t cudaMallocHost(void **p, size_t bytes) {
     if (!p) return cudaErrorInvalidValue;
-    // If Metal is not yet initialised (e.g. called very early), fall back to plain malloc.
-    if (!mtl_device()) {
-        if (posix_memalign(p, 4096, bytes) != 0) { *p = nullptr; return cudaErrorMemoryAllocation; }
-        return cudaSuccess;
-    }
+    if (!mtl_device())  // no GPU: plain memory, for what runs without one (the image code)
+        return posix_memalign(p, 16384, bytes ? bytes : 1) ? (*p = nullptr, cudaErrorMemoryAllocation) : cudaSuccess;
     return mtl_malloc_host(p, bytes) == 0 ? cudaSuccess : cudaErrorMemoryAllocation;
 }
 
 cudaError_t cudaFreeHost(void *p) {
     if (!p) return cudaSuccess;
-    // If this pointer is in the MTL table, free it there; otherwise it was a plain malloc.
-    if (mtl_host_to_gpu(p)) return mtl_free_host(p) == 0 ? cudaSuccess : cudaErrorInvalidValue;
-    free(p);
-    return cudaSuccess;
+    if (!mtl_device()) return free(p), cudaSuccess;
+    return mtl_free_host(p) == 0 ? cudaSuccess : cudaErrorInvalidValue;
 }
 
 cudaError_t cudaHostGetDevicePointer(void **device, void *host, unsigned) {
     if (!device || !host) return cudaErrorInvalidValue;
-    uint64_t gpu = mtl_host_to_gpu(host);
-    if (!gpu) { *device = nullptr; return not_supported("cudaHostGetDevicePointer (not in table)"); }
-    *device = (void *)(uintptr_t)gpu;
-    return cudaSuccess;
+    *device = (void *)(uintptr_t)mtl_host_to_gpu(host);
+    return *device ? cudaSuccess : cudaErrorInvalidValue;  // not pinned
 }
 
 cudaError_t cudaMemcpy(void *dst, const void *src, size_t bytes, enum cudaMemcpyKind kind) {
-    if (!dst || !src || !bytes) return cudaSuccess;
-    mem_copy(dst, src, bytes, kind);
-    return cudaSuccess;
+    return mem_copy(dst, src, bytes, kind, "cudaMemcpy");
 }
 
-cudaError_t cudaMemcpyAsync(void *dst, const void *src, size_t bytes, enum cudaMemcpyKind kind,
-                             cudaStream_t) {
-    if (!dst || !src || !bytes) return cudaSuccess;
-    mem_copy(dst, src, bytes, kind);  // Phase 2.1b adds real async dispatch
-    return cudaSuccess;
+cudaError_t cudaMemcpyAsync(void *dst, const void *src, size_t bytes, enum cudaMemcpyKind kind, cudaStream_t) {
+    return mem_copy(dst, src, bytes, kind, "cudaMemcpyAsync");
 }
 
-cudaError_t cudaMemcpy2DAsync(void *dst, size_t dpitch, const void *src, size_t spitch,
-                               size_t width, size_t height, enum cudaMemcpyKind kind,
-                               cudaStream_t) {
-    if (!dst || !src || !width || !height) return cudaSuccess;
-    bool dst_dev = (kind == cudaMemcpyHostToDevice || kind == cudaMemcpyDeviceToDevice);
-    bool src_dev = (kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDeviceToDevice);
-    for (size_t row = 0; row < height; ++row) {
-        void       *d = cpu_ptr_of((uint8_t *)dst + row * dpitch, dst_dev);
-        const void *s = cpu_ptr_of((const uint8_t *)src + row * spitch, src_dev);
-        memcpy(d, s, width);
-    }
+cudaError_t cudaMemcpy2DAsync(void *dst, size_t dpitch, const void *src, size_t spitch, size_t width, size_t height, enum cudaMemcpyKind kind,
+                              cudaStream_t) {
+    if (width > dpitch || width > spitch) return cudaErrorInvalidValue;
+    for (size_t row = 0; row < height; ++row)
+        if (cudaError_t e = mem_copy((char *)dst + row * dpitch, (const char *)src + row * spitch, width, kind, "cudaMemcpy2DAsync")) return e;
     return cudaSuccess;
 }
 
 cudaError_t cudaMemset(void *p, int value, size_t bytes) {
-    if (!p || !bytes) return cudaSuccess;
-    void *cpu = cpu_ptr_of(p, true);
+    if (!bytes) return cudaSuccess;
+    void *cpu = p ? device_bytes(p, bytes, "cudaMemset") : nullptr;
+    if (!cpu) return cudaErrorInvalidValue;
     memset(cpu, value, bytes);
     return cudaSuccess;
 }
 
-cudaError_t cudaMemsetAsync(void *p, int value, size_t bytes, cudaStream_t) {
-    return cudaMemset(p, value, bytes);
-}
+cudaError_t cudaMemsetAsync(void *p, int value, size_t bytes, cudaStream_t) { return cudaMemset(p, value, bytes); }
 
 // ---- streams ----------------------------------------------------------------
 
@@ -274,10 +250,17 @@ CUresult cuStreamWriteValue32(CUstream st, CUdeviceptr addr, uint32_t value, uns
     return CUDA_ERROR_NOT_SUPPORTED;
 }
 
-// Virtual-memory API (cuMem*): disabled on macOS via -DSTBL_DIRECT_SLOT=0, STBL_MEMGUARD=0,
-// STBL_CACHE_BANDS=0. Stubs so the engine's other code paths compile cleanly.
-CUresult cuMemAlloc(CUdeviceptr *p, size_t)       { *p = 0; return CUDA_ERROR_NOT_SUPPORTED; }
-CUresult cuMemFree(CUdeviceptr)                   { return CUDA_ERROR_NOT_SUPPORTED; }
+CUresult cuMemAlloc(CUdeviceptr *p, size_t bytes) {
+    void *v = nullptr;
+    if (!p || !bytes) return CUDA_ERROR_INVALID_VALUE;
+    const int e = mtl_malloc(&v, bytes);
+    *p = (CUdeviceptr)(uintptr_t)v;
+    return e ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS;
+}
+CUresult cuMemFree(CUdeviceptr p) { return mtl_free((void *)(uintptr_t)p) == 0 ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE; }
+
+// The virtual-memory calls: refused, so the features that map the expert cache in bands (STBL_DIRECT_SLOT, STBL_MEMGUARD,
+// STBL_CACHE_BANDS) take their other path, as when a driver refuses them.
 CUresult cuMemGetAllocationGranularity(size_t *g, const CUmemAllocationProp *, CUmemAllocationGranularity_flags) {
     *g = 0; return CUDA_ERROR_NOT_SUPPORTED; }
 CUresult cuMemAddressReserve(CUdeviceptr *p, size_t, size_t, CUdeviceptr, unsigned long long) {

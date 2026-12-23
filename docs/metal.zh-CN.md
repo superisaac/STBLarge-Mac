@@ -7,9 +7,9 @@ STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Met
 
 | 阶段 | 内容 | 规模 | 状态 |
 |---|---|---|---|
-| 0 | 用测量把待决的问题定下来 | M | 0.1 和 0.10 有了部分答案；其他预研还没做 |
+| 0 | 用测量把待决的问题定下来 | M | 0.1 已有答案，只差“缓存大于这台 Mac 的工作集”这一种情形；0.10 有了部分答案；其他预研还没做 |
 | 1 | 不带 GPU 的 Mac 主机端：构建、`doctor`、读盘模块、内存估算 | M | 步骤 1.1 到 1.7 已完成。退出标准 E1 还差 `scripts/cmp_build.sh`，它要有 CUDA 工具链 |
-| 2 | Metal 上的 CUDA runtime（shim） | M | 2.4 和 2.5 已完成，2.1a 完成了一部分；2.1b 在等预研 0.2 |
+| 2 | Metal 上的 CUDA runtime（shim） | M | 2.1a、2.4 和 2.5 已完成；2.1b 在等预研 0.2 |
 | 3 | NemoChonk 的解码与预填，结果正确 | L | 未开始 |
 | 4 | Mac 上的 `run` 与 `serve` | M | 未开始 |
 | 5 | 速度 | L | 未开始 |
@@ -220,7 +220,7 @@ libstbl-metal.dylib、libstbl.metallib
 
 **macOS 上的主机端代码。** 主机端的 `.cu` 文件按 C++ 编译（`-x c++`），头文件换成 shim 的，它们代替 `cuda_runtime.h`、`cuda.h`、`cuda_bf16.h` 和 `cuda_fp8.h`。shim 不定义设备内建变量和函数（`threadIdx`、`__shfl_sync` 等）：留在主机端文件里的设备代码会编译失败，不会悄悄地在 CPU 上跑起来。M1 的路径上有三个主机端文件含设备代码：`core/leaf.cu`（3 个核函数）、`core/sample.cu`（4 个）和 `models/mistral_large5/prefill.cu`（1 个核函数、2 处启动）。按它们的头部注释，`leaf.cu` 是验证前向里草稿头的次优候选，`sample.cu` 是 `serve.py` 的 Sampler 在 GPU 上做的采样，`prefill.cu` 是逐层预填，所以它们的 Metal 核函数跟着各自服务的功能一起做（阶段 3 和阶段 4）。`core/pf_fast.cu` 和 `models/mistral_large5/prefill_fast.cu`（cuBLAS）不在第一版移植里。
 
-**内存与指针**（提议；阶段 0 第 1 项）。buffer 归 shim 所有。引擎手里的设备指针，是某个 shim 持有的 `MTLBuffer` 的 GPU 地址（`gpuAddress` 加偏移）；核函数把它当 64 位值收下，再转成指针（第 3.3 节：这个跑通了）。锁页主机内存（`cudaMallocHost`）是指向 shim 所有的 buffer 的 CPU 指针；启动核函数时，launcher 用一张区间表把这样的指针换成它的 GPU 地址，因为引擎把 `route_h` 直接传给核函数。`cudaMemcpy` 和 `cudaMemset` 对所属的 buffer 就是 `memcpy` 和 `memset`，或者 blit。专家缓存是一整块共享 buffer：heap 和 buffer 一样受 `maxBufferLength` 限制，而包住同一段 `mmap` 内存的两块 buffer，在 GPU 上地址不连续（阶段 0 第 1 项）。读盘模块通过这块 buffer 的 CPU 指针往槽里填。
+**内存与指针**（`metal/mem_runtime.mm`）。每次分配都是一块共享的 `MTLBuffer`，大小是 16 KiB 页的整数倍。引擎手里的设备指针是这块 buffer 的 GPU 地址（`gpuAddress` 加偏移）；核函数把它当 64 位值收下，当作指针使用（第 3.3 节：这个跑通了）。锁页主机内存（`cudaMallocHost`）是进程自己的内存，外面包一块 buffer（`bytesNoCopy`），引擎手里拿的是它的 CPU 地址。它位于一段专用的地址范围（从 2^44 开始），这样锁页指针不会被当成设备指针：GPU 地址只是一个数，CPU 指针也可能取到同样的值。两张表，每页一项，不加锁就能查到任一种地址在另一侧的地址。launcher（步骤 2.2，还没做）会用它们把锁页指针换成 GPU 地址，因为引擎把 `route_h` 直接传给核函数；指向其他内存的指针会被拒绝，因为 GPU 自己不会报告（阶段 0 第 1 项）。所有 buffer 都在同一个 `MTLResidencySet` 里，每个 queue 都用它。`cudaMemcpy` 和 `cudaMemset` 就是 `memcpy` 和 `memset`。专家缓存是一整块共享 buffer：heap 和 buffer 一样受 `maxBufferLength` 限制，而包住同一段 `mmap` 内存的两块 buffer，在 GPU 上地址不连续（阶段 0 第 1 项）。读盘模块通过这块 buffer 的 CPU 指针往槽里填。
 
 **stream、event 与 graph。** 一个 stream 是一个 command queue，带一个打开着的 command buffer 和一个打开着的串行 compute encoder。`cudaEventRecord` 编码一个对 `MTLSharedEvent` 的 signal。`cudaEventSynchronize` 结束这个 command buffer 并等待：测到最快的等法，是 GPU 发出 event 信号、CPU 自旋（第 3.5 节）。`cudaStreamWaitEvent` 编码一个 wait。`cuStreamWriteValue32` 的调用变成一个单线程核函数。CUDA graph 关闭（`STBL_GRAPH=0`），programmatic dependent launch 也关闭（`STBL_PDL=0`）。
 
@@ -256,7 +256,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 载入时会打印一行，写出这几个数。此外：
 
-- shim 对每一块设备 buffer 计数。一次会超出工作集的分配，会带着点明该改哪些选项的信息失败（`stbl/test_metal_budget.py`）。
+- shim 对每一块 buffer 计数，设备的和锁页的都算。一次会超出工作集的分配，会带着点明该改哪些选项的信息失败（`stbl/test_metal_budget.py`）。
 - 用户要抬高工作集，只能靠一个要 root 的系统设置，`iogpu.wired_limit_mb`（测的这台 Mac 上是 0，即默认值）。引擎不改它。Metal 的工作集是否跟着它变，没有测。
 - 这些选项必须只改变速度，不改变输出，像 README 对 `--reserve` 说的那样。第 7 节在 Mac 上检查这一点。
 
@@ -268,7 +268,15 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 每一项包括：一个会改变设计的问题、回答它的办法，以及什么情况下算做完。
 
-1. **指针与驻留。** 第 5.3 节的模型，能不能配合约 25 GiB 的缓存、每块最大 18.72 GiB 的 buffer 工作？一个 command buffer 通过 `useResource` 或 residency set 能用多少个 buffer？读主机端建好的指针表的核函数（分组的专家核函数），怎么把 GPU 地址放进这些表里？测的这台 32 GiB 的 Mac 必须保持在工作集（24.96 GiB）以下，所以更大的测试要用内存更大的 Mac。*完成标志：* 一个测试，用 M1 载入时会用的 buffer 个数和大小来做这件事。**目前已知：** 20 GiB 及以上的 heap 都被拒绝，所以靠 heap 绕不过 `maxBufferLength`，缓存就是一整块、不超过这个大小的 buffer。同一个 placement heap 里的两块 buffer，在 CPU 和 GPU 上的地址都是连续的；把 heap 放进 queue 的 `MTLResidencySet` 后，一个核函数用一个指针从一块走进了另一块。包住同一段 `mmap` 前后两半的两块 buffer（`bytesNoCopy`），在 GPU 上中间隔了 32 KiB。buffer 在用到之前不占内存。还不知道的：一个 command buffer 或 residency set 能放多少个 buffer，代价多大。
+1. **指针与驻留。** 第 5.3 节的模型，能不能配合约 25 GiB 的缓存、每块最大 18.72 GiB 的 buffer 工作？一个 command buffer 通过 `useResource` 或 residency set 能用多少个 buffer？读主机端建好的指针表的核函数（分组的专家核函数），怎么把 GPU 地址放进这些表里？测的这台 32 GiB 的 Mac 必须保持在工作集（24.96 GiB）以下，所以更大的测试要用内存更大的 Mac。*完成标志：* 一个测试，用 M1 载入时会用的 buffer 个数和大小来做这件事。**已有答案**，只差缓存大于这台 Mac 的工作集的情形：
+   - 20 GiB 及以上的 heap 都被拒绝，所以靠 heap 绕不过 `maxBufferLength`，缓存就是一整块、不超过这个大小的 buffer。（同一个 placement heap 里的两块 buffer，在 CPU 和 GPU 上的地址都是连续的，一个核函数用一个指针从一块走进了另一块。包住同一段 `mmap` 前后两半的两块 buffer，在 GPU 上中间隔了 32 KiB。）
+   - queue 上的一个 residency set 放下了 64,000 块 16 KiB 的 buffer，一个核函数通过地址表从每一块里读了一个字。往集合里再加一块约 2 µs。一个小 command buffer 的往返时间与集合大小无关。
+   - buffer 在用到之前不占内存，而第一个 command buffer 会用到集合里的全部 buffer：写过的 4 GiB 用 0.08 到 0.13 s 变为驻留（三次），从没写过的 4 GiB 用 0.17 到 0.71 s（四次）。所以缓存会一次占满它的大小，与 CUDA 上的 `cudaMalloc` 一样。
+   - 最后一次工作之后 2 到 5 秒之间，macOS 会解除这些内存的驻留。下一个 command buffer 为 4 GiB 用了 0.08 到 0.10 s。一次停顿只付一次这个代价，不做处理。
+   - **地址错了不会报错。** 核函数读或写一个没有 buffer 的地址，照样完成而没有错误：读到 0，写被丢弃。Metal 的着色器验证（`MTL_SHADER_VALIDATION=1`）报告了地址 16，但没有报告一段未使用范围里的地址。所以每次启动都检查每个指针。
+   - 16 KiB 及以上的 buffer 独占自己的页；更小的会共用一页，所以 shim 不做更小的。GPU 读进程自己的内存（`bytesNoCopy`）与读 Metal 自己的一样快，343 到 347 GiB/s。
+
+   测试是 `metal/test_memory.cpp`：两种内存的随机分配，最多同时 310 块，每一步都从两侧互相查找，并由 8 个线程同时使用。
 2. **CPU 能看到什么，什么时候看到。** 引擎每层的模式是：router 分数写到主机可见的内存，记录一个 event，主机等待并决定要读哪些，GPU 则接着做排在 event 后面的共享专家。要测的是：流里后面的工作仍在运行时，CPU 看到 event 之后，event 信号之前写的数据是否可见——信号放在两个 encoder 之间、放在两个 command buffer 之间，两种情况都测；并测出在每个这样的 event 处结束 command buffer 的开销。*完成标志：* shim 在 `cudaEventRecord` 处遵守的规则，以及它每层的开销。
 3. **每层的往返。** 每层至少 0.12 到 0.21 ms（第 3.5 节）。第一版移植接受它，还是值得先做一个 GPU 端的专家缓存查找（一层的专家全在缓存里时，不需要主机端这一步）？*完成标志：* 每秒 token 数的一个上限，在这里写成由实测数字推出的算式（往返次数，以及每个 token 读的字节数除以 6.2 GiB/s），再加上这个决定。
 4. **Metal 在哪些地方给出与 CUDA 相同的比特。** M1 的核函数把每个求和的顺序按 lane 逐个固定下来。`kernels_ml5_mx.cu` 里的注释说：一个 warp 的第 l 个 lane，沿 i = l、l + 32、… 做 FMA 链，然后 warp 做 xor 蝶形归约，步长 16、8、4、2、1。这块 GPU 上的 SIMD-group 同样是 32 个 lane 宽，而且 `simd_shuffle_xor` 编译通过了，所以同样的顺序可以用 Metal 写出来。只用 IEEE 运算（加、乘、`fma`、正确舍入的除法与平方根、类型转换）的核函数，就可以给出与它的 CUDA 对应版本相同的比特。不要求两边一致的，是库函数：M1 的核函数文件里 `expf` 调了 10 次，`rsqrtf` 7 次，`exp2f` 3 次，`tanhf` 2 次，`log1pf` 1 次，而这次构建用到的共享 ops 里 `expf` 29 次，`rsqrtf` 6 次，`exp2f` 4 次（源码里的调用处数）。Makefile 没有用 fast math，所以 CUDA 这边用的是精确版的库。CUDA 核函数里写了乘和加而没用显式内建函数的地方，编译器可能把它们融合了；DGX Spark 构建的 SASS 能说明它有没有融合（`scripts/cmp_build.sh` 已经会读 SASS）。把每个这样的函数，用同样的输入在 DGX Spark 和 Mac 上各跑一遍（在能把函数单独拿出来的地方，对 2^32 个 float 全部跑），然后比较。*完成标志：* 下面两种结果之一，都写在这里。对 M1 调的每个函数，比特都一致：移植就以 DGX Spark 上 `main` 的 token 为目标，直接检查“Same output”。不一致：Mac 版本有自己的输出，对照官方实现检查（第 7 节），并把有差异的函数列在这里。
@@ -298,7 +306,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 ### 阶段 2：Metal 上的 CUDA runtime（M）
 
-1. shim 的核心，全都按第 5.3 节所说，分成互不等待的两部分。(a) 内存：分配、CPU 指针与 GPU 地址之间的对应表、锁页主机内存、`cudaMemcpy` 和 `cudaMemset`。它遵循阶段 0 第 1 项得出的指针模型。**已经做的：** 每次分配是一块共享的 `MTLBuffer`；设备指针是它的 GPU 地址，锁页指针是它的 CPU 地址；释放的 buffer 立刻归还。还没做的：`cuMemAlloc`、不必从头找到尾的对应表，以及 buffer 的驻留。(b) stream、event、错误（带 `CK()` 打印的名字）和引擎做的设备查询。它遵循阶段 0 第 2 项得出的 event 规则。
+1. shim 的核心，全都按第 5.3 节所说，分成互不等待的两部分。(a) 内存：分配、CPU 指针与 GPU 地址之间的对应表、锁页主机内存、`cudaMemcpy` 和 `cudaMemset`。它遵循阶段 0 第 1 项得出的指针模型。**已完成：** `metal/mem_runtime.mm`，包括 `cuMemAlloc` 和 `cuMemFree`；拷贝或填充的设备一侧如果不在同一次分配之内，会以错误拒绝。(b) stream、event、错误（带 `CK()` 打印的名字）和引擎做的设备查询。它遵循阶段 0 第 2 项得出的 event 规则。
 2. launch 辅助函数：找到 pipeline、转换指针、设置参数并 dispatch。`cuStreamWriteValue32` 的调用变成一个单线程核函数，经由它启动。它需要第 4 项的库。
 3. 在现有入口旁边加几个新的 C 入口，供测试用：分配、拷进、拷出。`stbl/test_kernels.py` 用的是 torch 的 CUDA 张量，所以 Mac 上的测试用 numpy 和 `ctypes`。
 4. **已完成。** Metal 库：离线构建 `.metal` 文件，引擎载入时读入这个库，以及第 7 节的 canary 核函数。编译参数是 `-fno-fast-math -ffp-contract=off`：只用前一个时，同一条语句里的乘和加仍会融合（Metal Shading Language Specification 第 1.6.3 节）。`metal/test_canary.py` 用 Makefile 的参数和不带参数各构建一次 canary；canary 不对的库，引擎会拒绝。
@@ -611,7 +619,7 @@ flowchart LR
 | 4 位解码只有只读核函数的 34% 到 37% | 第 3.6 节；原因不明 | 阶段 0 第 5 项 |
 | SSD 比 Spark 的慢 | 6.2 对 11.35 GiB/s，只测了一台 Mac | 缓存和预取更重要；阶段 0 第 3 项的上限会说明重要多少。`doctor` 像现在这样报告读速度。 |
 | 内存 | 工作集是 32 GiB 里的 24.96 GiB。非专家权重、KV 缓存和专家缓存必须装得下，而 swap 会与 SSD 读取争抢带宽。 | 第 5.4 节；阶段 0 第 10 项；阶段 1 第 4 项；阶段 5 第 4 项。 |
-| 指针模型与驻留 | 一个核函数通过地址表跑通了，另一个从 heap 里的一块 buffer 走进了另一块；最多能让多少 buffer 驻留，没有测。 | 阶段 0 第 1 项 |
+| 指针模型与驻留 | 一个核函数通过地址表读了 64,000 块 buffer。核函数拿到错误的地址时会用 0 去计算，没有任何报告。 | 阶段 0 第 1 项：launcher 检查每个指针。核函数的测试对比每一个输出。 |
 | CPU 能看到什么，什么时候看到 | 第 3.5 节 | 阶段 0 第 2 项 |
 | 舍入 | Metal 不特别指定就按 fast math 编译。库函数在末位上可能与 CUDA 的不一致。 | 编译参数和 canary（第 5.3 节）；阶段 0 第 4 项 |
 | 32 KiB 的 threadgroup 内存 | CUDA 核函数在 39 处申请了更多。 | 阶段 0 第 8 项 |

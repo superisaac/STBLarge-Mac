@@ -1,5 +1,6 @@
-// What the engine's memory sizing stands on, on macOS (docs/metal.md, step 1.4): /proc's counters as metal/proc.cpp writes them, the
-// page cache hint, and the bytes that the expert cache may take.
+// The memory of the macOS build (docs/metal.md): what the engine's sizing stands on (step 1.4), which is /proc's counters as
+// metal/proc.cpp writes them, the page cache hint and the bytes that the expert cache may take; and the allocations (step 2.1a), whose
+// addresses the CPU and the GPU sides find from each other.
 //   python3 stbl/metal/test_programs.py memory    builds this program and runs it
 #include "model.cu"  // core/memguard.h's parsers are in its anonymous namespace
 
@@ -83,6 +84,108 @@ void test_cache_memory() {
     say("and none is left under 1 GiB of it", mtl_cache_memory(1000 * g, 0) == 0);
 }
 
+// One allocation: the address the engine holds, the bytes, and whether it is pinned memory
+struct Mem {
+    char *p;
+    size_t n;
+    bool host;
+};
+cudaError_t get(Mem &a) { return a.host ? (cudaMallocHost)(&a.p, a.n) : (cudaMalloc)(&a.p, a.n); }
+cudaError_t give(const Mem &a) { return a.host ? (cudaFreeHost)(a.p) : (cudaFree)(a.p); }
+
+// what is wrong with one live allocation, or nullptr: the byte `at` of it from both sides, and a copy in and out over [at, at + len)
+const char *wrong(const Mem &a, size_t at, size_t len, uint32_t seed) {
+    char *q = a.p + at;
+    const uint64_t gpu = a.host ? mtl_host_to_gpu(q) : (uint64_t)q;
+    char *cpu = (char *)mtl_gpu_to_cpu(gpu);
+    if (!gpu || !cpu || (a.host && cpu != q)) return "the two addresses";
+    if (mtl_kernel_address(q) != gpu) return "a kernel's address";
+    if (void *d = nullptr; a.host && (cudaHostGetDevicePointer(&d, q, 0) != cudaSuccess || (uint64_t)d != gpu)) return "cudaHostGetDevicePointer";
+    std::vector<uint8_t> v(len), w(len);
+    for (size_t i = 0; i < len; i++) v[i] = (uint8_t)((seed + i) * 2654435761u >> 24);
+    if (cudaMemcpy(q, v.data(), len, a.host ? cudaMemcpyHostToHost : cudaMemcpyHostToDevice) != cudaSuccess) return "a copy in";
+    if (memcmp(cpu, v.data(), len)) return "the bytes at the CPU's address";
+    if (cudaMemcpy(w.data(), (void *)gpu, len, cudaMemcpyDeviceToHost) != cudaSuccess || v != w) return "a copy out by the GPU's address";
+    return nullptr;
+}
+
+void test_allocations() {
+    const size_t before = mtl_allocated();
+    std::mt19937_64 r(7);
+    std::vector<Mem> live;
+    std::string bad;
+    size_t held = 0, most = 0;
+    int made = 0;
+    for (int step = 0; step < 6000 && bad.empty(); step++) {
+        if (live.empty() || (r() % 100 < 55 && held < (size_t)1 << 30)) {
+            Mem a{nullptr, (size_t)1 << r() % 26, (r() & 1) != 0};
+            a.n += r() % a.n;
+            if (get(a) != cudaSuccess) bad = "an allocation failed";
+            if (a.host != ((uint64_t)a.p - kMtlHost < kMtlSpan)) bad = "pinned memory and its window";
+            live.push_back(a), held += a.n, made++, most = std::max(most, live.size());
+        }
+        Mem &a = live[r() % live.size()];
+        const size_t at = r() % a.n, len = std::min<size_t>(a.n - at, 1 + r() % 5000);
+        if (const char *w = wrong(a, at, len, (uint32_t)step)) bad = w;
+        if (r() % 100 < 45) {
+            const Mem b = a;
+            const uint64_t gpu = b.host ? mtl_host_to_gpu(b.p) : (uint64_t)b.p;
+            if (give(b) != cudaSuccess || mtl_kernel_address(b.p) || mtl_gpu_to_cpu(gpu)) bad = "an address after its memory was freed";
+            held -= b.n, a = live.back(), live.pop_back();
+        }
+    }
+    std::vector<std::pair<uint64_t, size_t>> at;
+    for (const Mem &a : live) at.push_back({a.host ? mtl_host_to_gpu(a.p) : (uint64_t)a.p, a.n});
+    std::sort(at.begin(), at.end());
+    for (size_t i = 1; i < at.size(); i++)
+        if (at[i - 1].first + at[i - 1].second > at[i].first) bad = "two allocations overlap";
+    for (const Mem &a : live) give(a);
+    say("random allocations of both kinds, found from both sides at every step", bad.empty() && mtl_allocated() == before,
+        bad.empty() ? std::to_string(made) + " made, up to " + std::to_string(most) + " at once" : bad);
+}
+
+void test_wrong_pointers() {
+    char *d = nullptr, *h = nullptr, local[8] = {};
+    CK((cudaMalloc)(&d, 100));
+    CK((cudaMallocHost)(&h, 100));
+    say("each kind is freed by its own call only", (cudaFree)(h) != cudaSuccess && (cudaFreeHost)(d) != cudaSuccess && (cudaFree)(d + 16384) != cudaSuccess);
+    void *q = local;
+    say("memory that is not pinned has no GPU address", !mtl_kernel_address(local) && cudaHostGetDevicePointer(&q, local, 0) == cudaErrorInvalidValue && !q);
+    char *none = d + (1ull << 34);  // no allocation of this test is there
+    say("a copy or a fill at an address without memory is refused", cudaMemcpy(none, local, 8, cudaMemcpyHostToDevice) == cudaErrorInvalidValue &&
+        cudaMemcpy(local, none, 8, cudaMemcpyDeviceToHost) == cudaErrorInvalidValue && cudaMemset(none, 0, 8) == cudaErrorInvalidValue);
+    say("a copy of nothing needs no address", cudaMemcpy(nullptr, nullptr, 0, cudaMemcpyHostToDevice) == cudaSuccess);
+    CUdeviceptr c = 0;
+    const bool made = cuMemAlloc(&c, 4) == CUDA_SUCCESS && c;
+    say("cuMemAlloc gives device memory", made && !wrong({(char *)c, 4, false}, 0, 4, 1) && cuMemFree(c) == CUDA_SUCCESS && cuMemFree(c) != CUDA_SUCCESS);
+    (cudaFree)(d), (cudaFreeHost)(h);
+}
+
+void test_threads() {
+    const size_t before = mtl_allocated();
+    std::atomic<int> bad{0};
+    std::vector<std::thread> t;
+    for (int k = 0; k < 8; k++)
+        t.emplace_back([&, k] {
+            std::mt19937_64 r(k);
+            std::vector<Mem> live;
+            for (int step = 0; step < 1500; step++) {
+                if (live.size() < 20) {
+                    Mem a{nullptr, 1 + r() % 100000, (r() & 1) != 0};
+                    bad += get(a) != cudaSuccess;
+                    live.push_back(a);
+                }
+                Mem &a = live[r() % live.size()];
+                const size_t at = r() % a.n;
+                bad += wrong(a, at, std::min<size_t>(a.n - at, 100), (uint32_t)step) != nullptr;
+                if (r() & 1) give(a), a = live.back(), live.pop_back();
+            }
+            for (const Mem &a : live) give(a);
+        });
+    for (auto &x : t) x.join();
+    say("8 threads at once", !bad && mtl_allocated() == before, std::to_string(bad.load()) + " wrong");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -90,6 +193,9 @@ int main(int argc, char **argv) {
     try {
         test_counters();
         test_drop(argv[1]);
+        test_allocations();
+        test_wrong_pointers();
+        test_threads();
         test_cache_memory();
     } catch (const std::exception &e) {
         say("no error", false, e.what());

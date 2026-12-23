@@ -1,203 +1,191 @@
-// Metal memory allocator (Phase 2 step 2.1a): MTLBuffer-backed cudaMalloc, cudaFree,
-// cudaMallocHost, cudaFreeHost, cudaMemcpy and cudaMemset shim.
-//
-// Every buffer uses MTLResourceStorageModeShared.  On Apple Silicon, shared buffers are always
-// coherent between CPU and GPU without an explicit blit: a memcpy to buffer.contents is immediately
-// visible to any subsequently dispatched GPU kernel.
-//
-// The table stores plain C metadata (gpu addr, cpu addr, size) alongside a CFRetained id<MTLBuffer>
-// that keeps the buffer live.  std::vector is used for storage; CFRetain/CFRelease manage the ObjC
-// object lifetime without relying on ARC interactions with C++ move semantics.
+// The memory of the macOS build (metal/mem_runtime.h).
 #import <Metal/Metal.h>
-#include "metal_runtime.h"
-#include "mem_runtime.h"
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <stdio.h>
-#include <algorithm>
-#include <mutex>
-#include <vector>
+#include <sys/mman.h>
 
-struct BufEntry {
-    CFTypeRef buf_cf;   // CFRetained id<MTLBuffer>
-    void     *cpu;      // buffer.contents
-    uint64_t  gpu;      // buffer.gpuAddress
-    size_t    size;     // buffer.length
-    bool      is_host;  // true for cudaMallocHost
+#include <algorithm>
+#include <map>
+#include <mutex>
+
+#include "metal/mem_runtime.h"
+#include "metal/metal_runtime.h"
+
+MtlPages g_mtl_pages;
+
+namespace {
+
+struct Buf {
+    CFTypeRef obj;  // id<MTLBuffer>, retained here
+    uint64_t gpu;
+    size_t size;
 };
 
-static std::vector<BufEntry> g_bufs;
-static std::mutex g_mu;
-static size_t g_total  = 0;
-static size_t g_budget = 0;  // 0 = unlimited; set by mtl_set_budget or lazily from Metal
+std::mutex g_mu;                 // for the variables below
+std::map<uint64_t, Buf> g_bufs;  // by the address that the engine holds: a GPU address, or one of the pinned window
+size_t g_total = 0, g_budget = 0;
+std::map<uint64_t, uint64_t> g_window;  // the free ranges of the pinned window: the start and the size of each
 
-// ---- helpers (called under g_mu) ------------------------------------------------
+std::shared_mutex g_set_mu;
+id<MTLResidencySet> g_set;
 
-// A new buffer, retained (the caller releases it), or null. The engine's threads have no autorelease pool, and an object that is
-// autoreleased without one is never freed: so there is a pool here.
-static CFTypeRef make_buf(size_t bytes, BufEntry &e, bool is_host) {
+id<MTLDevice> device() { return (__bridge id<MTLDevice>)mtl_device(); }
+
+// The tables, the window and the residency set; under g_mu. An entry of a table takes memory only once its page of the table is
+// written: 8 bytes for each 16 KiB of an allocation.
+bool ready(id<MTLDevice> dev) {
+    if (g_set) return true;
+    std::atomic<uint64_t> *t[2];
+    for (auto &p : t) {
+        void *m = mmap(nullptr, (kMtlSpan >> kMtlPageBits) * sizeof *p, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        if (m == MAP_FAILED) return perror("stbl: Metal: the page tables"), false;
+        p = (std::atomic<uint64_t> *)m;
+    }
+    NSError *e = nil;
+    MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new];
+    d.initialCapacity = 4096;
+    g_set = [dev newResidencySetWithDescriptor:d error:&e];
+    if (!g_set) return fprintf(stderr, "stbl: Metal: no residency set: %s\n", e.localizedDescription.UTF8String), false;
+    g_window[kMtlHost] = kMtlSpan;
+    g_mtl_pages = {t[0], t[1]};
+    return true;
+}
+
+void map_pages(const Buf &b, uint64_t cpu, bool host, bool live) {
+    for (uint64_t at = 0; at < b.size; at += kMtlPage) {
+        g_mtl_pages.gpu[(b.gpu + at) >> kMtlPageBits].store(live ? (cpu + at) | 1 : 0, std::memory_order_release);
+        if (host) g_mtl_pages.host[(cpu - kMtlHost + at) >> kMtlPageBits].store(live ? (b.gpu + at) | 1 : 0, std::memory_order_release);
+    }
+}
+
+void window_free(uint64_t at, uint64_t n) {
+    auto i = g_window.emplace(at, n).first;
+    if (auto next = std::next(i); next != g_window.end() && at + n == next->first) i->second += next->second, g_window.erase(next);
+    if (i != g_window.begin())
+        if (auto prev = std::prev(i); prev->first + prev->second == at) prev->second += i->second, g_window.erase(i);
+}
+
+// n bytes of new memory in the pinned window, 0 when there are none. A range where something else of the process lies is refused by
+// the system, and left out of the window from then on.
+uint64_t window_alloc(uint64_t n) {
+    for (auto i = g_window.begin(); i != g_window.end();) {
+        const uint64_t at = i->first, size = i->second;
+        if (size < n) {
+            ++i;
+            continue;
+        }
+        mach_vm_address_t a = at;
+        const bool ok = mach_vm_allocate(mach_task_self(), &a, n, VM_FLAGS_FIXED) == KERN_SUCCESS;
+        i = g_window.erase(i);
+        if (size > n) i = g_window.emplace(at + n, size - n).first;
+        if (ok) return at;
+    }
+    return 0;
+}
+
+int fail(size_t bytes, const char *why) {
+    fprintf(stderr, "stbl: Metal: a buffer of %zu MiB: %s\n", bytes >> 20, why);
+    return -1;
+}
+
+// The engine's threads have no autorelease pool, and an object that is autoreleased without one is never freed: hence the pools here.
+int allocate(void **out, size_t bytes, bool host) {
+    if (!out) return -1;
+    *out = nullptr;
+    id<MTLDevice> dev = device();
+    if (!dev) return fail(bytes, "no GPU");
+    const size_t n = std::max<size_t>(1, (bytes + kMtlPage - 1) >> kMtlPageBits) << kMtlPageBits;
+    std::lock_guard<std::mutex> lk(g_mu);
     @autoreleasepool {
-        id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device();
-        id<MTLBuffer> buf = [dev newBufferWithLength:(bytes ? bytes : 1) options:MTLResourceStorageModeShared];
-        e = {buf ? CFBridgingRetain(buf) : nullptr, buf.contents, buf.gpuAddress, buf.length, is_host};
-        return e.buf_cf;
+        if (!ready(dev)) return -1;
+        if (!g_budget) g_budget = (size_t)dev.recommendedMaxWorkingSetSize;
+        if (n > g_budget || g_total > g_budget - n) {
+            fprintf(stderr, "stbl: Metal: a buffer of %zu MiB does not fit: %zu MiB of the limit of %zu MiB are taken. A smaller expert cache "
+                    "(--cache-max-gib, or a larger --reserve) or a smaller --ctx leaves more room\n", n >> 20, g_total >> 20, g_budget >> 20);
+            return -1;
+        }
+        const MTLResourceOptions opt = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;  // (the streams order the work)
+        const uint64_t at = host ? window_alloc(n) : 0;
+        if (host && !at) return fail(n, "the system has no memory for it");
+        id<MTLBuffer> b = !host ? [dev newBufferWithLength:n options:opt]
+                                : [dev newBufferWithBytesNoCopy:(void *)at length:n options:opt deallocator:nil];
+        const uint64_t gpu = b.gpuAddress, cpu = (uint64_t)(uintptr_t)b.contents;
+        if (!b || gpu >= kMtlSpan || n > kMtlSpan - gpu || ((gpu | cpu) & (kMtlPage - 1))) {
+            if (at) mach_vm_deallocate(mach_task_self(), at, n), window_free(at, n);
+            char why[160];
+            if (b) snprintf(why, sizeof why, "the address 0x%llx on the GPU and 0x%llx on the CPU are not ones that this build can keep", gpu, cpu);
+            else snprintf(why, sizeof why, "Metal gave none (its largest is %zu MiB)", (size_t)dev.maxBufferLength >> 20);
+            return fail(n, why);
+        }
+        const Buf buf{CFBridgingRetain(b), gpu, n};
+        const uint64_t mine = host ? at : gpu;
+        g_bufs.emplace(mine, buf), g_total += n;
+        map_pages(buf, cpu, host, true);
+        {
+            std::unique_lock<std::shared_mutex> set(g_set_mu);
+            [g_set addAllocation:b];
+            [g_set commit];
+        }
+        *out = (void *)(uintptr_t)mine;
+        return 0;
     }
 }
 
-// Lazily initialise the budget from recommendedMaxWorkingSetSize (called under g_mu).
-static void ensure_budget(id<MTLDevice> dev) {
-    if (!g_budget && dev)
-        g_budget = (size_t)dev.recommendedMaxWorkingSetSize;
-}
-
-// Returns a non-zero error string if adding `bytes` would exceed the budget.
-static const char *budget_check(size_t bytes) {
-    if (!g_budget) return nullptr;  // unlimited
-    if (g_total + bytes <= g_budget) return nullptr;
-    static char msg[256];
-    size_t limit_mib = g_budget >> 20;
-    size_t used_mib  = g_total  >> 20;
-    size_t ask_mib   = bytes    >> 20;
-    snprintf(msg, sizeof msg,
-             "stbl: Metal: a buffer of %zu MiB does not fit: %zu MiB of the limit of %zu MiB are taken. A smaller expert cache "
-             "(--cache-max-gib, or a larger --reserve) or a smaller --ctx leaves more room\n",
-             ask_mib, used_mib, limit_mib);
-    return msg;
-}
-
-static int find_gpu_exact(uint64_t gpu) {
-    for (int i = 0; i < (int)g_bufs.size(); ++i)
-        if (g_bufs[i].gpu == gpu) return i;
-    return -1;
-}
-
-static int find_gpu_range(uint64_t gpu_addr) {
-    for (int i = 0; i < (int)g_bufs.size(); ++i) {
-        const BufEntry &b = g_bufs[i];
-        if (gpu_addr >= b.gpu && gpu_addr < b.gpu + b.size) return i;
+int release(void *p, bool host) {
+    const uint64_t at = (uint64_t)(uintptr_t)p;
+    std::lock_guard<std::mutex> lk(g_mu);
+    const auto i = g_bufs.find(at);
+    if (i == g_bufs.end() || host != (at >= kMtlHost)) {
+        fprintf(stderr, "stbl: Metal: %s of %p, which it did not allocate\n", host ? "cudaFreeHost" : "cudaFree", p);
+        return -1;
     }
-    return -1;
-}
-
-static int find_cpu_exact(void *cpu) {
-    for (int i = 0; i < (int)g_bufs.size(); ++i)
-        if (g_bufs[i].cpu == cpu && g_bufs[i].is_host) return i;
-    return -1;
-}
-
-static int find_cpu_range(const void *cpu_ptr) {
-    const uint8_t *p = (const uint8_t *)cpu_ptr;
-    for (int i = 0; i < (int)g_bufs.size(); ++i) {
-        const BufEntry &b = g_bufs[i];
-        if (!b.is_host) continue;
-        const uint8_t *base = (const uint8_t *)b.cpu;
-        if (p >= base && p < base + b.size) return i;
+    const Buf b = i->second;
+    @autoreleasepool {
+        id<MTLBuffer> o = (__bridge id<MTLBuffer>)b.obj;
+        map_pages(b, (uint64_t)(uintptr_t)o.contents, host, false);
+        std::unique_lock<std::shared_mutex> set(g_set_mu);
+        [g_set removeAllocation:o];
+        [g_set commit];
     }
-    return -1;
+    CFRelease(b.obj);
+    if (host) mach_vm_deallocate(mach_task_self(), at, b.size), window_free(at, b.size);
+    g_bufs.erase(i), g_total -= b.size;
+    return 0;
 }
 
-// Swap-and-pop removal (order doesn't matter; O(1)).
-static void remove_at(size_t idx) {
-    CFRelease(g_bufs[idx].buf_cf);
-    g_total -= g_bufs[idx].size;
-    if (idx != g_bufs.size() - 1) g_bufs[idx] = g_bufs.back();
-    g_bufs.pop_back();
-}
+}  // namespace
 
-// ---- public C API ---------------------------------------------------------------
+const void *mtl_residency() {
+    id<MTLDevice> dev = device();
+    std::lock_guard<std::mutex> lk(g_mu);
+    @autoreleasepool {
+        return dev && ready(dev) ? (__bridge const void *)g_set : nullptr;
+    }
+}
+std::shared_mutex &mtl_residency_mutex() { return g_set_mu; }
 
 extern "C" {
 
-int mtl_malloc(void **out, size_t bytes) {
-    if (!out) return -1;
-    id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device();
-    BufEntry e;
-    if (!make_buf(bytes, e, false)) { *out = nullptr; return -1; }
-    std::lock_guard<std::mutex> lk(g_mu);
-    ensure_budget(dev);
-    const char *err = budget_check(e.size);
-    if (err) {
-        CFRelease(e.buf_cf);
-        fprintf(stderr, "%s", err);
-        *out = nullptr;
-        return -1;
-    }
-    g_bufs.push_back(e);
-    g_total += e.size;
-    *out = (void *)(uintptr_t)e.gpu;
-    return 0;
-}
-
-int mtl_free(void *gpu_ptr) {
-    uint64_t gpu = (uint64_t)(uintptr_t)gpu_ptr;
-    std::lock_guard<std::mutex> lk(g_mu);
-    int idx = find_gpu_exact(gpu);
-    if (idx < 0) {
-        fprintf(stderr, "stbl: mtl_free: unknown gpu ptr 0x%llx\n",
-                (unsigned long long)gpu);
-        return -1;
-    }
-    remove_at((size_t)idx);
-    return 0;
-}
-
-int mtl_malloc_host(void **out, size_t bytes) {
-    if (!out) return -1;
-    id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device();
-    BufEntry e;
-    if (!make_buf(bytes, e, true)) { *out = nullptr; return -1; }
-    std::lock_guard<std::mutex> lk(g_mu);
-    ensure_budget(dev);
-    const char *err = budget_check(e.size);
-    if (err) {
-        CFRelease(e.buf_cf);
-        fprintf(stderr, "%s", err);
-        *out = nullptr;
-        return -1;
-    }
-    g_bufs.push_back(e);
-    g_total += e.size;
-    *out = e.cpu;
-    return 0;
-}
-
-int mtl_free_host(void *cpu_ptr) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    int idx = find_cpu_exact(cpu_ptr);
-    if (idx < 0) {
-        fprintf(stderr, "stbl: mtl_free_host: unknown cpu ptr %p\n", cpu_ptr);
-        return -1;
-    }
-    remove_at((size_t)idx);
-    return 0;
-}
+int mtl_malloc(void **out, size_t bytes) { return allocate(out, bytes, false); }
+int mtl_free(void *gpu_ptr) { return release(gpu_ptr, false); }
+int mtl_malloc_host(void **out, size_t bytes) { return allocate(out, bytes, true); }
+int mtl_free_host(void *cpu_ptr) { return release(cpu_ptr, true); }
 
 uint64_t mtl_host_to_gpu(const void *cpu_ptr) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    int idx = find_cpu_range(cpu_ptr);
-    if (idx < 0) return 0;
-    const BufEntry &b = g_bufs[(size_t)idx];
-    uint64_t offset = (const uint8_t *)cpu_ptr - (const uint8_t *)b.cpu;
-    return b.gpu + offset;
+    const uint64_t a = (uint64_t)(uintptr_t)cpu_ptr;
+    return a - kMtlHost < kMtlSpan ? mtl_kernel_address(cpu_ptr) : 0;
 }
-
-void *mtl_gpu_to_cpu(uint64_t gpu_addr) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    int idx = find_gpu_range(gpu_addr);
-    if (idx < 0) return nullptr;
-    const BufEntry &b = g_bufs[(size_t)idx];
-    uint64_t offset = gpu_addr - b.gpu;
-    return (uint8_t *)b.cpu + offset;
-}
+void *mtl_gpu_to_cpu(uint64_t gpu_addr) { return gpu_addr < kMtlSpan ? (void *)(uintptr_t)mtl_other_side(g_mtl_pages.gpu, gpu_addr) : nullptr; }
 
 void mtl_set_budget(size_t bytes) {
     std::lock_guard<std::mutex> lk(g_mu);
     g_budget = bytes;
 }
-
 size_t mtl_budget(void) {
     std::lock_guard<std::mutex> lk(g_mu);
     return g_budget;
 }
-
 size_t mtl_allocated(void) {
     std::lock_guard<std::mutex> lk(g_mu);
     return g_total;
@@ -208,10 +196,10 @@ size_t mtl_allocated(void) {
 // working set, less kLater for the buffers allocated after the cache; and the largest buffer, for the cache is one.
 int64_t mtl_cache_memory(int64_t available, int64_t headroom) {
     constexpr int64_t kLater = 1ll << 30;
-    id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device();
+    id<MTLDevice> dev = device();
     if (!dev) return 0;
     std::lock_guard<std::mutex> lk(g_mu);
-    ensure_budget(dev);
+    if (!g_budget) g_budget = (size_t)dev.recommendedMaxWorkingSetSize;
     const int64_t limit = (int64_t)g_budget, held = (int64_t)std::max(g_total, (size_t)dev.currentAllocatedSize);
     const int64_t gpu = std::min(limit - held - kLater, (int64_t)dev.maxBufferLength);
     const double g = 1024.0 * 1024 * 1024;
@@ -222,12 +210,11 @@ int64_t mtl_cache_memory(int64_t available, int64_t headroom) {
 }
 
 int mtl_mem_info(size_t *free_bytes, size_t *total_bytes) {
-    id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device();
+    id<MTLDevice> dev = device();
     if (!dev) return -1;
-    size_t total   = (size_t)dev.recommendedMaxWorkingSetSize;
-    size_t current = (size_t)dev.currentAllocatedSize;
+    const size_t total = (size_t)dev.recommendedMaxWorkingSetSize, taken = (size_t)dev.currentAllocatedSize;
     if (total_bytes) *total_bytes = total;
-    if (free_bytes)  *free_bytes  = current < total ? total - current : 0;
+    if (free_bytes) *free_bytes = taken < total ? total - taken : 0;
     return 0;
 }
 
