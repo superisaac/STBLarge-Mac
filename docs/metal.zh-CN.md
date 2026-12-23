@@ -285,7 +285,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
    测试是 `metal/test_memory.cpp`：两种内存的随机分配，最多同时 310 块，每一步都从两侧互相查找，并由 8 个线程同时使用。
 2. **CPU 能看到什么，什么时候看到。** 引擎每层的模式是：router 分数写到主机可见的内存，记录一个 event，主机等待并决定要读哪些，GPU 则接着做排在 event 后面的共享专家。要测的是：流里后面的工作仍在运行时，CPU 看到 event 之后，event 信号之前写的数据是否可见——信号放在两个 encoder 之间、放在两个 command buffer 之间，两种情况都测；并测出在每个这样的 event 处结束 command buffer 的开销。*完成标志：* shim 在 `cudaEventRecord` 处遵守的规则，以及它每层的开销。**已有答案**（第 3.5 节）：每一种信号之后数据都是对的，但只有放在 command buffer 末尾的信号来得及时。规则是：record 把信号编码成这个 command buffer 的最后一条命令，并提交它。开销：每层 0.15 ms，即测得的 0.17 ms 减去主机自己工作的 0.02 ms。
 3. **每层的往返。** 每层至少 0.12 到 0.21 ms（第 3.5 节）。第一版移植接受它，还是值得先做一个 GPU 端的专家缓存查找（一层的专家全在缓存里时，不需要主机端这一步）？*完成标志：* 每秒 token 数的一个上限，在这里写成由实测数字推出的算式（往返次数，以及每个 token 读的字节数除以 6.2 GiB/s），再加上这个决定。**已有答案：** 第一版移植接受它。M1 的 72 个 block 里有 28 个带被选中的专家，所以一个 token 有 28 次往返；按每次 0.148 ms（第 2 项）是 4.1 ms。一个专家是 3,342,336 字节，一个 token 的 280 个是 0.87 GiB，一个都不在缓存里时按 6.2 GiB/s 要读 141 ms：每百分之一的未命中是 1.41 ms。所以只算往返和读盘，未命中率为百分之 m 时，每秒最多 1000 / (4.1 + 1.41 m) 个 token：m 为 100 时 6.9，20 时 31，10 时 55。往返的开销相当于百分之三的未命中，而 GPU 端的查找只能在某一层的 10 个专家全在缓存里时省掉它。Metal 4 的 queue 让一次往返短约 35 µs（第 3.5 节）。两者都留给阶段 5。
-4. **Metal 在哪些地方给出与 CUDA 相同的比特。** M1 的核函数把每个求和的顺序按 lane 逐个固定下来。`kernels_ml5_mx.cu` 里的注释说：一个 warp 的第 l 个 lane，沿 i = l、l + 32、… 做 FMA 链，然后 warp 做 xor 蝶形归约，步长 16、8、4、2、1。这块 GPU 上的 SIMD-group 同样是 32 个 lane 宽，而且 `simd_shuffle_xor` 编译通过了，所以同样的顺序可以用 Metal 写出来。只用 IEEE 运算（加、乘、`fma`、正确舍入的除法与平方根、类型转换）的核函数，就可以给出与它的 CUDA 对应版本相同的比特。不要求两边一致的，是库函数：M1 的核函数文件里 `expf` 调了 10 次，`rsqrtf` 7 次，`exp2f` 3 次，`tanhf` 2 次，`log1pf` 1 次，而这次构建用到的共享 ops 里 `expf` 29 次，`rsqrtf` 6 次，`exp2f` 4 次（源码里的调用处数）。Makefile 没有用 fast math，所以 CUDA 这边用的是精确版的库。CUDA 核函数里写了乘和加而没用显式内建函数的地方，编译器可能把它们融合了；DGX Spark 构建的 SASS 能说明它有没有融合（`scripts/cmp_build.sh` 已经会读 SASS）。把每个这样的函数，用同样的输入在 DGX Spark 和 Mac 上各跑一遍（在能把函数单独拿出来的地方，对 2^32 个 float 全部跑），然后比较。*完成标志：* 下面两种结果之一，都写在这里。对 M1 调的每个函数，比特都一致：移植就以 DGX Spark 上 `main` 的 token 为目标，直接检查“Same output”。不一致：Mac 版本有自己的输出，对照官方实现检查（第 7 节），并把有差异的函数列在这里。
+4. **Metal 在哪些地方给出与 CUDA 相同的比特。** M1 的核函数把每个求和的顺序按 lane 逐个固定下来。`kernels_ml5_mx.cu` 里的注释说：一个 warp 的第 l 个 lane，沿 i = l、l + 32、… 做 FMA 链，然后 warp 做 xor 蝶形归约，步长 16、8、4、2、1。这块 GPU 上的 SIMD-group 同样是 32 个 lane 宽，而且 `simd_shuffle_xor` 编译通过了，所以同样的顺序可以用 Metal 写出来。只用 IEEE 运算（加、乘、`fma`、正确舍入的除法与平方根、类型转换）的核函数，就可以给出与它的 CUDA 对应版本相同的比特。不要求两边一致的，是库函数：M1 的核函数文件里 `expf` 调了 10 次，`rsqrtf` 7 次，`exp2f` 3 次，`tanhf` 2 次，`log1pf` 1 次，而这次构建用到的共享 ops 里 `expf` 29 次，`rsqrtf` 6 次，`exp2f` 4 次（源码里的调用处数）。Makefile 没有用 fast math，所以 CUDA 这边用的是精确版的库。CUDA 核函数里写了乘和加而没用显式内建函数的地方，编译器可能把它们融合了；DGX Spark 构建的 SASS 能说明它有没有融合（`scripts/cmp_build.sh` 已经会读 SASS）。把每个这样的函数，用同样的输入在 DGX Spark 和 Mac 上各跑一遍（在能把函数单独拿出来的地方，对 2^32 个 float 全部跑），然后比较。*完成标志：* 下面两种结果之一，都写在这里。对 M1 调的每个函数，比特都一致：移植就以 DGX Spark 上 `main` 的 token 为目标，直接检查“Same output”。不一致：Mac 版本有自己的输出，对照官方实现检查（第 7 节），并把有差异的函数列在这里。**目前：** 两边的库函数是不同的函数。CUDA 的文档（[Mathematical Functions](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/mathematical-functions.html)）允许 `expf`、`tanhf` 和 `rsqrtf` 有 2 个末位单位的误差，`log1pf` 有 1 个，所以它们不一定给出最近的值，给出的是哪一个只有 DGX Spark 能说明。Metal 的规范允许 `exp` 差 4 个单位、`tanh` 差 5 个。所以 Metal 核函数用自己的函数，只由 IEEE 运算组成（`metal/ops/math.h`）：它们的比特不随 Mac 而变，CPU 也能算出同样的比特。IEEE 运算在测过的这台 Mac 上确实给出最近的值（`metal/test_math.cpp`：平方根、`rsqrt`、`1 / x` 和 `x / 448` 对全部 2^32 个 float；`+ - * /` 和 `fma` 各对 1 亿个数）。其中还剩一处差别：这块 GPU 把小于 2^-126 的数当作 0，而 CUDA 默认保留它们。同一份文档还说，`nvcc` 默认会把乘和加融合，所以 CUDA 核函数依赖这一点的地方，Metal 核函数写成 `fma`。
 5. **4 位解码核函数。** 见第 3.6 节。可以试的：在结果仍然精确的地方用打包的算术（一个 E2M1 值与一个 E4M3 值的乘积最多 6 位有效数字，所以在 `half` 里是精确的）、每个值更少的指令、在一步的各个位置上用 `simdgroup_matrix`（`kMaxPos` 是 8）、每个 threadgroup 处理更多行，以及 Xcode 里的 GPU 计数器。*完成标志：* 一个达到只读核函数 70% 或更高的核函数（这是建议的门槛），或者能解释这个上限的计数器数据。
 6. **版本。** 最低的 macOS、Xcode 和 Metal 语言版本，以及最低的 Apple GPU family（这台 Mac 有 apple7 和 apple8）。在只装了 Command Line Tools 的 Mac 上，`makeLibrary(source:)` 能不能用？如果能，构建里就可以不要 Xcode（第 9 节问题 4）。*完成标志：* 写明的最低版本，以及在这个版本上跑过的测试。
 7. **GPU 时间上限。** 一个 command buffer 最长能跑多久，macOS 才会把它停掉；显示器与它共用 GPU。它决定预填怎么切分。*完成标志：* 实测的最长安全时长，以及切分的规则。
@@ -322,7 +322,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 ### 阶段 3：NemoChonk 的解码与预填，结果正确（L）
 
-1. 核函数按一次前向遇到它们的顺序来做：wide residual 的读和写（三条 BF16 流）、MXFP8 激活量化、clamped squared ReLU、Gated DeltaProduct（卷积、records、递推、gated norm）、带 fp8 缓存的稀疏 MQA 与 DSA indexer、router、被选中的专家的 MXFP4 乘积、RMSNorm 模块，以及输出头（`stbl_step` 返回它的 argmax）。这就是 M1 头文件里的 33 个入口，加上阶段 0 第 11 项列出的共享入口，再加 `prefill.cu` 的设备部分。M1 预填的两个 tensor core 形式（`stbl_ml5_xtc_limbs` 和 `stbl_ml5_xtc`）等到阶段 5 第 3 项：`STBL_ML5_PF_XTC=0` 改用 `stbl_ml5_xpf`，二者的输出逐位相同（`prefill.cu` 里这么写）。采样器（`core/sample.cu`）随阶段 4，草稿头的 leaf（`core/leaf.cu`）随草稿头。
+1. 核函数按一次前向遇到它们的顺序来做：wide residual 的读和写（三条 BF16 流）、MXFP8 激活量化、clamped squared ReLU、Gated DeltaProduct（卷积、records、递推、gated norm）、带 fp8 缓存的稀疏 MQA 与 DSA indexer、router、被选中的专家的 MXFP4 乘积、RMSNorm 模块，以及输出头（`stbl_step` 返回它的 argmax）。这就是 M1 头文件里的 33 个入口，加上阶段 0 第 11 项列出的共享入口，再加 `prefill.cu` 的设备部分。M1 预填的两个 tensor core 形式（`stbl_ml5_xtc_limbs` 和 `stbl_ml5_xtc`）等到阶段 5 第 3 项：`STBL_ML5_PF_XTC=0` 改用 `stbl_ml5_xpf`，二者的输出逐位相同（`prefill.cu` 里这么写）。采样器（`core/sample.cu`）随阶段 4，草稿头的 leaf（`core/leaf.cu`）随草稿头。**目前：** 核函数共用的部分：`metal/ops/common.h`，内容是 `ops/common.cuh` 的辅助函数；`metal/ops/math.h`，内容是 `expf`、`tanhf` 和 `log1pf`，误差最多 1、1.34 和 1 个末位单位。`metal/test_math.cpp` 对全部 2^32 个 float 试过各种转换和这些函数，用时半分钟。
 2. 每个核函数都带一个测试：对照 double 精度的 CPU 参考，也对照 CUDA 核函数在 DGX Spark 上产生的参考向量。转换（E4M3、E8M0、BF16）对它们的全部编码做测试，编码方向对全部 2^32 个 float 做测试。**目前：** CPU 这一侧已有，在 `metal/harness.py` 里：用 numpy 写出核函数的算术，包括每次舍入和每个加法顺序（只舍入一次的 `fma`、一个 warp 的求和），所以核函数可以逐位对比，旁边再放一个 double 的和。`metal/test_shim.py` 用精确的分数检查这套算术。参考向量要等阶段 0 第 11 项。
 3. 逐层预填是精确路径：`prefill.cu` 说它的每个输出与解码路径对那个位置算出的结果逐位相同。Metal 版本对它自己的解码路径保持这一性质。
 4. 全部用 `STBL_GRAPH=0`、`STBL_PDL=0`、`STBL_ML5_PF_XTC=0`（第 1 项）和 `STBL_CALIB=0`（校准是阶段 5 第 4 项）、不带草稿头（`STBL_DSPARK=0`）、不带图片来跑。
@@ -605,7 +605,7 @@ flowchart LR
 
 | 检查什么 | 怎么检查 | 在哪里做 |
 |---|---|---|
-| 一个核函数 | 仓库里的一个测试（`stbl/metal/test_*.py`，以及各模型核函数旁的测试）：核函数对照 double 精度的 CPU 参考，也对照 CUDA 核函数的参考向量。只用 IEEE 运算的核函数要逐位相同；每个库函数用以末位单位（ULP）计的界，来自阶段 0 第 4 项。 | Mac |
+| 一个核函数 | 仓库里的一个测试（`stbl/metal/test_*.py`，以及各模型核函数旁的测试）：核函数对照 CPU 上同样的算术（`metal/harness.py`），逐位相同，库函数也包括在内，旁边再放一个 double 的和；也对照 CUDA 核函数的参考向量，只用 IEEE 运算的核函数要逐位相同，每个库函数用以末位单位（ULP）计的界，来自阶段 0 第 4 项。 | Mac |
 | 构建参数 | 一个 canary 核函数，在 contraction 或 fast math 打开时它的结果会变。 | Mac |
 | 权重 | 载入之后，缓存槽里的字节与文件的字节逐层相等。不量化，不调整。 | Mac |
 | 内存限制 | `--cache-max-gib` 取两个大小，再改 `--reserve` 和 `--ctx`：token 逐位相同，shim 占用的字节不超出预算。超出预算的分配会带着点明该改哪个选项的信息失败。 | Mac |
@@ -660,6 +660,7 @@ stbl/metal/
   reader.cpp, proc.cpp   用 pread 实现的 io_uring 系统调用；引擎会读的 /proc 文件
   img_area.cpp           OpenCV 的 INTER_AREA，比特与它的 Linux 构建相同
   launch.h, launch.cpp   Metal 核函数的 launch()，以及对参数的检查
+  ops/common.h, math.h   核函数共用的部分：ops/common.cuh 的辅助函数，以及库函数
   gen_stubs.sh           为每个还没有 Metal 版本的入口生成一个会抛出错误的函数
   canary.metal           检查编译参数的核函数
   test_*.py, test_*.cpp  测试；test_programs.py 构建并运行其中的 C++ 程序，harness.py 供核函数的测试使用

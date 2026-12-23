@@ -1,7 +1,6 @@
 // Kernels of the tests in stbl/metal (test_*.cpp, test_*.py). They are built into build/metal/test_kernels.metallib, not into the library.
-// Integers only, so that the CPU's copy of each is exact.
-#include <metal_stdlib>
-using namespace metal;
+// Integers only, so that the CPU's copy of each is exact, but for those of metal/test_math.cpp, which are about the numbers.
+#include "metal/ops/common.h"
 
 // dst[i] = src[(5 i + 3) mod n] * mul + add: every value comes from another place, so a launch that starts before the one that wrote
 // src is over gives another result
@@ -121,3 +120,55 @@ kernel void test_table(constant TableArgs &a [[buffer(0)]], uint i [[thread_posi
 // kernels that launch() cannot serve
 kernel void test_two_buffers(constant AddArgs &a [[buffer(0)]], constant uint &b [[buffer(1)]], uint i [[thread_position_in_grid]]) { a.p[i] = b; }
 kernel void test_no_struct(device uint *p [[buffer(0)]], uint i [[thread_position_in_grid]]) { p[i] = 1; }
+
+// ---- for metal/test_math.cpp ----
+
+// y = f(x) for the floats with the bits first, first + 1, ...
+struct MathArgs {
+    device uint *y;
+    uint first;
+    int f;
+};
+kernel void test_math(constant MathArgs &a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    const uint u = a.first + i;
+    const float x = as_type<float>(u);
+    float y = 0;
+    switch (a.f) {
+    case 0: y = bf16r(x); break;
+    case 1: y = e4m3_round(clamp(x, -448.f, 448.f)); break;
+    case 2: a.y[i] = e4m3_code(e4m3_round(clamp(x, -448.f, 448.f))); return;
+    case 3: y = sqrt(x); break;
+    case 4: y = rsqrtf(x); break;
+    case 5: y = 1.f / x; break;
+    case 6: y = x / 448.f; break;
+    case 7: y = expf(x); break;
+    case 8: y = tanhf(x); break;
+    case 9: y = log1pf(x); break;
+    // codes: the first 256 or 65,536
+    case 10: y = e4m3_value(u); break;
+    case 11: y = e8m0(u); break;
+    case 12: y = float(as_type<bfloat>(ushort(u))); break;
+    }
+    a.y[i] = as_type<uint>(y);
+}
+
+struct Math3Args {
+    device float *y;  // [5][n]
+    device const float *a, *b, *c;
+    uint n;
+};
+kernel void test_math3(constant Math3Args &t [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if (i >= t.n) return;
+    const float a = t.a[i], b = t.b[i], c = t.c[i];
+    t.y[i] = a + b, t.y[t.n + i] = a - b, t.y[2 * t.n + i] = a * b, t.y[3 * t.n + i] = a / b, t.y[4 * t.n + i] = fma(a, b, c);
+}
+
+struct WarpArgs {
+    device float *sum, *most;
+    device const float *v;
+};
+kernel void test_warp(constant WarpArgs &a [[buffer(0)]], uint group [[threadgroup_position_in_grid]], uint threads [[threads_per_threadgroup]],
+                      uint warp [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint i = group * threads + warp * 32 + lane;
+    a.sum[i] = warp_sum(a.v[i]), a.most[i] = warp_max(a.v[i]);
+}

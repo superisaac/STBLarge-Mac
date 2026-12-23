@@ -179,19 +179,66 @@ def e8m0(c):
 
 def flush(x):
     """The GPU's float32 operations take numbers below 2^-126 as 0, those that they are given and those that they would give."""
-    return np.where(np.abs(x) < 2.0**-126, x * 0, x)
+    return np.where(np.abs(x) < 2.0**-126, np.copysign(np.zeros_like(x), x), x)
 
 
 def fma(a, b, c):
     """a * b + c in float32 with one rounding. The product is exact in float64; the sum there is rounded to odd, so that the rounding to
     float32 behind it gives the nearest number."""
     p, c = flush(np.asarray(a, np.float32)).astype(np.float64) * flush(np.asarray(b, np.float32)), flush(np.asarray(c, np.float32)).astype(np.float64)
-    s = np.asarray(p + c)
-    t = s - p
-    rest = (p - (s - t)) + (c - t)  # s + rest is the exact sum
+    with np.errstate(invalid="ignore"):  # (of infinities)
+        s = np.asarray(p + c)
+        t = s - p
+        rest = (p - (s - t)) + (c - t)  # s + rest is the exact sum
     u = s.view(np.int64)
     u = u + np.where(np.isfinite(s) & (rest != 0) & (u & 1 == 0), np.where((rest > 0) == (s > 0), 1, -1), 0)
     return flush(u.view(np.float64)).astype(np.float32)
+
+
+def _poly(x, *c):
+    p = np.float32(float.fromhex(c[0]))
+    for v in c[1:]:
+        p = fma(p, x, np.float32(float.fromhex(v)))
+    return p
+
+
+_LN2 = np.float32(float.fromhex("0x1.62e4p-1")), np.float32(float.fromhex("0x1.7f7d1cp-20"))
+
+
+def expf(x):
+    """The library functions of the kernels, as metal/ops/math.h has them."""
+    x = np.asarray(x, np.float32)
+    a = np.clip(x, -90, 90)
+    n = np.rint(a * np.float32(1.44269504))
+    r = fma(n, -_LN2[1], fma(n, -_LN2[0], a))
+    y = 1 + fma(r * r, _poly(r, "0x1.98f678p-13", "0x1.6cbd3ap-10", "0x1.11143p-7", "0x1.55553cp-5", "0x1.555554p-3", "0x1p-1"), r)
+    with np.errstate(over="ignore"):
+        y = np.ldexp(y, np.nan_to_num(n).astype(np.int32))
+    return np.where(x > np.float32(88.72283), np.float32(np.inf), np.where(x < np.float32(-87.33654), np.float32(0), y))
+
+
+def tanhf(x):
+    x = np.asarray(x, np.float32)
+    a = np.clip(x, -1, 1)
+    p = _poly(a * a, "-0x1.750f06p-8", "0x1.51f8cep-6", "-0x1.b835a4p-5", "0x1.1106f6p-3", "-0x1.555532p-2")
+    return np.where(np.abs(x) < 0.625, fma(a * (a * a), p, a), np.copysign(1 - 2 / (expf(np.minimum(np.abs(x), 60) * 2) + 1), x))
+
+
+def log1pf(y):
+    y = np.asarray(y, np.float32)
+    n = (y + 1).view(np.int32) - np.float32(0.75).view(np.int32) >> 23
+    t = ((127 - n) << 23).view(np.float32)
+    n = n.astype(np.float32)
+    f = fma(y, t, t - 1)
+    s = f / (2 + f)
+    z, h = s * s, np.float32(0.5) * f * f
+    q = _poly(z, "0x1.ee9b3p-3", "0x1.23e042p-2", "0x1.999c0cp-2", "0x1.555554p-1")
+    return fma(n, _LN2[0], f - (h - fma(s, fma(q, z, h), n * _LN2[1])))
+
+
+def rsqrtf(x):
+    """1 / sqrt(x), correctly rounded: metal/test_math.cpp tries this way to it on all floats."""
+    return (1 / np.sqrt(flush(np.asarray(x, np.float32)).astype(np.float64))).astype(np.float32)
 
 
 def warp_sum(v):

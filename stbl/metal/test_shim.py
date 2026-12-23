@@ -159,6 +159,11 @@ def arithmetic():
     same("a product of a row and a column, as a warp adds it", dot(x, w), np.float32([float(v[0]) for v in lanes]))
     say("where every lane has the same sum", all(len(set(v)) == 1 for v in lanes))
     near("it is the product", dot(x, w), (x.astype(np.float64) * w).sum(1), 2.0**-20)
+    x = np.concatenate([rng.uniform(-87, 88, 20000), rng.normal(size=20000)]).astype(np.float32)
+    for f, exact, v, most in ((expf, np.exp, x, 1), (tanhf, np.tanh, x / 10, 1.34), (log1pf, np.log1p, np.abs(x), 1), (rsqrtf, lambda v: 1 / np.sqrt(v), np.abs(x), 0.5000001)):
+        want = exact(v.astype(np.float64))
+        units = float((np.abs(f(v) - want) / np.spacing(np.abs(want).astype(np.float32))).max())
+        say(f"{f.__name__} is within {most} units in the last place", units <= most, f"{units:.4f}")
 
 
 def the_harness():
