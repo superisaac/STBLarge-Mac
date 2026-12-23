@@ -11,7 +11,12 @@ struct RecipeEntry {
 
 const RecipeEntry kRecipes[] = {
 #define STBL_MODEL_PART STBL_PART_REGISTRY
+#ifndef __APPLE__
 #include "../build/models.gen.cuh"
+#else  // the models with Metal kernels (docs/metal.md); the metal row of stbl/backends.py lists the same
+#include "../models/mistral_large5/model.cuh"
+#undef STBL_MODEL_PART
+#endif
 };
 
 std::unique_ptr<Recipe> make_recipe(const std::string &dir) {

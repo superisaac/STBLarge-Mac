@@ -2,7 +2,11 @@
 // request's labels, the runner-up's id and a kept leaf's copies. A compile unit of its own, linked last: none of its code or types
 // is shared with stbl/model.cu, which calls it through core/leaf.h only.
 #include "core/leaf.h"
+#ifndef __APPLE__
 #include "ops/common.cuh"
+#else
+#include "metal/launch.h"  // launch() of a Metal kernel, by its name
+#endif
 #include "ops/head_screen.cuh"  // kScreenParts: the draft screen's scratch layout (ops/draft_screen.cu stbl_ds_screen)
 
 #include <math.h>
@@ -16,6 +20,7 @@ constexpr int kLeafMax = 8;    // drafts a round notes (the engine's kMaxPos)
 constexpr int kLeafCopies = 128;
 constexpr int kNone = 0x7f7f7f7f;  // an id slot's fill: no runner-up found
 
+#ifndef __APPLE__
 __global__ void k_leaf_id2_row(int *out, const float *row, const float *bias, int V, const float *top2, const int *ids) {
     pdl_wait();
     const float v2 = top2[1];
@@ -31,6 +36,7 @@ __global__ void k_leaf_id2_cand(int *out, const float *val, const int *cand, int
     for (int i = threadIdx.x; i < c; i += blockDim.x)
         if (cand[i] != i1 && val[i] == v2) atomicMin(out, cand[i]);
 }
+#endif
 
 struct LeafCp {
     float *dst;
@@ -38,11 +44,15 @@ struct LeafCp {
     size_t n;
 };
 
+#ifndef __APPLE__
 __global__ void k_leaf_copy(const LeafCp *c) {
     pdl_wait();
     const LeafCp x = c[blockIdx.y];
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < x.n; i += (size_t)gridDim.x * blockDim.x) x.dst[i] = x.src[i];
 }
+#else
+constexpr MtlKernel k_leaf_id2_row{"k_leaf_id2_row"}, k_leaf_id2_cand{"k_leaf_id2_cand"}, k_leaf_copy{"k_leaf_copy"};
+#endif
 
 void ck(cudaError_t e, const char *what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("leaf: ") + what + ": " + cudaGetErrorString(e));

@@ -18,7 +18,12 @@
 // are on the drive (STBL_HEAD_ROWS, core/head_rows.cpp): the candidates' rows read from there, the same kernels on them.
 #include "core/sample.h"
 #include "core/head_rows.h"
+#ifndef __APPLE__
 #include "ops/common.cuh"
+#else
+#include "kernels.h"
+#include "metal/launch.h"  // launch() of a Metal kernel, by its name
+#endif
 
 #include <math.h>
 #include <stdint.h>
@@ -29,6 +34,7 @@ namespace {
 constexpr int kSgParts = 64, kSgThreads = 256, kSgWarps = kSgParts * kSgThreads / 32;
 constexpr int kSgModels = 8;  // models with a state at once
 
+#ifndef __APPLE__
 __host__ __device__ __forceinline__ uint64_t sg_mulhi(uint64_t a, uint64_t b) {
 #ifdef __CUDA_ARCH__
     return __umul64hi(a, b);
@@ -66,6 +72,7 @@ __device__ __forceinline__ float sg_up(float x) { return x + fabsf(x) * 0x1p-20f
 __device__ __forceinline__ float sg_err(float x, float g) { return 0x1p-16f * (1.f + fabsf(x) + fabsf(g)); }
 
 __device__ __forceinline__ float sg_round(float v, int hb) { return hb ? bf16r(v) : v; }
+#endif
 
 struct SgK {  // the kernels' arguments
     const float *src;  // [n][V]: the full logits (full) or the screen's scores z
@@ -76,6 +83,7 @@ struct SgK {  // the kernels' arguments
     int V, n, topk, full, hb, cap;
 };
 
+#ifndef __APPLE__
 // Token v's bounds at row j: the logit's (topk) or the score's (temperature alone); g the noise (temperature alone)
 __device__ __forceinline__ void sg_bounds(const SgK &a, int j, int v, uint64_t w, float &lo, float &hi, int *bad) {
     const float s = a.src[(size_t)j * a.V + v];
@@ -195,6 +203,9 @@ __global__ void k_sg_final(SgK a, const int *cand, const int *cnt, const float *
     __syncthreads();
     if (threadIdx.x == 0) ocnt[j] = nout;
 }
+#else
+constexpr MtlKernel k_sg_lo{"k_sg_lo"}, k_sg_tau{"k_sg_tau"}, k_sg_select{"k_sg_select"}, k_sg_final{"k_sg_final"};
+#endif
 
 void ck(cudaError_t e, const char *what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("sample: ") + what + ": " + cudaGetErrorString(e));

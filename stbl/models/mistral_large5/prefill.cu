@@ -99,10 +99,12 @@ void Ml5Recipe::pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) {
 // products by stbl_ml5_xtc on its inputs' limbs, the same outputs as stbl_ml5_xpf bit for bit. check (STBL_ML5_PF_XTC=2): the
 // products by stbl_ml5_xpf as before give the outputs, stbl_ml5_xtc's go into scratch and are compared word for word, a line a
 // batch (the flagged blocks, the differing outputs).
+#ifndef __APPLE__  // (macOS: stbl_ml5_xtc_limbs stops STBL_ML5_PF_XTC=1 and 2 with an error before the comparison)
 __global__ void k_ml5_xtc_cmp(const float *a, const float *b, size_t n, unsigned long long *cnt) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n && __float_as_uint(a[i]) != __float_as_uint(b[i])) atomicAdd(cnt, 1ull);
 }
+#endif
 void ml5_expert_batch_tc(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, cudaStream_t st, bool check) {
     Ml5State &s = *ml5_of(m);
     const int XW = s.c.xw, I = m->c.inter;
@@ -140,7 +142,9 @@ void ml5_expert_batch_tc(stbl_model *m, PfState &p, const ExpertLayout &xs, cons
         stbl_ml5_xpf(a, b.ne, b.widest, I, XW, st);
         a.y = y1;
         stbl_ml5_xtc(a, b.ne, b.widest, I, XW, s.pf_xl, s.pf_xt1, 0, st);
+#ifndef __APPLE__
         k_ml5_xtc_cmp<<<(unsigned)(((size_t)b.q * I + 255) / 256), 256, 0, st>>>(p.g, y1, (size_t)b.q * I, cnt + 1);
+#endif
     } else {
         stbl_ml5_xtc(a, b.ne, b.widest, I, XW, s.pf_xl, s.pf_xt1, 0, st);
     }
@@ -153,7 +157,9 @@ void ml5_expert_batch_tc(stbl_model *m, PfState &p, const ExpertLayout &xs, cons
         stbl_ml5_xpf(a, b.ne, b.widest, XW, I, st);
         a.y = y2;
         stbl_ml5_xtc(a, b.ne, b.widest, XW, I, L2, s.pf_xt2, 0, st);
+#ifndef __APPLE__
         k_ml5_xtc_cmp<<<(unsigned)(((size_t)b.q * XW + 255) / 256), 256, 0, st>>>(p.u, y2, (size_t)b.q * XW, cnt + 2);
+#endif
         unsigned long long h[3];
         CK(cudaMemcpyAsync(h, cnt, sizeof h, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));

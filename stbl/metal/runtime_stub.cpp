@@ -10,6 +10,7 @@
 
 #include <metal/shim/cuda_runtime.h>
 #include <metal/shim/cuda.h>
+#include <metal/launch.h>
 #include <metal/metal_runtime.h>
 #include <metal/mem_runtime.h>
 #include <stdio.h>
@@ -43,6 +44,15 @@ static cudaError_t not_supported(const char *fn) {
     return cudaErrorNotSupported;
 }
 
+void mtl_no_kernel(const char *name) { throw std::runtime_error(std::string(name) + " has no Metal version yet (docs/metal.md)"); }
+
+// The switches whose default is another one here, before anything reads them; a value that the user set stays: there are no CUDA
+// graphs, no kernels yet for the calibration, and the prefill's routed experts go through stbl_ml5_xpf (the tensor-core form,
+// stbl_ml5_xtc, has the same outputs and no Metal version).
+__attribute__((constructor)) static void metal_defaults() {
+    for (const char *name : {"STBL_GRAPH", "STBL_CALIB", "STBL_ML5_PF_XTC"}) setenv(name, "0", 0);
+}
+
 // ---- error API --------------------------------------------------------------
 
 extern "C" {
@@ -68,6 +78,12 @@ cudaError_t cudaGetDeviceProperties(struct cudaDeviceProp *p, int) {
     p->totalGlobalMem = 0;
     return cudaSuccess;
 }
+
+cudaError_t cudaGetDevice(int *device) {
+    *device = 0;
+    return cudaSuccess;
+}
+cudaError_t cudaDeviceGetAttribute(int *, enum cudaDeviceAttr, int) { return not_supported("cudaDeviceGetAttribute"); }
 
 cudaError_t cudaDeviceSynchronize() { return not_supported("cudaDeviceSynchronize"); }
 
@@ -219,6 +235,10 @@ cudaError_t cudaStreamBeginCapture(cudaStream_t, enum cudaStreamCaptureMode) {
 }
 cudaError_t cudaStreamEndCapture(cudaStream_t, cudaGraph_t *graph) {
     *graph = nullptr;  return not_supported("cudaStreamEndCapture");
+}
+cudaError_t cudaStreamIsCapturing(cudaStream_t, cudaStreamCaptureStatus *status) {
+    *status = cudaStreamCaptureStatusNone;  // no graphs here
+    return cudaSuccess;
 }
 
 // ---- events -----------------------------------------------------------------

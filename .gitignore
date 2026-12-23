@@ -8,6 +8,9 @@ __pycache__/
 /stbl/f12conv
 /stbl/ent_decode.o
 /stbl/img_resize.o
+/stbl/gdec_cpu.o
+/stbl/libstbl-metal.dylib
+/stbl/libstbl.metallib
 
 # development tools kept on the devtools branch, not published with main
 /sim/
