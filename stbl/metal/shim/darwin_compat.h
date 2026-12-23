@@ -2,30 +2,51 @@
 // build (docs/metal.md, section 5.3). The io_uring reader is not here: linux/io_uring.h beside this file, and metal/reader.cpp.
 #pragma once
 #ifdef __APPLE__
+#include <errno.h>
 #include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/types.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
 
-// Memory sizing for core/memguard.h mg_sample() — live code on macOS.
-#include <mach/mach.h>
-#include <sys/sysctl.h>
+// /proc/meminfo, /proc/vmstat and /proc/self/stat, written from macOS's counters (metal/proc.cpp); any other file is fopen's.
+#include <cstdio>
+#include <fstream>  // (names std::fopen: before the macro)
+FILE *stbl_fopen(const char *path, const char *mode);
+#define fopen stbl_fopen
 
 // O_DIRECT: macOS has fcntl(fd, F_NOCACHE, 1) after the open instead (core/engine_load.cu, for the experts' descriptors).
 #ifndef O_DIRECT
 #define O_DIRECT 0
 #endif
 
-// MAP_POPULATE: Linux hint to populate page-table entries on mmap. No-op on macOS.
+// MAP_POPULATE: a hint.
 #ifndef MAP_POPULATE
 #define MAP_POPULATE 0
 #endif
 
-// posix_fadvise: a hint, and macOS has none of its kind.
+// The memory that core/engine_load.cu sizes the expert cache from: MemAvailable within what Metal allows (metal/mem_runtime.mm).
+extern "C" int64_t mtl_cache_memory(int64_t available, int64_t headroom);
+
+// posix_fadvise, which macOS does not have. POSIX_FADV_DONTNEED: the range's whole pages leave the page cache (written first when
+// they are dirty). The other hints do nothing.
 #ifndef POSIX_FADV_DONTNEED
 #define POSIX_FADV_DONTNEED 6
-static inline int posix_fadvise(int, off_t, off_t, int) { return 0; }
+static inline int posix_fadvise(int fd, off_t off, off_t len, int advice) {
+    struct stat st;
+    if (advice != POSIX_FADV_DONTNEED) return 0;
+    if (fstat(fd, &st)) return errno;
+    const off_t page = getpagesize(), a = (off + page - 1) / page * page;
+    const off_t b = !len || off + len >= st.st_size ? st.st_size : (off + len) / page * page;
+    if (a >= b) return 0;
+    void *p = mmap(NULL, (size_t)(b - a), PROT_READ, MAP_SHARED, fd, a);
+    if (p == MAP_FAILED) return errno;
+    const int e = msync(p, (size_t)(b - a), MS_INVALIDATE) ? errno : 0;
+    munmap(p, (size_t)(b - a));
+    return e;
+}
 #endif
 
 // Pinning a thread to a CPU (STBL_IO_CPU, the decode threads of the entropy-coded stores): macOS cannot, so it does nothing.
@@ -42,8 +63,7 @@ static inline int pthread_setaffinity_np(pthread_t, size_t, const cpu_set_t *) {
 static inline int sched_getaffinity(int, size_t, cpu_set_t *s) { CPU_ZERO(s); CPU_SET(0, s); return 0; }
 #endif
 
-// statx / STATX_DIOALIGN: used only by the STBL_DIRECT_SLOT path (disabled on macOS via
-// -DSTBL_DIRECT_SLOT=0 in the Darwin Makefile flags); stubs for compile-time only.
+// statx: it fails here, so STBL_DIRECT_SLOT (host NUMA memory, off by default) says that it is off.
 #ifndef AT_FDCWD
 #define AT_FDCWD (-100)
 #endif

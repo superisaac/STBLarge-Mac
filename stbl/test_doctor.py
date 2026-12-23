@@ -60,7 +60,7 @@ class Fake(doctor.Host):
                     f.write(text)
         # macOS (Metal) stand-in defaults; changed via kw as the CUDA defaults are
         mac_memsize = 32 * 2**30   # 32 GiB (M2 Max)
-        mac_avail   = 10 * 2**30   # 10 GiB free + inactive
+        mac_avail   = 10 * 2**30
         xcrun_metal = "Apple metal version 32000.360.0 (metalfe-32000.360.0)"
         self.a = {"sys": ("Linux", "6.17.0-test", "aarch64"), "page": 4096, "memlock": (-1, -1), "uring": 0,
                   "smi": [("NVIDIA GB10", "12.1", "580.178.04")], "cudav": 13000, "lib_error": None, "odirect": 0,

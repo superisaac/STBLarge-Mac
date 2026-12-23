@@ -154,7 +154,7 @@ $(MTL_OUT)/%.o: %.cpp Makefile
 $(MTL_OUT)/%.o: %.mm Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(MTL_CXXFLAGS) -fobjc-arc -c $< -o $@
-$(MTL_OUT)/model.o $(MTL_OUT)/metal/test_reader.o: $(MODELS_GEN)
+$(MTL_OUT)/model.o $(patsubst %.cpp,$(MTL_OUT)/%.o,$(wildcard metal/test_*.cpp)): $(MODELS_GEN)
 
 $(MTL_OUT)/stubs.cpp: metal/gen_stubs.sh $(MTL_OBJS)
 	sh metal/gen_stubs.sh $@ $(MTL_OBJS)

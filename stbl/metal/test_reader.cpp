@@ -1,8 +1,8 @@
 // The expert reader on macOS (docs/metal.md, step 1.3): the engine's own queues and loop (core/io_uring.cu, the same source as
 // on Linux) over metal/reader.cpp. What a request, a prefetch and a background job leave in their slots is compared with the
 // file, byte by byte, with the bytes around it.
-//   python3 stbl/test_reader_mac.py              builds this program and runs it
-//   stbl/build/metal/test_reader speed FILE      the reader's rate on FILE (larger than the memory, or not in the page cache)
+//   python3 stbl/metal/test_programs.py reader    builds this program and runs it
+//   stbl/build/metal/test_reader speed FILE       the reader's rate on FILE (larger than the memory, or not in the page cache)
 #include "model.cu"  // the reader is in its anonymous namespace
 
 #include "metal/mem_runtime.h"

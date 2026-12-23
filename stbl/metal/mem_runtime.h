@@ -35,6 +35,10 @@ void   mtl_set_budget(size_t bytes);
 size_t mtl_budget(void);        // current budget (0 = unlimited)
 size_t mtl_allocated(void);     // bytes currently held by live allocations
 
+// The memory that core/engine_load.cu sizes the expert cache from: it leaves `headroom` of it free and gives the cache the rest.
+// available: what the system has (/proc/meminfo's MemAvailable; metal/proc.cpp).
+int64_t mtl_cache_memory(int64_t available, int64_t headroom);
+
 #ifdef __cplusplus
 }
 #endif

@@ -12,6 +12,7 @@
 #include "metal_runtime.h"
 #include "mem_runtime.h"
 #include <stdio.h>
+#include <algorithm>
 #include <mutex>
 #include <vector>
 
@@ -56,9 +57,8 @@ static const char *budget_check(size_t bytes) {
     size_t used_mib  = g_total  >> 20;
     size_t ask_mib   = bytes    >> 20;
     snprintf(msg, sizeof msg,
-             "stbl: Metal: allocation of %zu MiB would exceed the budget "
-             "(%zu MiB used, %zu MiB limit).\n"
-             "       To allow more GPU memory, raise --cache-max-gib or lower --reserve.\n",
+             "stbl: Metal: a buffer of %zu MiB does not fit: %zu MiB of the limit of %zu MiB are taken. A smaller expert cache "
+             "(--cache-max-gib, or a larger --reserve) or a smaller --ctx leaves more room\n",
              ask_mib, used_mib, limit_mib);
     return msg;
 }
@@ -201,6 +201,24 @@ size_t mtl_budget(void) {
 size_t mtl_allocated(void) {
     std::lock_guard<std::mutex> lk(g_mu);
     return g_total;
+}
+
+// What core/engine_load.cu takes for the memory available, of which it leaves `headroom` free and gives the rest to the expert
+// cache. So that number, less the headroom, is at most: what the system has available, less the headroom; what is left of the
+// working set, less kLater for the buffers allocated after the cache; and the largest buffer, for the cache is one.
+int64_t mtl_cache_memory(int64_t available, int64_t headroom) {
+    constexpr int64_t kLater = 1ll << 30;
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device();
+    if (!dev) return 0;
+    std::lock_guard<std::mutex> lk(g_mu);
+    ensure_budget(dev);
+    const int64_t limit = (int64_t)g_budget, held = (int64_t)std::max(g_total, (size_t)dev.currentAllocatedSize);
+    const int64_t gpu = std::min(limit - held - kLater, (int64_t)dev.maxBufferLength);
+    const double g = 1024.0 * 1024 * 1024;
+    fprintf(stderr, "stbl: %.1f GiB of memory available, %.1f GiB left free; Metal: %.1f of %.1f GiB taken, buffers of at most %.1f GiB: the "
+            "expert cache gets at most %.1f GiB\n", available / g, headroom / g, held / g, limit / g, dev.maxBufferLength / g,
+            std::max<int64_t>(0, std::min(available - headroom, gpu)) / g);
+    return std::max<int64_t>(0, std::min(available, gpu + headroom));
 }
 
 int mtl_mem_info(size_t *free_bytes, size_t *total_bytes) {

@@ -163,18 +163,13 @@ class Host:
             return None
 
     def metal_avail_bytes(self):
-        """Available (free + inactive) RAM in bytes from vm_stat, or None."""
+        """The bytes that the engine takes for available (stbl/metal/proc.cpp): the free, purgeable and file-backed pages of vm_stat, or None."""
         import subprocess
         try:
             r = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5)
-            pages = {}
-            for ln in r.stdout.splitlines():
-                m = re.match(r"Pages\s+(\w+):\s+([\d]+)", ln)
-                if m:
-                    pages[m[1]] = int(m[2])
-            ps = self.page_size()
-            return (pages.get("free", 0) + pages.get("inactive", 0)) * ps
-        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pages = {m[1]: int(m[2]) for m in re.finditer(r"^([\w -]+):\s+(\d+)\.?$", r.stdout, re.M)}
+            return sum(pages[k] for k in ("Pages free", "Pages speculative", "Pages purgeable", "File-backed pages")) * self.page_size()
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
             return None
 
     def xcrun_metal_ver(self):
@@ -354,7 +349,7 @@ class Doctor:
             head = (TURBO_BASE_GIB + CTX * HOST_PER_POS / 2**30) * 2**30
             now_ram = f"{gib(total)} total"
             if avail is not None:
-                now_ram += f", {gib(avail)} available (free + inactive; Metal's working set takes the rest)"
+                now_ram += f", {gib(avail)} available (the free, purgeable and file-backed pages)"
             if avail is not None and avail <= head:
                 self.add("FAIL", "RAM", now_ram + f": less than {gib(head)} available", "stop programs that hold memory",
                          "stbl/core/engine_types.h:44, stbl/run.py:33-38")
