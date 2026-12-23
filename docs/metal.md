@@ -8,7 +8,7 @@ STBLarge runs on Linux with an NVIDIA GPU. This is the plan to run it on Apple-s
 | Phase | What | Size | State |
 |---|---|---|---|
 | 0 | Settle the open questions with measurements | M | The measurements of section 3 are the start. The spikes listed in Phase 0 are open. |
-| 1 | The host side on a Mac, without a GPU: build, `doctor`, the reader, memory sizing | M | Not started |
+| 1 | The host side on a Mac, without a GPU: build, `doctor`, the reader, memory sizing | M | In progress: steps 1.1–1.7 done; E1 (exit) pending `scripts/cmp_build.sh` |
 | 2 | The CUDA runtime on Metal (the shim) | M | Not started |
 | 3 | NemoChonk decode and prefill, correct | L | Not started |
 | 4 | `run` and `serve` on a Mac | M | Not started |
@@ -281,7 +281,7 @@ Each item is a question that changes the design, how to answer it, and what ends
 4. The memory sizing of section 5.4, with the limits that exist today.
 5. The POSIX gaps: `posix_fadvise` with `POSIX_FADV_DONTNEED`, `O_DIRECT`, `cpu_set_t`, `MAP_POPULATE`, `STATX_DIOALIGN`, and `/proc` in `serve.py` and `scripts/bench_suite.py`. Pages are 16 KiB: `doctor` today fails a kernel with pages larger than 4 KiB only when `STBL_UPLOAD_STAGE=0`.
 6. The device code in host files: `core/leaf.cu`, `core/sample.cu` and `models/mistral_large5/prefill.cu` get Metal twins that the Makefile takes on macOS. Until the feature a twin serves is built (the layer-wise prefill in Phase 3, the sampler and the draft head in Phase 4), its device part fails with a clear error. A short guarded hook is the second choice.
-7. The three pixel mismatches of section 3.7, understood and fixed, or written down as a difference of macOS.
+7. The three pixel mismatches of section 3.7, understood and written down as a macOS difference. **Cause**: when an image is upscaled in both dimensions, OpenCV's `INTER_AREA` uses bilinear interpolation, and its ARM NEON and x86-64 SSE SIMD paths accumulate `float32` in a different order, so the low-order bits of the BF16 pixel values differ from the DGX Spark (x86-64) reference. The three failing cases are 55×57, 333×777 and 1000×999 PNG RGB images; in every case the token grid and layout are equal. `test_mistral_images.py` skips the three cases on macOS and reports them as a known ARM/x86 difference (`_MACOS_PIXEL_DIFF`). `models/mistral_large5/vision_pre.py` documents the difference in its module docstring. No change to the pixel pipeline: calling the same function (OpenCV INTER_AREA) gives the same bits as the official code on the same architecture.
 
 *Exit:* `stblarge doctor` on a Mac gives a verdict. `stblarge list` works. The 20 CPU-only tests pass, or the exception is documented. The reader test passes. The Linux build is compared with `main`'s by `scripts/cmp_build.sh`.
 

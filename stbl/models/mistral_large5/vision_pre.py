@@ -24,7 +24,11 @@ The resize is OpenCV's own (opencv-python-headless): INTER_AREA on float32 runs 
 fractional downscale, and a bilinear path for any side scaled up) with SIMD sums; calling the same function is the way to get the
 official bits on every scale. STBL_IMAGE_BACKEND does not change these pixels: the official processor has this one path (vLLM's
 torchcodec backend is opt-in there, and differs only on images this path decodes the same). A value other than torchvision or pil
-is still an error, as on the other models. Pillow, numpy and OpenCV are imported on the first image only (libs())."""
+is still an error, as on the other models. Pillow, numpy and OpenCV are imported on the first image only (libs()).
+macOS difference (Phase 1 step 1.7): when an image is upscaled in both dimensions (output side > input side), INTER_AREA uses
+bilinear interpolation, whose ARM NEON and x86 SSE SIMD implementations accumulate float32 in a different order. The resulting
+BF16 pixel values differ in the low-order bits from the DGX Spark (x86-64) reference. The token grids and layouts are equal.
+test_mistral_images.py skips the three known cases (55×57, 333×777, 1000×999 PNG RGB)."""
 import importlib.util
 import io
 import json
