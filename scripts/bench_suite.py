@@ -198,18 +198,40 @@ def machine_state():
     """开机时长与开机以来本机跑过的测速进程数（每次 run 往 /dev/shm 里按 boot_id 命名的文件追加一行，重启即清零；
     只数 bench_suite，不数 serve / run.py / 单测）。GPU 读带宽分档随开机以来的引擎启动次数变（2026-11-19 在一台 DGX Spark 上测得），
     所以每个样本的结果都带上它。"""
-    up = float(open("/proc/uptime").read().split()[0])
+    # uptime: /proc/uptime on Linux; sysctl kern.boottime on macOS
+    try:
+        up = float(open("/proc/uptime").read().split()[0])
+    except OSError:
+        try:
+            import subprocess, re
+            out = subprocess.check_output(["sysctl", "-n", "kern.boottime"], text=True)
+            m = re.search(r"sec\s*=\s*(\d+)", out)
+            up = time.time() - int(m.group(1)) if m else 0.0
+        except Exception:
+            up = 0.0
+    # bench-run counter: /dev/shm + boot_id on Linux; /tmp + kern.bootsessionuuid on macOS
     try:
         boot = open("/proc/sys/kernel/random/boot_id").read().strip()
-        path = f"/dev/shm/stblarge-bench-runs-{boot}"
-        new = not os.path.exists(path)
-        with open(path, "a") as f:
-            f.write(f"{time.time():.0f} {os.getpid()}\n")
-        if new:
-            os.chmod(path, 0o666)
-        runs = sum(1 for _ in open(path))
+        shm = "/dev/shm"
     except OSError:
-        runs = None
+        try:
+            import subprocess
+            boot = subprocess.check_output(["sysctl", "-n", "kern.bootsessionuuid"], text=True).strip()
+            shm = "/tmp"
+        except Exception:
+            boot = shm = None
+    runs = None
+    if boot and shm:
+        try:
+            path = f"{shm}/stblarge-bench-runs-{boot}"
+            new = not os.path.exists(path)
+            with open(path, "a") as f:
+                f.write(f"{time.time():.0f} {os.getpid()}\n")
+            if new:
+                os.chmod(path, 0o666)
+            runs = sum(1 for _ in open(path))
+        except OSError:
+            pass
     free = [0.0, 0.0, 0.0]  # 载入前的空闲内存按块大小（GiB）：< 16 MiB、16 MiB、32 MiB（4 KiB 页的阶 0～11、12、13）
     try:
         for ln in open("/proc/buddyinfo"):

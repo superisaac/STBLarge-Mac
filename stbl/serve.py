@@ -1864,6 +1864,9 @@ class Engine:
 
 
 def rss():
+    if sys.platform == "darwin":
+        import resource  # ru_maxrss is bytes on macOS (KB on Linux)
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     for line in open("/proc/self/status"):
         if line.startswith("VmRSS:"):
             return int(line.split()[1]) * 1024
