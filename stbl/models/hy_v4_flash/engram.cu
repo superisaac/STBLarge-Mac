@@ -40,6 +40,7 @@ void hy_engram_read(stbl_model *m, int n) {
                 items->push_back({t, (uint64_t)rows[r], s.eng_stage + (((size_t)li * kMaxPos + j) * per + r) * row});
         }
     }
+#ifndef __APPLE__
     if (s.eng_ring.ur) {
         RowRing &rr = s.eng_ring;
         row_reap(rr, -1);  // the last forward's reads (its Engram layers have reaped them unless it failed)
@@ -52,6 +53,7 @@ void hy_engram_read(stbl_model *m, int n) {
         row_submit(rr, tail, queued);
         return;
     }
+#endif  // !__APPLE__
     s.eng_read = std::async(std::launch::async, [items] {
         std::atomic<size_t> next{0};
         std::atomic<bool> ok{true};
@@ -151,7 +153,9 @@ void hy_engram(stbl_model *m, int il, int n) {
     const int per = (s.c.eng_ngram - 1) * s.c.eng_heads;
     mark(m, T_ENGRAM);
     if (s.eng_read.valid()) s.eng_read.get();  // rethrows a failed read
+#ifndef __APPLE__
     else if (s.eng_ring.ur) row_reap(s.eng_ring, s.layer[il].engram);
+#endif
     hy_engram_on(m, il, n, m->h, s.eng_stage + (size_t)s.layer[il].engram * kMaxPos * per * s.c.eng_hd * 2, s.eng_mask.data());
     mark(m, T_HC);
 }
@@ -160,9 +164,11 @@ void hy_engram(stbl_model *m, int il, int n) {
 // them); the last forward's reads reaped first.
 HyState::~HyState() {
     if (!eng_ring.ur) return;
+#ifndef __APPLE__
     try {
         row_reap(eng_ring, -1);
     } catch (...) {
     }
     ::close(eng_ring.ur->fd);
+#endif
 }

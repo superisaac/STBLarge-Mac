@@ -74,7 +74,9 @@ void hy_res2_engram(stbl_model *m, int il, int n) {
     const int per = (s.c.eng_ngram - 1) * s.c.eng_heads;
     mark(m, T_ENGRAM);
     if (s.eng_read.valid()) s.eng_read.get();  // rethrows a failed read
+#ifndef __APPLE__
     else if (s.eng_ring.ur) row_reap(s.eng_ring, s.layer[il].engram);
+#endif
     hy_res2_engram_on(m, il, n, m->h, s.eng_stage + (size_t)s.layer[il].engram * kMaxPos * per * s.c.eng_hd * 2, s.eng_mask.data());
     mark(m, T_HC);
 }

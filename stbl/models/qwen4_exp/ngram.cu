@@ -54,6 +54,7 @@ void qw_ng_pool(const std::vector<QwNgItem> &items) {
 // STBL_QW_NG_EARLY: the rows of position ng_pre_pos + j (j = ng_pre_n, the next slot; first: j = 0, the forward to come starts at
 // m->pos) with token tok, from the history before m->pos and the slots before j, queued on the ring into stage slot j, as qw_ng_read
 // would stage them. The first slot of a round reaps what is still in flight (a forward that threw before its PLE layer).
+#ifndef __APPLE__  // qw_ng_early: io_uring only; ring_setup is never called on macOS so ng_early is always false
 void qw_ng_early(stbl_model *m, int64_t tok, bool first) {
     QwState &s = *qw_of(m);
     RowRing &rr = s.ng_ring;
@@ -75,6 +76,9 @@ void qw_ng_early(stbl_model *m, int64_t tok, bool first) {
     row_submit(rr, tail, queued);
     s.ng_pre_n = j + 1;
 }
+#else
+inline void qw_ng_early(stbl_model *, int64_t, bool) {}  // no-op: ring_setup never called on macOS, ng_early always false
+#endif  // !__APPLE__
 
 // STBL_QW_NG_EARLY: of a forward of n positions from `first`, the leading ones whose rows the draft round has queued (slots of that
 // forward with the same rows); any slot with other rows: 0 (qw_ng_read then reaps the slots' reads before it queues the stage again).
@@ -114,6 +118,7 @@ void qw_ng_read(stbl_model *m, int n) {
             items->push_back({&y.ng[part], (uint64_t)(rows[r] % s.c.ngram_part_rows), s.ng_stage + ((size_t)nc * per + r) * s.ng_row});
         }
     }
+#ifndef __APPLE__
     if (s.ng_ring.ur) {
         RowRing &rr = s.ng_ring;
         if (!pre || late) row_reap(rr, -1);  // the last forward's reads (its PLE layer has reaped them unless it failed); with pre the round's,
@@ -126,6 +131,7 @@ void qw_ng_read(stbl_model *m, int n) {
         row_submit(rr, tail, queued);
         return;
     }
+#endif  // !__APPLE__
     if (s.ng_read.valid()) s.ng_read.wait();
     s.ng_read = std::async(std::launch::async, [items] { qw_ng_pool(*items); });
 }
@@ -133,7 +139,9 @@ void qw_ng_read(stbl_model *m, int n) {
 void qw_ng_wait(stbl_model *m) {
     QwState &s = *qw_of(m);
     if (s.ng_read.valid()) s.ng_read.get();  // rethrows a failed read
+#ifndef __APPLE__
     else if (s.ng_ring.ur) row_reap(s.ng_ring, 0);
+#endif
 }
 
 // The PLE update of n positions' streams X [n][hc dim] from their staged rows (pinned stage [n][heads][ng_row], copied to dev): the
@@ -171,10 +179,12 @@ QwState::~QwState() {
         if (hook_rs) stbl_router_softmax_set(hook_st, 0, 0);  // 0: off (E is not read)
         if (hook_sp) stbl_router_softmax_set(hook_sp, 0, 0);
         if (ng_read.valid()) ng_read.wait();
+#ifndef __APPLE__
         if (ng_ring.ur) {
             row_reap(ng_ring, -1);
             ::close(ng_ring.ur->fd);  // (its mappings go at stbl_close: core/close_ledger.h; the ring with the last of them)
         }
+#endif
         if (ng_mem) cudaFree(ng_mem);
     } catch (...) {
     }

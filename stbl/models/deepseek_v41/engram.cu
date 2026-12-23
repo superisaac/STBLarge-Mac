@@ -55,6 +55,7 @@ void read_engram(stbl_model *m, int n) {
                 todo.push_back({ds_of(m)->eng_stage + (((size_t)j * nl + li) * 64 + r) * 264, l, (uint64_t)rows[r], li});
         }
     }
+#ifndef __APPLE__
     if (ds_of(m)->eng_ring.ur) {
         RowRing &rr = ds_of(m)->eng_ring;
         row_reap(rr, -1);  // the last forward's reads (its engram layers have reaped them unless it failed)
@@ -64,6 +65,7 @@ void read_engram(stbl_model *m, int n) {
         row_submit(rr, tail, queued);
         return;
     }
+#endif  // !__APPLE__
     std::atomic<size_t> next{0};
     std::atomic<bool> ok{true};
     auto work = [&] {
@@ -85,7 +87,9 @@ void engram(stbl_model *m, int il, int n) {
     mark(m, T_ENGRAM);
     const int per_layer = (ds_of(m)->eng_ngram - 1) * ds_of(m)->eng_heads;
     if (ds_of(m)->eng_read.valid()) ds_of(m)->eng_read.get();  // rethrows a failed read
+#ifndef __APPLE__
     else if (ds_of(m)->eng_ring.ur) row_reap(ds_of(m)->eng_ring, li);
+#endif
     for (int j = 0; j < n; j++) {
         uint8_t *raw = ds_of(m)->eng_raw + (size_t)j * 64 * 264;
         CK(cudaMemcpyAsync(raw, ds_of(m)->eng_stage + ((size_t)j * nl + li) * 64 * 264, (size_t)per_layer * 264,

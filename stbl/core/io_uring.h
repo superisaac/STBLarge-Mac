@@ -75,6 +75,7 @@ struct UrReq {
 // two reads (codes, scales), then their copies into the slot.
 struct Uring {
     int fd = -1;
+    // io_uring ring pointers (Linux); uninitialized on macOS since ring_setup is never called.
     unsigned *sq_tail = nullptr, *sq_mask = nullptr, *sq_arr = nullptr, *cq_head = nullptr, *cq_tail = nullptr,
              *cq_mask = nullptr;
     io_uring_sqe *sqes = nullptr;
@@ -105,7 +106,7 @@ struct Uring {
     int cpu = -1;         // STBL_IO_CPU
     int pf_busy = 0, pf_max = 0;  // prefetch pieces reading or copying (reader thread only), and the cap
     int bg_busy = 0, bg_max = 2, with_demand = 0;  // background pieces busy and cap; prefetch pieces allowed beside demand
-    unsigned sq_n = 0;       // submission ring entries
+    unsigned sq_n = 0;       // submission ring entries (set by ring_setup on Linux; unused on macOS)
     int depth = 0;           // stages reading at most (STBL_PF_DEFER: the rest hold staged pieces, state 3)
     std::deque<int> staged;  // STBL_PF_DEFER: stages holding a read prefetch piece not yet copied, oldest first
     bool stop = false;

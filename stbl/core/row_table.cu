@@ -31,6 +31,7 @@ bool row_part_read(const RowTable &t, int r, uint64_t row, uint8_t *dst, uint8_t
     return true;
 }
 
+#ifndef __APPLE__  // row_queue/row_submit/row_reap: Linux io_uring only; macOS uses pread in uring_loop_mac (metal/reader.cpp)
 // Queues the reads of row `row` of t into dst (its bytes, then its companion's) on ring rr, counted as group g's: a read
 // each, or with rr.dio and an O_DIRECT descriptor the A-aligned blocks around it into read slot k = 2 i + r of rr.dio
 // (i: the row's index in the batch), copied out when reaped. tail: the submission ring's tail, advanced; returns the reads.
@@ -94,6 +95,7 @@ void row_reap(RowRing &rr, int g) {
     }
     if (rr.bad) throw std::runtime_error("engram row read failed");
 }
+#endif  // !__APPLE__: row_queue/row_submit/row_reap
 
 // Starts reading batch b (core/row_table.h) in the background, groups first to last, positions in order; the future throws
 // once its threads are done if a read failed.

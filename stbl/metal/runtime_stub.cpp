@@ -1,15 +1,19 @@
-// CUDA runtime stub for the macOS (Metal) build, Phase 1 step 1.1 (docs/metal.md, section 5.3).
-// All GPU calls fail with cudaErrorNotSupported and a one-line message until Phase 2 replaces them
-// with the Metal shim. The host code (stbl/core/, stbl/model.cu) compiles unchanged against
-// stbl/metal/shim/cuda_runtime.h; the functions defined here give that code a clear error at run time.
+// CUDA runtime stub for the macOS (Metal) build, Phase 1 steps 1.1 + 1.3 (docs/metal.md, section 5.3).
+// GPU calls that the reader does NOT need fail with cudaErrorNotSupported.  Calls the pread reader uses
+// (cudaMallocHost, cudaFreeHost, streams, events, HostToHost/HostToDevice memcpy) work as CPU operations
+// so the reader can be exercised in Phase 1 without a GPU.
 //
-// Phase 2 (docs/metal.md) rewrites this file: memory, streams, events and the launch helper.
+// Phase 2 (docs/metal.md) rewrites this file: Metal memory, streams and events replace these stubs.
 
 #include <metal/shim/cuda_runtime.h>
 #include <metal/shim/cuda.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
 
 // ---- error strings ----------------------------------------------------------
 
@@ -79,13 +83,15 @@ cudaError_t cudaFree(void *p) {
 }
 
 cudaError_t cudaMallocHost(void **p, size_t bytes) {
-    (void)bytes; *p = nullptr;
-    return not_supported("cudaMallocHost");
+    // Phase 1: use page-aligned malloc so the reader's stage buffers work without a GPU.
+    // Phase 2 replaces this with a Metal-backed pinned allocation.
+    if (posix_memalign(p, 4096, bytes) != 0) { *p = nullptr; return cudaErrorMemoryAllocation; }
+    return cudaSuccess;
 }
 
 cudaError_t cudaFreeHost(void *p) {
-    (void)p;
-    return not_supported("cudaFreeHost");
+    free(p);  // matches the posix_memalign in cudaMallocHost
+    return cudaSuccess;
 }
 
 cudaError_t cudaHostGetDevicePointer(void **device, void *host, unsigned) {
@@ -94,13 +100,20 @@ cudaError_t cudaHostGetDevicePointer(void **device, void *host, unsigned) {
 }
 
 cudaError_t cudaMemcpy(void *dst, const void *src, size_t bytes, enum cudaMemcpyKind kind) {
-    (void)dst; (void)src; (void)bytes; (void)kind;
+    if ((kind == cudaMemcpyHostToHost || kind == cudaMemcpyHostToDevice) && dst && src) {
+        memcpy(dst, src, bytes);  // Phase 1: all "device" memory is CPU memory
+        return cudaSuccess;
+    }
     return not_supported("cudaMemcpy");
 }
 
 cudaError_t cudaMemcpyAsync(void *dst, const void *src, size_t bytes, enum cudaMemcpyKind kind,
                              cudaStream_t st) {
-    (void)dst; (void)src; (void)bytes; (void)kind; (void)st;
+    (void)st;
+    if ((kind == cudaMemcpyHostToHost || kind == cudaMemcpyHostToDevice) && dst && src) {
+        memcpy(dst, src, bytes);  // Phase 1: stream is ignored; copy is synchronous
+        return cudaSuccess;
+    }
     return not_supported("cudaMemcpyAsync");
 }
 
@@ -123,44 +136,47 @@ cudaError_t cudaMemsetAsync(void *p, int value, size_t bytes, cudaStream_t st) {
 
 // ---- streams ----------------------------------------------------------------
 
+// ---- streams and events (Phase 1: dummy objects; Phase 2 replaces with MTLCommandQueue / MTLSharedEvent) ----
+// The reader loop (metal/reader.cpp) creates per-stage streams and events, so these must succeed.
+
+// Phase 1: streams and events are heap-allocated opaque structs; CUstream_st / CUevent_st are forward-declared in
+// cuda_runtime.h as the pointer targets, so we define them here.
+struct CUstream_st { int dummy; };
+struct CUevent_st  { int dummy; };
+
 cudaError_t cudaStreamCreateWithFlags(cudaStream_t *st, unsigned) {
-    *st = nullptr;
-    return not_supported("cudaStreamCreateWithFlags");
+    *st = new CUstream_st{};  return cudaSuccess;
 }
-
 cudaError_t cudaStreamCreateWithPriority(cudaStream_t *st, unsigned, int) {
-    *st = nullptr;
-    return not_supported("cudaStreamCreateWithPriority");
+    *st = new CUstream_st{};  return cudaSuccess;
 }
-
-cudaError_t cudaStreamDestroy(cudaStream_t st)        { (void)st; return not_supported("cudaStreamDestroy"); }
-cudaError_t cudaStreamSynchronize(cudaStream_t st)    { (void)st; return not_supported("cudaStreamSynchronize"); }
-cudaError_t cudaStreamQuery(cudaStream_t st)          { (void)st; return not_supported("cudaStreamQuery"); }
-
-cudaError_t cudaStreamWaitEvent(cudaStream_t st, cudaEvent_t ev, unsigned) {
-    (void)st; (void)ev;
-    return not_supported("cudaStreamWaitEvent");
+cudaError_t cudaStreamDestroy(cudaStream_t st) {
+    delete st;  return cudaSuccess;
 }
+cudaError_t cudaStreamSynchronize(cudaStream_t)  { return cudaSuccess; }  // Phase 1: sync is a no-op
+cudaError_t cudaStreamQuery(cudaStream_t)         { return cudaSuccess; }
 
-cudaError_t cudaStreamBeginCapture(cudaStream_t st, enum cudaStreamCaptureMode mode) {
-    (void)st; (void)mode;
+cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned) { return cudaSuccess; }
+
+cudaError_t cudaStreamBeginCapture(cudaStream_t, enum cudaStreamCaptureMode) {
     return not_supported("cudaStreamBeginCapture");
 }
-
-cudaError_t cudaStreamEndCapture(cudaStream_t st, cudaGraph_t *graph) {
-    (void)st; *graph = nullptr;
-    return not_supported("cudaStreamEndCapture");
+cudaError_t cudaStreamEndCapture(cudaStream_t, cudaGraph_t *graph) {
+    *graph = nullptr;  return not_supported("cudaStreamEndCapture");
 }
 
 // ---- events -----------------------------------------------------------------
 
-cudaError_t cudaEventCreate(cudaEvent_t *ev)              { *ev = nullptr; return not_supported("cudaEventCreate"); }
-cudaError_t cudaEventCreateWithFlags(cudaEvent_t *ev, unsigned) { *ev = nullptr; return not_supported("cudaEventCreateWithFlags"); }
-cudaError_t cudaEventDestroy(cudaEvent_t ev)              { (void)ev; return not_supported("cudaEventDestroy"); }
-cudaError_t cudaEventRecord(cudaEvent_t ev, cudaStream_t st) { (void)ev; (void)st; return not_supported("cudaEventRecord"); }
-cudaError_t cudaEventRecordWithFlags(cudaEvent_t ev, cudaStream_t st, unsigned) { (void)ev; (void)st; return not_supported("cudaEventRecordWithFlags"); }
-cudaError_t cudaEventSynchronize(cudaEvent_t ev)          { (void)ev; return not_supported("cudaEventSynchronize"); }
-cudaError_t cudaEventQuery(cudaEvent_t ev)                { (void)ev; return not_supported("cudaEventQuery"); }
+cudaError_t cudaEventCreate(cudaEvent_t *ev)              { *ev = new CUevent_st{};  return cudaSuccess; }
+cudaError_t cudaEventCreateWithFlags(cudaEvent_t *ev, unsigned) { *ev = new CUevent_st{};  return cudaSuccess; }
+cudaError_t cudaEventDestroy(cudaEvent_t ev) {
+    delete ev;  return cudaSuccess;
+}
+// Phase 1: all copies are synchronous memcpy, so recording an event means "done immediately".
+cudaError_t cudaEventRecord(cudaEvent_t, cudaStream_t)                { return cudaSuccess; }
+cudaError_t cudaEventRecordWithFlags(cudaEvent_t, cudaStream_t, unsigned) { return cudaSuccess; }
+cudaError_t cudaEventSynchronize(cudaEvent_t)                         { return cudaSuccess; }
+cudaError_t cudaEventQuery(cudaEvent_t)                               { return cudaSuccess; }
 cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t, cudaEvent_t) { *ms = 0; return not_supported("cudaEventElapsedTime"); }
 
 // ---- graphs (STBL_GRAPH=0 disables these on macOS, but the declarations must link) -----------
@@ -194,5 +210,72 @@ CUresult cuMemRelease(CUmemGenericAllocationHandle)  { return CUDA_ERROR_NOT_SUP
 CUresult cuMemMap(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long) { return CUDA_ERROR_NOT_SUPPORTED; }
 CUresult cuMemUnmap(CUdeviceptr, size_t)          { return CUDA_ERROR_NOT_SUPPORTED; }
 CUresult cuMemSetAccess(CUdeviceptr, size_t, const CUmemAccessDesc *, size_t) { return CUDA_ERROR_NOT_SUPPORTED; }
+
+// ---- reader test entry point (Phase 1 step 1.3; stbl/test_reader_mac.py) -------------------
+// Opens `path` with F_NOCACHE, reads `npieces` consecutive pieces of `piece_bytes` bytes each
+// starting at `start_off`, and verifies every byte against a second pread on a plain (cached) fd.
+// Returns nullptr on success, or a static error string on failure.
+const char *stbl_test_pread_nocache(const char *path, uint64_t piece_bytes, int npieces, uint64_t start_off) {
+    static char err[512];
+    const int F_NOCACHE_MAC = 48;
+    // Open with F_NOCACHE
+    int nc_fd = open(path, O_RDONLY);
+    if (nc_fd < 0) { snprintf(err, sizeof err, "open nocache: %s", strerror(errno)); return err; }
+    if (fcntl(nc_fd, F_NOCACHE_MAC, 1) != 0) {
+        snprintf(err, sizeof err, "F_NOCACHE: %s", strerror(errno));
+        close(nc_fd); return err;
+    }
+    // Open plain fd for reference
+    int ref_fd = open(path, O_RDONLY);
+    if (ref_fd < 0) { snprintf(err, sizeof err, "open ref: %s", strerror(errno)); close(nc_fd); return err; }
+
+    uint8_t *nc_buf  = (uint8_t *)malloc(piece_bytes);
+    uint8_t *ref_buf = (uint8_t *)malloc(piece_bytes);
+    if (!nc_buf || !ref_buf) {
+        free(nc_buf); free(ref_buf); close(nc_fd); close(ref_fd);
+        snprintf(err, sizeof err, "malloc %llu bytes", (unsigned long long)piece_bytes); return err;
+    }
+    const char *result = nullptr;
+    for (int i = 0; i < npieces && !result; i++) {
+        const uint64_t off = start_off + (uint64_t)i * piece_bytes;
+        // pread via F_NOCACHE fd
+        uint64_t got = 0;
+        while (got < piece_bytes) {
+            ssize_t n = pread(nc_fd, nc_buf + got, (size_t)(piece_bytes - got), (off_t)(off + got));
+            if (n <= 0) {
+                snprintf(err, sizeof err, "pread(nocache) at %llu+%llu: %s",
+                         (unsigned long long)off, (unsigned long long)got, n < 0 ? strerror(errno) : "EOF");
+                result = err; break;
+            }
+            got += (uint64_t)n;
+        }
+        if (result) break;
+        // pread via plain fd for reference
+        got = 0;
+        while (got < piece_bytes) {
+            ssize_t n = pread(ref_fd, ref_buf + got, (size_t)(piece_bytes - got), (off_t)(off + got));
+            if (n <= 0) {
+                snprintf(err, sizeof err, "pread(ref) at %llu+%llu: %s",
+                         (unsigned long long)off, (unsigned long long)got, n < 0 ? strerror(errno) : "EOF");
+                result = err; break;
+            }
+            got += (uint64_t)n;
+        }
+        if (result) break;
+        // Compare
+        if (memcmp(nc_buf, ref_buf, piece_bytes) != 0) {
+            for (size_t b = 0; b < piece_bytes; b++) {
+                if (nc_buf[b] != ref_buf[b]) {
+                    snprintf(err, sizeof err, "mismatch piece %d byte %zu (off %llu): got 0x%02x want 0x%02x",
+                             i, b, (unsigned long long)(off + b), nc_buf[b], ref_buf[b]);
+                    result = err; break;
+                }
+            }
+        }
+    }
+    free(nc_buf); free(ref_buf);
+    close(nc_fd); close(ref_fd);
+    return result;
+}
 
 }  // extern "C"

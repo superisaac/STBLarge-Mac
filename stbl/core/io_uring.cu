@@ -455,7 +455,8 @@ void uring_done(stbl_model *m, UrReq &rq, bool ok) {
     rq = UrReq();
 }
 
-// STBL_URING: the reader thread.
+// STBL_URING: the reader thread (Linux / io_uring path; macOS uses uring_loop_mac in metal/reader.cpp).
+#ifndef __APPLE__
 void uring_loop(stbl_model *m) {
     Uring &u = *m->ur;
     int reading = 0, extra = 0;  // reads in flight; of them, STBL_DIRECT_SLOT reads past a piece's first two
@@ -641,8 +642,10 @@ void uring_loop(stbl_model *m) {
         if (!reaped && (copying || !u.staged.empty() || spin)) std::this_thread::yield();
     }
 }
+#endif  // !__APPLE__: uring_loop
 
-// Sets up an io_uring of `entries` submission entries and maps its rings into u.
+// Sets up an io_uring of `entries` submission entries and maps its rings into u (Linux-only).
+#ifndef __APPLE__
 void ring_setup(Uring &u, unsigned entries) {
     io_uring_params pr;
     memset(&pr, 0, sizeof pr);
@@ -669,6 +672,11 @@ void ring_setup(Uring &u, unsigned entries) {
     u.cq_mask = (unsigned *)(cq + pr.cq_off.ring_mask), u.cqes = (io_uring_cqe *)(cq + pr.cq_off.cqes);
     u.sq_n = pr.sq_entries;
 }
+#endif  // !__APPLE__: ring_setup
+
+#ifdef __APPLE__
+static void uring_loop_mac(stbl_model *m);  // defined in metal/reader.cpp, #include'd at the bottom of this file
+#endif
 
 void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
     auto made = std::make_unique<Uring>();
@@ -683,17 +691,22 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
     u->bg_max = bi && bi[0] ? atoi(bi) : 2;
     if (const char *v = getenv("STBL_PF_NOPRIO"); v && v[0]) u->noprio = atoi(v) != 0;
     m->ur = std::move(made);  // the model's from here: stbl_close closes what is made below when the load stops on the way
-    ring_setup(*u, (m->dslot ? 6 : 2) * depth);  // two reads per piece (STBL_DIRECT_SLOT: up to six)
     const int nb = depth + extra;
     u->b.resize(nb);
+#ifndef __APPLE__
+    ring_setup(*u, (m->dslot ? 6 : 2) * depth);  // two reads per piece (STBL_DIRECT_SLOT: up to six)
     std::vector<iovec> iov(nb);
+#endif
     for (int i = 0; i < nb; i++) {
         CK(cudaMallocHost(&u->b[i].stage, kStage));
         if ((uintptr_t)u->b[i].stage % kAlign) throw std::runtime_error("reader stage is not page aligned");
         CK(cudaStreamCreateWithFlags(&u->b[i].st, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&u->b[i].ev, cudaEventDisableTiming));
+#ifndef __APPLE__
         iov[i] = {u->b[i].stage, kStage};
+#endif
     }
+#ifndef __APPLE__
     const char *nf = getenv("STBL_NURSERY_FIXED");
     if (!m->nur_chunk.empty() && (!nf || !nf[0] || atoi(nf))) {  // with the nursery chunks, else the stages alone
         for (auto [p, n] : m->nur_chunk) iov.push_back({p, n});
@@ -716,8 +729,13 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
                 "restarts after systemctl daemon-reload\n",
                 strerror(e), e, kib(rl.rlim_cur).c_str(), kib(rl.rlim_max).c_str());
     }
+#endif  // !__APPLE__: io_uring buffer registration
     load_fail_at("uring");  // STBL_LOAD_FAIL (a test): the reader made but its thread not started
+#ifndef __APPLE__
     m->ur->th = std::thread(m->gdec ? gdec_reader_for(m) : m->ent ? uring_loop_ent : uring_loop, m);  // STBL_ENT: the reader with the decode (an x64 directory's: STBL_GDEC)
+#else
+    m->ur->th = std::thread(uring_loop_mac, m);  // macOS: pread + F_NOCACHE reader (metal/reader.cpp)
+#endif
 }
 
 // A background prefetch's queued pieces move to the prefetch queue, at its front when its layer is waiting for it (pf_mu
@@ -763,3 +781,7 @@ void pf_demand(stbl_model *m, const std::shared_ptr<PfJob> &jb) {
     }
     m->ur->cv.notify_all();
 }
+
+#ifdef __APPLE__
+#include "metal/reader.cpp"  // pread + F_NOCACHE reader: uring_loop_mac(), ring_setup_mac(); in the anonymous namespace
+#endif

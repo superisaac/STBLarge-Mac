@@ -169,6 +169,7 @@ void qw_conc_begin(stbl_model *m, void *ctx, void *const *seqs, const ConcBatch 
     }
     if (s.ng_mem) {
         // nothing to read here (as qw_ng_read with the table in device memory)
+#ifndef __APPLE__
     } else if (s.ng_ring.ur) {
         RowRing &rr = s.ng_ring;
         row_reap(rr, -1);  // what is still in flight (a draft's early rows, a forward that threw) before the stage is written again
@@ -176,6 +177,7 @@ void qw_conc_begin(stbl_model *m, void *ctx, void *const *seqs, const ConcBatch 
         for (size_t k = 0; k < items->size(); k++)
             queued += row_queue(rr, *(*items)[k].t, (*items)[k].row, (*items)[k].dst, 0, k, m->dio_align, tail);
         row_submit(rr, tail, queued);
+#endif
     } else {
         if (s.ng_read.valid()) s.ng_read.wait();
         s.ng_read = std::async(std::launch::async, [items] { qw_ng_pool(*items); });

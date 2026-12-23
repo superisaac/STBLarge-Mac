@@ -332,8 +332,10 @@ void DsRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         const char *eu = getenv("STBL_ENGRAM_URING");
         if (!ds_of(m)->eng_layers.empty() && (!eu || !eu[0] || atoi(eu))) {
             RowRing &rr = ds_of(m)->eng_ring;
+#ifndef __APPLE__
             rr.ur = std::make_unique<Uring>();
             ring_setup(*rr.ur, (unsigned)(kMaxPos * ds_of(m)->eng_layers.size() * 64 * 2));
+#endif
             rr.left.assign(ds_of(m)->eng_layers.size(), 0);
             if ((ds_of(m)->eng_direct & 2) && m->direct && m->dio_align >= 256) {  // a row or its scales span at most 2 blocks
                 rr.cp.resize(kMaxPos * ds_of(m)->eng_layers.size() * 64 * 2);

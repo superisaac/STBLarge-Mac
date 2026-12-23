@@ -480,8 +480,10 @@ void HyRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
             if (!eu || !eu[0] || atoi(eu)) {
                 RowRing &rr = s.eng_ring;
                 const size_t reads = NP * h.eng_layers.size() * rows;  // one per row (no companion table)
+#ifndef __APPLE__
                 rr.ur = std::make_unique<Uring>();
                 ring_setup(*rr.ur, (unsigned)(2 * reads));
+#endif
                 rr.left.assign(h.eng_layers.size(), 0);
                 if ((s.eng_direct & 2) && m->direct && m->dio_align >= (uint64_t)h.eng_hd * 2) {  // a row spans at most 2 blocks
                     rr.cp.resize(2 * reads);
