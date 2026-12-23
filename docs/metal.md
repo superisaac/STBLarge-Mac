@@ -9,7 +9,7 @@ STBLarge runs on Linux with an NVIDIA GPU. This is the plan to run it on Apple-s
 |---|---|---|---|
 | 0 | Settle the open questions with measurements | M | The measurements of section 3 are the start. The spikes listed in Phase 0 are open. |
 | 1 | The host side on a Mac, without a GPU: build, `doctor`, the reader, memory sizing | M | In progress: steps 1.1–1.7 done; E1 (exit) pending `scripts/cmp_build.sh` |
-| 2 | The CUDA runtime on Metal (the shim) | M | Not started |
+| 2 | The CUDA runtime on Metal (the shim) | M | In progress: steps 2.4, 2.1a, 2.5 done; 2.1b blocked on spike 0.2; 2.2 blocked on 2.1b |
 | 3 | NemoChonk decode and prefill, correct | L | Not started |
 | 4 | `run` and `serve` on a Mac | M | Not started |
 | 5 | Speed | L | Not started |
