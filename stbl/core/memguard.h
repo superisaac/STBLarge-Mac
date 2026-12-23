@@ -108,7 +108,37 @@ inline std::string mg_slurp(const char *path) {
     return out;
 }
 
-// A sample of this machine and process (only reads /proc; a few tens of microseconds).
+// A sample of this machine and process (a few tens of microseconds).
+#ifdef __APPLE__
+// macOS: sysctl / Mach host_statistics64 in place of /proc (Phase 1 step 1.4).
+// psi_some, psi_full, self_swap: no macOS equivalent, remain -1.
+// mg_rates() subtracts self_in/4096 (Linux page size) from sys_in; macOS pages are 16 KiB, so
+// sys_in is slightly under-estimated, which is conservative and acceptable for the heuristic.
+inline MgSample mg_sample(double t) {
+    MgSample s;
+    s.t = t;
+    vm_size_t pgsz = 0;
+    host_page_size(mach_host_self(), &pgsz);
+    vm_statistics64_data_t vm = {};
+    mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &cnt) == KERN_SUCCESS) {
+        s.mem_free  = (int64_t)vm.free_count * pgsz;
+        // free + inactive + purgeable ≈ Linux MemAvailable (reclaimable without I/O)
+        s.mem_avail = (int64_t)(vm.free_count + vm.inactive_count + vm.purgeable_count) * pgsz;
+        s.pswpin    = (int64_t)vm.swapins;
+        s.pswpout   = (int64_t)vm.swapouts;
+    }
+    struct xsw_usage xsw = {};
+    size_t xsw_len = sizeof xsw;
+    if (sysctlbyname("vm.swapusage", &xsw, &xsw_len, nullptr, 0) == 0)
+        s.swap_free = (int64_t)xsw.xsu_avail;
+    struct rusage ru = {};
+    if (getrusage(RUSAGE_SELF, &ru) == 0)
+        s.self_majflt = (int64_t)ru.ru_majflt;
+    return s;
+}
+#else
+// Linux: reads /proc/meminfo, /proc/vmstat, /proc/pressure/memory, /proc/self/stat and /proc/self/status.
 inline MgSample mg_sample(double t) {
     MgSample s;
     s.t = t;
@@ -119,6 +149,7 @@ inline MgSample mg_sample(double t) {
     mg_parse_status(mg_slurp("/proc/self/status"), s);
     return s;
 }
+#endif
 
 // What the window says.
 enum MgWhy { kMgNone = 0, kMgSelf = 1, kMgOthers = 2, kMgOom = 3, kMgGrow = 4 };

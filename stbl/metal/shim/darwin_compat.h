@@ -1,6 +1,7 @@
 // macOS compatibility stubs for Linux-only POSIX features, force-included via -include in the Darwin
-// Makefile branch (docs/metal.md, section 5.3, Phase 1 step 1.1). None of these code paths execute
-// on macOS: they are dead code behind io_uring, O_DIRECT and cpu_set_t guards that never fire.
+// Makefile branch (docs/metal.md, section 5.3, Phase 1 step 1.1). The stubs below are dead code on
+// macOS (io_uring, O_DIRECT and cpu_set_t guards never fire). The Mach/sysctl headers are live:
+// core/memguard.h uses them in mg_sample() (Phase 1 step 1.4).
 #pragma once
 #ifdef __APPLE__
 #include <fcntl.h>
@@ -8,6 +9,10 @@
 #include <sys/types.h>
 #include <stddef.h>
 #include <stdint.h>
+
+// Memory sizing for core/memguard.h mg_sample() — live code on macOS.
+#include <mach/mach.h>
+#include <sys/sysctl.h>
 
 // O_DIRECT: replaced by F_NOCACHE (metal/reader.cpp). Defined as 0 so flag expressions compile; the
 // engine takes the !m->direct path at runtime (metal/reader.cpp does not set m->direct).
