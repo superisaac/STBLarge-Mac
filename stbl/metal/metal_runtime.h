@@ -23,6 +23,18 @@ int mtl_canary(const char *metallib, char *err, int errlen);
 #ifdef __cplusplus
 }  // extern "C"
 #include <string>
+#include <vector>
+
+// The type of a launch's argument, and of a member of a kernel's argument struct: 'p' a pointer, 'f' a float or a half, 'x' a bfloat,
+// 'i' and 'u' the integers, 'b' a bool, 's' a struct, '?' any other type of Metal's; 0 for void.
+struct MtlType {
+    char kind;
+    unsigned bytes;  // 0: not known
+};
+struct MtlArg {
+    unsigned at;       // its place in the struct
+    MtlType type, to;  // to: what a pointer points to
+};
 
 // A kernel of the library, ready to run.
 struct MtlPipeline {
@@ -30,6 +42,12 @@ struct MtlPipeline {
     const void *pso;   // id<MTLComputePipelineState>, kept for the life of the process
     size_t threads;    // the most threads of a threadgroup
     size_t group_mem;  // the threadgroup memory that a launch may ask for: the GPU's limit less what the kernel declares itself
+    // what it takes, as the library describes it
+    bool one_struct = true;        // no more than `constant Args &a [[buffer(0)]]` and `threadgroup T *m [[threadgroup(0)]]`
+    bool takes_group_mem = false;  // the second of them
+    std::vector<MtlArg> args;      // the members of Args
+    size_t args_bytes = 0;
+    std::vector<unsigned> pointers;  // where all its pointers are, those in its structs and arrays too
 };
 
 // The library's kernel `name`, made ready at its first call; null when there is none or it is not made for SIMD-groups of 32 lanes

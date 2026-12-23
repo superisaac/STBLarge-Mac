@@ -225,7 +225,7 @@ cudaError_t finish(CUstream_st &s) {
 const MtlPipeline &own_kernel(const char *name) {
     std::string why;
     const MtlPipeline *p = mtl_pipeline(name, why);
-    if (!p) throw std::runtime_error("Metal: " + why);
+    if (!p) throw std::runtime_error(std::string("Metal: ") + name + ": " + why);
     return *p;
 }
 

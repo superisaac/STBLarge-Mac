@@ -94,20 +94,78 @@ std::mutex g_kernels_mu;
 std::map<std::string, MtlPipeline> g_kernels;  // (a node of a map stays where it is)
 std::vector<id<MTLLibrary>> g_more;            // mtl_add_library's
 
+MtlType type_of(MTLDataType t) {
+    switch (t) {
+    case MTLDataTypeNone: return {0, 0};
+    case MTLDataTypePointer: return {'p', 8};
+    case MTLDataTypeFloat: return {'f', 4};
+    case MTLDataTypeHalf: return {'f', 2};
+    case MTLDataTypeBFloat: return {'x', 2};
+    case MTLDataTypeBool: return {'b', 1};
+    case MTLDataTypeChar: return {'i', 1};
+    case MTLDataTypeShort: return {'i', 2};
+    case MTLDataTypeInt: return {'i', 4};
+    case MTLDataTypeLong: return {'i', 8};
+    case MTLDataTypeUChar: return {'u', 1};
+    case MTLDataTypeUShort: return {'u', 2};
+    case MTLDataTypeUInt: return {'u', 4};
+    case MTLDataTypeULong: return {'u', 8};
+    case MTLDataTypeStruct: return {'s', 0};
+    default: return {'?', 0};
+    }
+}
+
+// The places of the pointers in a struct or an array that begins at `at`
+void find_pointers(MTLArrayType *a, size_t at, std::vector<unsigned> &v);
+void find_pointers(MTLStructType *s, size_t at, std::vector<unsigned> &v) {
+    for (MTLStructMember *m in s.members)
+        if (m.dataType == MTLDataTypePointer) v.push_back((unsigned)(at + m.offset));
+        else if (m.dataType == MTLDataTypeStruct) find_pointers(m.structType, at + m.offset, v);
+        else if (m.dataType == MTLDataTypeArray) find_pointers(m.arrayType, at + m.offset, v);
+}
+void find_pointers(MTLArrayType *a, size_t at, std::vector<unsigned> &v) {
+    const size_t step = a.elementType == MTLDataTypePointer ? 8 : a.stride;  // (Metal gives 0 as the stride of pointers)
+    for (NSUInteger i = 0; i < a.arrayLength; i++, at += step)
+        if (a.elementType == MTLDataTypePointer) v.push_back((unsigned)at);
+        else if (a.elementType == MTLDataTypeStruct) find_pointers(a.elementStructType, at, v);
+        else if (a.elementType == MTLDataTypeArray) find_pointers(a.elementArrayType, at, v);
+}
+
+void describe(MtlPipeline &p, NSArray<id<MTLBinding>> *bindings) {
+    for (id<MTLBinding> b in bindings) {
+        if (b.index == 0 && b.type == MTLBindingTypeThreadgroupMemory) p.takes_group_mem = true;
+        else if (b.index == 0 && b.type == MTLBindingTypeBuffer && ((id<MTLBufferBinding>)b).bufferStructType) {
+            id<MTLBufferBinding> x = (id<MTLBufferBinding>)b;
+            p.args_bytes = x.bufferDataSize;
+            for (MTLStructMember *m in x.bufferStructType.members) {
+                MtlArg a{(unsigned)m.offset, type_of(m.dataType), {0, 0}};
+                if (m.dataType == MTLDataTypePointer) a.to = type_of(m.pointerType.elementType);
+                if (a.to.kind == 's') a.to.bytes = (unsigned)m.pointerType.dataSize;
+                p.args.push_back(a);
+            }
+            find_pointers(x.bufferStructType, 0, p.pointers);
+        } else p.one_struct = false;
+    }
+}
+
 const MtlPipeline *make_kernel(const char *name, std::string &why) {
     id<MTLFunction> f = nil;
     NSString *n = [NSString stringWithUTF8String:name];
     for (size_t i = 0; !f && i <= g_more.size(); i++) f = [(i ? g_more[i - 1] : g_library) newFunctionWithName:n];
-    if (!f) return why = std::string("no kernel ") + name + " in the library", nullptr;
+    if (!f) return why = "libstbl.metallib has no Metal version of it (docs/metal.md)", nullptr;
     NSError *e = nil;
     MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
     d.computeFunction = f, d.label = n;
-    id<MTLComputePipelineState> p = [g_device newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&e];
-    if (!p) return why = std::string("the kernel ") + name + ": " + text(e), nullptr;
-    if (p.threadExecutionWidth != 32)
-        return why = std::string("the kernel ") + name + ": this GPU runs it in SIMD-groups of " + std::to_string(p.threadExecutionWidth) + " lanes, not 32", nullptr;
+    MTLComputePipelineReflection *r = nil;
+    id<MTLComputePipelineState> p = [g_device newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo
+                                                                         reflection:&r error:&e];
+    if (!p) return why = text(e), nullptr;
+    if (p.threadExecutionWidth != 32) return why = "this GPU runs it in SIMD-groups of " + std::to_string(p.threadExecutionWidth) + " lanes, not 32", nullptr;
     const size_t own = p.staticThreadgroupMemoryLength, most = g_device.maxThreadgroupMemoryLength;
-    return &(g_kernels[name] = {name, CFBridgingRetain(p), p.maxTotalThreadsPerThreadgroup, most > own ? most - own : 0});
+    MtlPipeline &k = g_kernels[name];
+    k.name = name, k.pso = CFBridgingRetain(p), k.threads = p.maxTotalThreadsPerThreadgroup, k.group_mem = most > own ? most - own : 0;
+    describe(k, r.bindings);
+    return &k;
 }
 
 int say(char *err, int errlen, const std::string &why) {

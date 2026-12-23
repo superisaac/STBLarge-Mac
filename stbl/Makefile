@@ -130,9 +130,10 @@ kc10_engine.o: kc10_engine.cu core/kc10_engine.h core/kc10_reader_view.h core/kc
 ifeq ($(shell uname -s),Darwin)
 # macOS (docs/metal.md): libstbl-metal.dylib and the kernels it loads, libstbl.metallib. The rules above are the CUDA build's and
 # stay as they are; this block's objects are in build/metal. The library's host side is every unit of the CUDA library without
-# device code, compiled as C++ against the headers of metal/shim, and the Metal runtime (metal/*.cpp, *.mm). An entry point that
-# none of them defines gets a function that throws an error with its name (metal/gen_stubs.sh); any other undefined symbol fails
-# the link.
+# device code, compiled as C++ against the headers of metal/shim, the Metal runtime (metal/*.cpp, *.mm) and the launchers of the
+# kernels (*.mm in metal/ops for the shared ones, in models/* for a model's own; *.cpp there would be in the CUDA library too). An
+# entry point that none of them defines gets a function that throws an error with its name (metal/gen_stubs.sh); any other
+# undefined symbol fails the link.
 .DEFAULT_GOAL := libstbl-metal.dylib
 
 MTL_OUT = build/metal
@@ -141,7 +142,7 @@ MTL_CXXFLAGS = -std=c++17 -O2 -fPIC -I. -Imetal/shim -march=armv8-a+crc -DSTBL_N
 MTL_CU = model.cu kc10_engine.cu core/conc_rows.cu core/leaf.cu core/sample.cu models/deepseek_v41/vision_cuda.cu
 MTL_CPP = safetensors.cpp core/head_rows.cpp core/upload_stage.cpp core/close_ledger.cpp $(sort $(wildcard models/*/*.cpp)) \
     $(filter-out metal/test_%,$(sort $(wildcard metal/*.cpp)))
-MTL_MM = $(sort $(wildcard metal/*.mm))
+MTL_MM = $(sort $(wildcard metal/*.mm)) $(sort $(wildcard metal/ops/*.mm models/*/*.mm))
 # the runtime's objects first: its initializers run before the engine's
 MTL_OBJS = $(MTL_MM:%.mm=$(MTL_OUT)/%.o) $(MTL_CPP:%.cpp=$(MTL_OUT)/%.o) $(MTL_CU:%.cu=$(MTL_OUT)/%.o) ent_decode.o img_resize.o gdec_cpu.o
 
@@ -164,11 +165,11 @@ $(MTL_OUT)/stubs.o: $(MTL_OUT)/stubs.cpp metal/launch.h
 # the kernels, compiled ahead of time. -fno-fast-math selects the precise functions and the safe math mode, which still fuses a
 # multiply and an add of one statement; -ffp-contract=off stops that (Metal Shading Language Specification, section 1.6.3).
 # metal/canary.metal checks both when the library loads
-MTL_METAL = $(filter-out metal/test_%,$(sort $(wildcard metal/*.metal)))
+MTL_METAL = $(filter-out metal/test_%,$(sort $(wildcard metal/*.metal metal/ops/*.metal models/*/*.metal)))
 MTL_FLAGS = -std=metal3.1 -O2 -fno-fast-math -ffp-contract=off
 $(MTL_OUT)/%.air: %.metal Makefile
 	@mkdir -p $(dir $@)
-	xcrun -sdk macosx metal $(MTL_FLAGS) -c $< -o $@
+	xcrun -sdk macosx metal $(MTL_FLAGS) -I. -MMD -MP -c $< -o $@
 libstbl.metallib: $(MTL_METAL:%.metal=$(MTL_OUT)/%.air)
 	xcrun -sdk macosx metallib $^ -o $@
 $(MTL_OUT)/test_kernels.metallib: $(MTL_OUT)/metal/test_kernels.air
@@ -180,7 +181,7 @@ libstbl-metal.dylib: $(MTL_OBJS) $(MTL_OUT)/stubs.o libstbl.metallib
 # the tests that are programs, metal/test_*.cpp. The ones of MTL_LIB_TESTS link the library. The others are linked with its objects
 # except model.o, for they include model.cu to reach what is in its anonymous namespace; the runtime then looks for the kernels
 # beside the program
-MTL_LIB_TESTS = $(MTL_OUT)/test_streams
+MTL_LIB_TESTS = $(MTL_OUT)/test_streams $(MTL_OUT)/test_launch
 $(MTL_LIB_TESTS): $(MTL_OUT)/test_%: $(MTL_OUT)/metal/test_%.o libstbl-metal.dylib $(MTL_OUT)/test_kernels.metallib
 	$(CXX) $< libstbl-metal.dylib -Wl,-rpath,@executable_path/../.. -o $@
 $(MTL_OUT)/test_%: $(MTL_OUT)/metal/test_%.o $(MTL_OBJS) $(MTL_OUT)/stubs.o libstbl.metallib
@@ -191,5 +192,5 @@ clean: clean-metal
 clean-metal:
 	rm -rf libstbl-metal.dylib libstbl.metallib $(MTL_OUT) gdec_cpu.o
 
--include $(MTL_OBJS:.o=.d) $(wildcard $(MTL_OUT)/metal/test_*.d)
+-include $(MTL_OBJS:.o=.d) $(MTL_METAL:%.metal=$(MTL_OUT)/%.d) $(wildcard $(MTL_OUT)/metal/test_*.d)
 endif

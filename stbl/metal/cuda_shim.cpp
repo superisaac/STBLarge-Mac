@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "metal/launch.h"
 #include "metal/mem_runtime.h"
 #include "metal/metal_runtime.h"
 #include "metal/stream.h"
@@ -55,8 +54,6 @@ __attribute__((constructor)) void metal_defaults() {
 }
 
 }  // namespace
-
-void mtl_no_kernel(const char *name) { throw std::runtime_error(std::string(name) + " has no Metal version yet (docs/metal.md)"); }
 
 extern "C" {
 
