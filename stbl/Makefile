@@ -187,18 +187,22 @@ metal/safetensors.o: safetensors.cpp safetensors.h
 metal/metal_runtime.o: metal/metal_runtime.mm metal/metal_runtime.h
 	$(DARWIN_CXX) $(DARWIN_FLAGS) -fobjc-arc -c metal/metal_runtime.mm -o $@
 
+# Phase 2 step 2.1a: MTLBuffer allocator (cudaMalloc, cudaMemcpy, cudaMemset shim).
+metal/mem_runtime.o: metal/mem_runtime.mm metal/mem_runtime.h metal/metal_runtime.h
+	$(DARWIN_CXX) $(DARWIN_FLAGS) -fobjc-arc -c metal/mem_runtime.mm -o $@
+
 metal/runtime_stub.o: metal/runtime_stub.cpp metal/shim/cuda_runtime.h metal/shim/cuda.h \
-    metal/metal_runtime.h
+    metal/metal_runtime.h metal/mem_runtime.h
 	$(DARWIN_CXX) $(DARWIN_FLAGS) -c metal/runtime_stub.cpp -o $@
 
 # libstbl-metal.dylib depends on libstbl.metallib so both are always built together.
 libstbl-metal.dylib: metal/model.o metal/close_ledger.o metal/upload_stage.o metal/conc_rows.o \
     metal/head_rows.o metal/safetensors.o metal/runtime_stub.o metal/metal_runtime.o \
-    ent_decode.o img_resize.o libstbl.metallib
+    metal/mem_runtime.o ent_decode.o img_resize.o libstbl.metallib
 	$(DARWIN_CXX) $(DARWIN_FLAGS) -shared \
 	    metal/model.o metal/close_ledger.o metal/upload_stage.o metal/conc_rows.o \
 	    metal/head_rows.o metal/safetensors.o metal/runtime_stub.o metal/metal_runtime.o \
-	    ent_decode.o img_resize.o \
+	    metal/mem_runtime.o ent_decode.o img_resize.o \
 	    -Wl,-undefined,dynamic_lookup \
 	    -framework Metal -framework Foundation \
 	    -o $@

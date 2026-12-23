@@ -1,0 +1,167 @@
+// Metal memory allocator (Phase 2 step 2.1a): MTLBuffer-backed cudaMalloc, cudaFree,
+// cudaMallocHost, cudaFreeHost, cudaMemcpy and cudaMemset shim.
+//
+// Every buffer uses MTLResourceStorageModeShared.  On Apple Silicon, shared buffers are always
+// coherent between CPU and GPU without an explicit blit: a memcpy to buffer.contents is immediately
+// visible to any subsequently dispatched GPU kernel.
+//
+// The table stores plain C metadata (gpu addr, cpu addr, size) alongside a CFRetained id<MTLBuffer>
+// that keeps the buffer live.  std::vector is used for storage; CFRetain/CFRelease manage the ObjC
+// object lifetime without relying on ARC interactions with C++ move semantics.
+#import <Metal/Metal.h>
+#include "metal_runtime.h"
+#include "mem_runtime.h"
+#include <stdio.h>
+#include <mutex>
+#include <vector>
+
+struct BufEntry {
+    CFTypeRef buf_cf;   // CFRetained id<MTLBuffer>
+    void     *cpu;      // buffer.contents
+    uint64_t  gpu;      // buffer.gpuAddress
+    size_t    size;     // buffer.length
+    bool      is_host;  // true for cudaMallocHost
+};
+
+static std::vector<BufEntry> g_bufs;
+static std::mutex g_mu;
+static size_t g_total = 0;
+
+// ---- helpers (called under g_mu) ------------------------------------------------
+
+static id<MTLBuffer> make_buf(size_t bytes) {
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device();
+    if (!dev) return nil;
+    return [dev newBufferWithLength:(bytes ? bytes : 1) options:MTLResourceStorageModeShared];
+}
+
+static int find_gpu_exact(uint64_t gpu) {
+    for (int i = 0; i < (int)g_bufs.size(); ++i)
+        if (g_bufs[i].gpu == gpu) return i;
+    return -1;
+}
+
+static int find_gpu_range(uint64_t gpu_addr) {
+    for (int i = 0; i < (int)g_bufs.size(); ++i) {
+        const BufEntry &b = g_bufs[i];
+        if (gpu_addr >= b.gpu && gpu_addr < b.gpu + b.size) return i;
+    }
+    return -1;
+}
+
+static int find_cpu_exact(void *cpu) {
+    for (int i = 0; i < (int)g_bufs.size(); ++i)
+        if (g_bufs[i].cpu == cpu && g_bufs[i].is_host) return i;
+    return -1;
+}
+
+static int find_cpu_range(const void *cpu_ptr) {
+    const uint8_t *p = (const uint8_t *)cpu_ptr;
+    for (int i = 0; i < (int)g_bufs.size(); ++i) {
+        const BufEntry &b = g_bufs[i];
+        if (!b.is_host) continue;
+        const uint8_t *base = (const uint8_t *)b.cpu;
+        if (p >= base && p < base + b.size) return i;
+    }
+    return -1;
+}
+
+// Swap-and-pop removal (order doesn't matter; O(1)).
+static void remove_at(size_t idx) {
+    CFRelease(g_bufs[idx].buf_cf);
+    g_total -= g_bufs[idx].size;
+    if (idx != g_bufs.size() - 1) g_bufs[idx] = g_bufs.back();
+    g_bufs.pop_back();
+}
+
+// ---- public C API ---------------------------------------------------------------
+
+extern "C" {
+
+int mtl_malloc(void **out, size_t bytes) {
+    if (!out) return -1;
+    id<MTLBuffer> buf = make_buf(bytes);
+    if (!buf) { *out = nullptr; return -1; }
+    BufEntry e;
+    e.buf_cf  = CFBridgingRetain(buf);
+    e.cpu     = buf.contents;
+    e.gpu     = (uint64_t)buf.gpuAddress;
+    e.size    = buf.length;
+    e.is_host = false;
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_bufs.push_back(e);
+    g_total += e.size;
+    *out = (void *)(uintptr_t)e.gpu;
+    return 0;
+}
+
+int mtl_free(void *gpu_ptr) {
+    uint64_t gpu = (uint64_t)(uintptr_t)gpu_ptr;
+    std::lock_guard<std::mutex> lk(g_mu);
+    int idx = find_gpu_exact(gpu);
+    if (idx < 0) {
+        fprintf(stderr, "stbl: mtl_free: unknown gpu ptr 0x%llx\n",
+                (unsigned long long)gpu);
+        return -1;
+    }
+    remove_at((size_t)idx);
+    return 0;
+}
+
+int mtl_malloc_host(void **out, size_t bytes) {
+    if (!out) return -1;
+    id<MTLBuffer> buf = make_buf(bytes);
+    if (!buf) { *out = nullptr; return -1; }
+    BufEntry e;
+    e.buf_cf  = CFBridgingRetain(buf);
+    e.cpu     = buf.contents;
+    e.gpu     = (uint64_t)buf.gpuAddress;
+    e.size    = buf.length;
+    e.is_host = true;
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_bufs.push_back(e);
+    g_total += e.size;
+    *out = e.cpu;
+    return 0;
+}
+
+int mtl_free_host(void *cpu_ptr) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    int idx = find_cpu_exact(cpu_ptr);
+    if (idx < 0) {
+        fprintf(stderr, "stbl: mtl_free_host: unknown cpu ptr %p\n", cpu_ptr);
+        return -1;
+    }
+    remove_at((size_t)idx);
+    return 0;
+}
+
+uint64_t mtl_host_to_gpu(const void *cpu_ptr) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    int idx = find_cpu_range(cpu_ptr);
+    if (idx < 0) return 0;
+    const BufEntry &b = g_bufs[(size_t)idx];
+    uint64_t offset = (const uint8_t *)cpu_ptr - (const uint8_t *)b.cpu;
+    return b.gpu + offset;
+}
+
+void *mtl_gpu_to_cpu(uint64_t gpu_addr) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    int idx = find_gpu_range(gpu_addr);
+    if (idx < 0) return nullptr;
+    const BufEntry &b = g_bufs[(size_t)idx];
+    uint64_t offset = gpu_addr - b.gpu;
+    return (uint8_t *)b.cpu + offset;
+}
+
+int mtl_mem_info(size_t *free_bytes, size_t *total_bytes) {
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device();
+    if (!dev) return -1;
+    size_t total   = (size_t)dev.recommendedMaxWorkingSetSize;
+    size_t current = (size_t)dev.currentAllocatedSize;
+    if (total_bytes) *total_bytes = total;
+    if (free_bytes)  *free_bytes  = current < total ? total - current : 0;
+    return 0;
+}
+
+}  // extern "C"

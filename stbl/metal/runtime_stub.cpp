@@ -4,11 +4,14 @@
 //     operations so the reader can be exercised without a GPU.
 //   Phase 2 step 2.4: cudaGetDeviceProperties calls mtl_init() (metal/metal_runtime.mm) to load
 //     libstbl.metallib, run the fp-contract canary, and report the real GPU name.
-//     The remaining GPU operations are still stubs (phases 2.1a/b and beyond fill them in).
+//   Phase 2 step 2.1a: cudaMalloc/Free, cudaMallocHost/FreeHost, cudaHostGetDevicePointer,
+//     cudaMemcpy (all kinds), cudaMemset, and cudaMemGetInfo are backed by MTLBuffer allocations
+//     (metal/mem_runtime.mm).  Streams and events are still dummy objects (Phase 2.1b).
 
 #include <metal/shim/cuda_runtime.h>
 #include <metal/shim/cuda.h>
 #include <metal/metal_runtime.h>
+#include <metal/mem_runtime.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -76,71 +79,115 @@ cudaError_t cudaDeviceGetStreamPriorityRange(int *lo, int *hi) {
 }
 
 cudaError_t cudaMemGetInfo(size_t *free_bytes, size_t *total_bytes) {
-    return not_supported("cudaMemGetInfo");
-}
-
-// ---- memory -----------------------------------------------------------------
-
-cudaError_t cudaMalloc(void **p, size_t bytes) {
-    (void)bytes; *p = nullptr;
-    return not_supported("cudaMalloc");
-}
-
-cudaError_t cudaFree(void *p) {
-    (void)p;
-    return not_supported("cudaFree");
-}
-
-cudaError_t cudaMallocHost(void **p, size_t bytes) {
-    // Phase 1: use page-aligned malloc so the reader's stage buffers work without a GPU.
-    // Phase 2 replaces this with a Metal-backed pinned allocation.
-    if (posix_memalign(p, 4096, bytes) != 0) { *p = nullptr; return cudaErrorMemoryAllocation; }
+    if (mtl_mem_info(free_bytes, total_bytes) != 0)
+        return not_supported("cudaMemGetInfo");
     return cudaSuccess;
 }
 
+// ---- memory -----------------------------------------------------------------
+// Phase 2 step 2.1a: all allocations are MTLBuffer-backed (mem_runtime.mm).
+// Device pointers are gpuAddress values stored as void*.
+// Host pointers are CPU-side buffer.contents pointers.
+// cudaMemcpy resolves device pointers to CPU addresses via mtl_gpu_to_cpu, then uses memcpy;
+// no Metal blit is needed because Shared-mode buffers are always CPU/GPU coherent on Apple Silicon.
+
+// Translate a pointer to its CPU address given a memcpy kind side (src or dst).
+// For host sides: returned as-is.  For device sides: looked up in the MTL buffer table.
+// Falls back to the original pointer if not in the table (should not happen with correct usage).
+static void *cpu_ptr_of(const void *ptr, bool is_device) {
+    if (!is_device) return (void *)ptr;
+    void *cpu = mtl_gpu_to_cpu((uint64_t)(uintptr_t)ptr);
+    return cpu ? cpu : (void *)ptr;
+}
+
+// Determine which side is a device pointer from the cudaMemcpyKind.
+static void mem_copy(void *dst, const void *src, size_t bytes, enum cudaMemcpyKind kind) {
+    bool dst_dev, src_dev;
+    switch (kind) {
+    case cudaMemcpyHostToHost:     dst_dev = false; src_dev = false; break;
+    case cudaMemcpyHostToDevice:   dst_dev = true;  src_dev = false; break;
+    case cudaMemcpyDeviceToHost:   dst_dev = false; src_dev = true;  break;
+    case cudaMemcpyDeviceToDevice: dst_dev = true;  src_dev = true;  break;
+    default:  // cudaMemcpyDefault: probe the GPU table
+        dst_dev = (mtl_gpu_to_cpu((uint64_t)(uintptr_t)dst) != nullptr);
+        src_dev = (mtl_gpu_to_cpu((uint64_t)(uintptr_t)src) != nullptr);
+        break;
+    }
+    memcpy(cpu_ptr_of(dst, dst_dev), cpu_ptr_of(src, src_dev), bytes);
+}
+
+cudaError_t cudaMalloc(void **p, size_t bytes) {
+    if (!p) return cudaErrorInvalidValue;
+    return mtl_malloc(p, bytes) == 0 ? cudaSuccess : cudaErrorMemoryAllocation;
+}
+
+cudaError_t cudaFree(void *p) {
+    if (!p) return cudaSuccess;
+    return mtl_free(p) == 0 ? cudaSuccess : cudaErrorInvalidValue;
+}
+
+cudaError_t cudaMallocHost(void **p, size_t bytes) {
+    if (!p) return cudaErrorInvalidValue;
+    // If Metal is not yet initialised (e.g. called very early), fall back to plain malloc.
+    if (!mtl_device()) {
+        if (posix_memalign(p, 4096, bytes) != 0) { *p = nullptr; return cudaErrorMemoryAllocation; }
+        return cudaSuccess;
+    }
+    return mtl_malloc_host(p, bytes) == 0 ? cudaSuccess : cudaErrorMemoryAllocation;
+}
+
 cudaError_t cudaFreeHost(void *p) {
-    free(p);  // matches the posix_memalign in cudaMallocHost
+    if (!p) return cudaSuccess;
+    // If this pointer is in the MTL table, free it there; otherwise it was a plain malloc.
+    if (mtl_host_to_gpu(p)) return mtl_free_host(p) == 0 ? cudaSuccess : cudaErrorInvalidValue;
+    free(p);
     return cudaSuccess;
 }
 
 cudaError_t cudaHostGetDevicePointer(void **device, void *host, unsigned) {
-    (void)host; *device = nullptr;
-    return not_supported("cudaHostGetDevicePointer");
+    if (!device || !host) return cudaErrorInvalidValue;
+    uint64_t gpu = mtl_host_to_gpu(host);
+    if (!gpu) { *device = nullptr; return not_supported("cudaHostGetDevicePointer (not in table)"); }
+    *device = (void *)(uintptr_t)gpu;
+    return cudaSuccess;
 }
 
 cudaError_t cudaMemcpy(void *dst, const void *src, size_t bytes, enum cudaMemcpyKind kind) {
-    if ((kind == cudaMemcpyHostToHost || kind == cudaMemcpyHostToDevice) && dst && src) {
-        memcpy(dst, src, bytes);  // Phase 1: all "device" memory is CPU memory
-        return cudaSuccess;
-    }
-    return not_supported("cudaMemcpy");
+    if (!dst || !src || !bytes) return cudaSuccess;
+    mem_copy(dst, src, bytes, kind);
+    return cudaSuccess;
 }
 
 cudaError_t cudaMemcpyAsync(void *dst, const void *src, size_t bytes, enum cudaMemcpyKind kind,
-                             cudaStream_t st) {
-    (void)st;
-    if ((kind == cudaMemcpyHostToHost || kind == cudaMemcpyHostToDevice) && dst && src) {
-        memcpy(dst, src, bytes);  // Phase 1: stream is ignored; copy is synchronous
-        return cudaSuccess;
-    }
-    return not_supported("cudaMemcpyAsync");
+                             cudaStream_t) {
+    if (!dst || !src || !bytes) return cudaSuccess;
+    mem_copy(dst, src, bytes, kind);  // Phase 2.1b adds real async dispatch
+    return cudaSuccess;
 }
 
 cudaError_t cudaMemcpy2DAsync(void *dst, size_t dpitch, const void *src, size_t spitch,
                                size_t width, size_t height, enum cudaMemcpyKind kind,
-                               cudaStream_t st) {
-    (void)dst; (void)dpitch; (void)src; (void)spitch; (void)width; (void)height; (void)kind; (void)st;
-    return not_supported("cudaMemcpy2DAsync");
+                               cudaStream_t) {
+    if (!dst || !src || !width || !height) return cudaSuccess;
+    bool dst_dev = (kind == cudaMemcpyHostToDevice || kind == cudaMemcpyDeviceToDevice);
+    bool src_dev = (kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDeviceToDevice);
+    for (size_t row = 0; row < height; ++row) {
+        void       *d = cpu_ptr_of((uint8_t *)dst + row * dpitch, dst_dev);
+        const void *s = cpu_ptr_of((const uint8_t *)src + row * spitch, src_dev);
+        memcpy(d, s, width);
+    }
+    return cudaSuccess;
 }
 
 cudaError_t cudaMemset(void *p, int value, size_t bytes) {
-    (void)p; (void)value; (void)bytes;
-    return not_supported("cudaMemset");
+    if (!p || !bytes) return cudaSuccess;
+    void *cpu = cpu_ptr_of(p, true);
+    memset(cpu, value, bytes);
+    return cudaSuccess;
 }
 
-cudaError_t cudaMemsetAsync(void *p, int value, size_t bytes, cudaStream_t st) {
-    (void)p; (void)value; (void)bytes; (void)st;
-    return not_supported("cudaMemsetAsync");
+cudaError_t cudaMemsetAsync(void *p, int value, size_t bytes, cudaStream_t) {
+    return cudaMemset(p, value, bytes);
 }
 
 // ---- streams ----------------------------------------------------------------
