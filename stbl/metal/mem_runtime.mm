@@ -156,6 +156,14 @@ int release(void *p, bool host) {
 
 }  // namespace
 
+void *mtl_device_bytes(const void *p, size_t n, const char *call) {
+    const uint64_t at = (uint64_t)(uintptr_t)p, gpu = at < kMtlSpan ? at : mtl_host_to_gpu(p);
+    char *first = gpu ? (char *)mtl_gpu_to_cpu(gpu) : nullptr, *last = gpu ? (char *)mtl_gpu_to_cpu(gpu + n - 1) : nullptr;
+    if (first && last == first + n - 1) return first;
+    fprintf(stderr, "stbl: Metal: %s: %zu bytes at %p are not in one allocation of device memory\n", call, n, p);
+    return nullptr;
+}
+
 const void *mtl_residency() {
     id<MTLDevice> dev = device();
     std::lock_guard<std::mutex> lk(g_mu);

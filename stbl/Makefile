@@ -164,19 +164,25 @@ $(MTL_OUT)/stubs.o: $(MTL_OUT)/stubs.cpp metal/launch.h
 # the kernels, compiled ahead of time. -fno-fast-math selects the precise functions and the safe math mode, which still fuses a
 # multiply and an add of one statement; -ffp-contract=off stops that (Metal Shading Language Specification, section 1.6.3).
 # metal/canary.metal checks both when the library loads
-MTL_METAL = $(sort $(wildcard metal/*.metal))
+MTL_METAL = $(filter-out metal/test_%,$(sort $(wildcard metal/*.metal)))
 MTL_FLAGS = -std=metal3.1 -O2 -fno-fast-math -ffp-contract=off
 $(MTL_OUT)/%.air: %.metal Makefile
 	@mkdir -p $(dir $@)
 	xcrun -sdk macosx metal $(MTL_FLAGS) -c $< -o $@
 libstbl.metallib: $(MTL_METAL:%.metal=$(MTL_OUT)/%.air)
 	xcrun -sdk macosx metallib $^ -o $@
+$(MTL_OUT)/test_kernels.metallib: $(MTL_OUT)/metal/test_kernels.air
+	xcrun -sdk macosx metallib $^ -o $@
 
 libstbl-metal.dylib: $(MTL_OBJS) $(MTL_OUT)/stubs.o libstbl.metallib
-	$(CXX) -shared $(MTL_OBJS) $(MTL_OUT)/stubs.o -framework Metal -framework Foundation -o $@
+	$(CXX) -shared -install_name @rpath/$@ $(MTL_OBJS) $(MTL_OUT)/stubs.o -framework Metal -framework Foundation -o $@
 
-# the tests that are programs, metal/test_*.cpp: linked with the library's objects except model.o, for they include model.cu to
-# reach what is in its anonymous namespace. The runtime looks for the kernels beside the program
+# the tests that are programs, metal/test_*.cpp. The ones of MTL_LIB_TESTS link the library. The others are linked with its objects
+# except model.o, for they include model.cu to reach what is in its anonymous namespace; the runtime then looks for the kernels
+# beside the program
+MTL_LIB_TESTS = $(MTL_OUT)/test_streams
+$(MTL_LIB_TESTS): $(MTL_OUT)/test_%: $(MTL_OUT)/metal/test_%.o libstbl-metal.dylib $(MTL_OUT)/test_kernels.metallib
+	$(CXX) $< libstbl-metal.dylib -Wl,-rpath,@executable_path/../.. -o $@
 $(MTL_OUT)/test_%: $(MTL_OUT)/metal/test_%.o $(MTL_OBJS) $(MTL_OUT)/stubs.o libstbl.metallib
 	ln -sf ../../libstbl.metallib $(MTL_OUT)/libstbl.metallib
 	$(CXX) $(filter-out $(MTL_OUT)/model.o,$(filter %.o,$^)) -framework Metal -framework Foundation -o $@

@@ -4,8 +4,10 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "metal/metal_runtime.h"
 
@@ -88,12 +90,51 @@ bool ready() {
     return g_ok;
 }
 
+std::mutex g_kernels_mu;
+std::map<std::string, MtlPipeline> g_kernels;  // (a node of a map stays where it is)
+std::vector<id<MTLLibrary>> g_more;            // mtl_add_library's
+
+const MtlPipeline *make_kernel(const char *name, std::string &why) {
+    id<MTLFunction> f = nil;
+    NSString *n = [NSString stringWithUTF8String:name];
+    for (size_t i = 0; !f && i <= g_more.size(); i++) f = [(i ? g_more[i - 1] : g_library) newFunctionWithName:n];
+    if (!f) return why = std::string("no kernel ") + name + " in the library", nullptr;
+    NSError *e = nil;
+    MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
+    d.computeFunction = f, d.label = n;
+    id<MTLComputePipelineState> p = [g_device newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&e];
+    if (!p) return why = std::string("the kernel ") + name + ": " + text(e), nullptr;
+    if (p.threadExecutionWidth != 32)
+        return why = std::string("the kernel ") + name + ": this GPU runs it in SIMD-groups of " + std::to_string(p.threadExecutionWidth) + " lanes, not 32", nullptr;
+    const size_t own = p.staticThreadgroupMemoryLength, most = g_device.maxThreadgroupMemoryLength;
+    return &(g_kernels[name] = {name, CFBridgingRetain(p), p.maxTotalThreadsPerThreadgroup, most > own ? most - own : 0});
+}
+
 int say(char *err, int errlen, const std::string &why) {
     if (err && errlen > 0) snprintf(err, (size_t)errlen, "%s", why.c_str());
     return -1;
 }
 
 }  // namespace
+
+const MtlPipeline *mtl_pipeline(const char *name, std::string &why) {
+    if (!ready()) return why = g_why, nullptr;
+    std::lock_guard<std::mutex> lk(g_kernels_mu);
+    if (auto i = g_kernels.find(name); i != g_kernels.end()) return &i->second;
+    @autoreleasepool {
+        return make_kernel(name, why);
+    }
+}
+
+bool mtl_add_library(const char *path, std::string &why) {
+    if (!ready()) return why = g_why, false;
+    std::lock_guard<std::mutex> lk(g_kernels_mu);
+    @autoreleasepool {
+        id<MTLLibrary> lib = load(g_device, [NSString stringWithUTF8String:path], why);
+        if (lib) g_more.push_back(lib);
+        return lib != nil;
+    }
+}
 
 extern "C" {
 

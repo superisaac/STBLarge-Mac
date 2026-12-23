@@ -21,5 +21,20 @@ const char *mtl_device_name(void);
 int mtl_canary(const char *metallib, char *err, int errlen);
 
 #ifdef __cplusplus
-}
+}  // extern "C"
+#include <string>
+
+// A kernel of the library, ready to run.
+struct MtlPipeline {
+    std::string name;
+    const void *pso;   // id<MTLComputePipelineState>, kept for the life of the process
+    size_t threads;    // the most threads of a threadgroup
+    size_t group_mem;  // the threadgroup memory that a launch may ask for: the GPU's limit less what the kernel declares itself
+};
+
+// The library's kernel `name`, made ready at its first call; null when there is none or it is not made for SIMD-groups of 32 lanes
+// (CUDA's warp), with the reason in why.
+const MtlPipeline *mtl_pipeline(const char *name, std::string &why);
+// For the tests: the kernels of another .metallib are found too. False when it does not load, with the reason in why.
+bool mtl_add_library(const char *path, std::string &why);
 #endif

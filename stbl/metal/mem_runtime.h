@@ -65,6 +65,10 @@ inline uint64_t mtl_kernel_address(const void *p) {
     return a - kMtlHost < kMtlSpan ? mtl_other_side(g_mtl_pages.host, a - kMtlHost) : 0;
 }
 
+// The CPU address of the n bytes at p that a call names as device memory (pinned memory counts too, as in CUDA); null, and a line that names
+// the call, when they are not in one allocation.
+void *mtl_device_bytes(const void *p, size_t n, const char *call);
+
 // id<MTLResidencySet> of every live allocation, for the command queues (null without a GPU). The set's methods are not thread-safe, and
 // the commit of a command buffer reads it: the allocator changes it under this mutex, and a commit holds it shared.
 const void *mtl_residency();

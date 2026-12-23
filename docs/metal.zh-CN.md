@@ -9,7 +9,7 @@ STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Met
 |---|---|---|---|
 | 0 | 用测量把待决的问题定下来 | M | 0.1 已有答案，只差“缓存大于这台 Mac 的工作集”这一种情形；0.2 已有答案；0.10 有了部分答案；其他预研还没做 |
 | 1 | 不带 GPU 的 Mac 主机端：构建、`doctor`、读盘模块、内存估算 | M | 步骤 1.1 到 1.7 已完成。退出标准 E1 还差 `scripts/cmp_build.sh`，它要有 CUDA 工具链 |
-| 2 | Metal 上的 CUDA runtime（shim） | M | 2.1a、2.4 和 2.5 已完成 |
+| 2 | Metal 上的 CUDA runtime（shim） | M | 2.1、2.4 和 2.5 已完成 |
 | 3 | NemoChonk 的解码与预填，结果正确 | L | 未开始 |
 | 4 | Mac 上的 `run` 与 `serve` | M | 未开始 |
 | 5 | 速度 | L | 未开始 |
@@ -226,7 +226,7 @@ libstbl-metal.dylib、libstbl.metallib
 
 **内存与指针**（`metal/mem_runtime.mm`）。每次分配都是一块共享的 `MTLBuffer`，大小是 16 KiB 页的整数倍。引擎手里的设备指针是这块 buffer 的 GPU 地址（`gpuAddress` 加偏移）；核函数把它当 64 位值收下，当作指针使用（第 3.3 节：这个跑通了）。锁页主机内存（`cudaMallocHost`）是进程自己的内存，外面包一块 buffer（`bytesNoCopy`），引擎手里拿的是它的 CPU 地址。它位于一段专用的地址范围（从 2^44 开始），这样锁页指针不会被当成设备指针：GPU 地址只是一个数，CPU 指针也可能取到同样的值。两张表，每页一项，不加锁就能查到任一种地址在另一侧的地址。launcher（步骤 2.2，还没做）会用它们把锁页指针换成 GPU 地址，因为引擎把 `route_h` 直接传给核函数；指向其他内存的指针会被拒绝，因为 GPU 自己不会报告（阶段 0 第 1 项）。所有 buffer 都在同一个 `MTLResidencySet` 里，每个 queue 都用它。`cudaMemcpy` 和 `cudaMemset` 就是 `memcpy` 和 `memset`。专家缓存是一整块共享 buffer：heap 和 buffer 一样受 `maxBufferLength` 限制，而包住同一段 `mmap` 内存的两块 buffer，在 GPU 上地址不连续（阶段 0 第 1 项）。读盘模块通过这块 buffer 的 CPU 指针往槽里填。
 
-**stream、event 与 graph。** 一个 stream 是一个 command queue，带一个打开着的 command buffer 和一个打开着的串行 compute encoder。`cudaEventRecord` 编码一个对 `MTLSharedEvent` 的 signal。`cudaEventSynchronize` 结束这个 command buffer 并等待：测到最快的等法，是 GPU 发出 event 信号、CPU 自旋（第 3.5 节）。`cudaStreamWaitEvent` 编码一个 wait。`cuStreamWriteValue32` 的调用变成一个单线程核函数。CUDA graph 关闭（`STBL_GRAPH=0`），programmatic dependent launch 也关闭（`STBL_PDL=0`）。
+**stream、event 与 graph**（`metal/stream.mm`）。一个 stream 是一个 command queue，最多带一个打开着的 command buffer，其中有一个打开着的串行 compute encoder，各次启动在里面按顺序执行。核函数按地址访问的内存，Metal 不会跟踪，所以用一个 fence 让每个 encoder 排在上一个之后。`cudaEventRecord` 用这个 stream 的 `MTLSharedEvent` 的信号结束 command buffer 并提交它，因为放在中间的信号，主机看到得太晚（第 3.5 节）；`cudaStreamSynchronize` 和 `cudaStreamQuery` 也会提交。主机的等待是自旋，这是测过的几种等法里最快的（第 3.5 节），3 ms 之后改为睡一会儿看一次。`cudaStreamWaitEvent` 编码一个 wait。如果 stream 上没有在途的工作，拷贝和填充就是 `memcpy` 和 `memset`，所以只做拷贝的读盘 stream 从不用到 Metal。如果前面有工作，它们是排在 stream 顺序里的小核函数（`metal/runtime.metal`），`cuStreamWriteValue32` 也是；拷贝到可换页内存，或从可换页内存拷贝超过 4,080 字节，会先等 stream 做完。一个 command buffer 失败时，所有等待都会结束，之后的每个调用都返回 `cudaErrorLaunchFailure`，它的文字会列出其中的核函数。CUDA graph 关闭（`STBL_GRAPH=0`），programmatic dependent launch 也关闭（`STBL_PDL=0`）。
 
 **核函数。** `kernels.h` 里的每个 C 函数得到一个 Metal 核函数（`.metal`）和一个 launcher（Objective-C++，`.mm`：测的这台 Mac 上没有装 metal-cpp，所以这不增加依赖）。launcher 找到这个入口及其模板参数对应的 pipeline，设置参数，在 stream 的 encoder 上 dispatch。模板变成显式的 Metal 实例化，或 function constant。库在离线时构建（`xcrun metal`，再 `metallib`；第 3.3 节），引擎载入时读入。源文件用 `fp contract(off)` 和 safe math 编译，因为 Metal 默认是 fast math，不带这些参数构建的核函数会悄悄改变舍入，不会有任何报错。一个 canary 核函数——它的结果在 contraction 或 fast math 下会变——负责守住这些参数（第 7 节）。
 
@@ -310,8 +310,8 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 ### 阶段 2：Metal 上的 CUDA runtime（M）
 
-1. shim 的核心，全都按第 5.3 节所说，分成互不等待的两部分。(a) 内存：分配、CPU 指针与 GPU 地址之间的对应表、锁页主机内存、`cudaMemcpy` 和 `cudaMemset`。它遵循阶段 0 第 1 项得出的指针模型。**已完成：** `metal/mem_runtime.mm`，包括 `cuMemAlloc` 和 `cuMemFree`；拷贝或填充的设备一侧如果不在同一次分配之内，会以错误拒绝。(b) stream、event、错误（带 `CK()` 打印的名字）和引擎做的设备查询。它遵循阶段 0 第 2 项得出的 event 规则。
-2. launch 辅助函数：找到 pipeline、转换指针、设置参数并 dispatch。`cuStreamWriteValue32` 的调用变成一个单线程核函数，经由它启动。它需要第 4 项的库。
+1. shim 的核心，全都按第 5.3 节所说，分成互不等待的两部分。(a) 内存：分配、CPU 指针与 GPU 地址之间的对应表、锁页主机内存、`cudaMemcpy` 和 `cudaMemset`。它遵循阶段 0 第 1 项得出的指针模型。**已完成：** `metal/mem_runtime.mm`，包括 `cuMemAlloc` 和 `cuMemFree`；拷贝或填充的设备一侧如果不在同一次分配之内，会以错误拒绝。(b) stream、event、错误（带 `CK()` 打印的名字）和引擎做的设备查询。它遵循阶段 0 第 2 项得出的 event 规则。**已完成：** `metal/stream.mm` 和 `metal/cuda_shim.cpp`。`metal/test_streams.cpp` 运行由启动、拷贝、填充、record 和同步随机组成的程序，先在一个 stream 上，再在六个 stream 上同时跑，每个都与 CPU 上的同一个程序对照；6,000 次启动，每次都读上一次的输出；两个 stream 轮流工作，各自等对方的 event；event 的时间；以及各种拒绝。故意在代码里放进 12 个错误，它能发现 11 个；第 12 个去掉的是一个等待，这里没有测试能证明它是必需的。没有见过 GPU 真正失败，因为错误的地址不会让它失败，所以测试是请 shim 装作失败一次。
+2. launch 辅助函数：找到 pipeline、转换指针、设置参数并 dispatch。它需要第 4 项的库。
 3. 在现有入口旁边加几个新的 C 入口，供测试用：分配、拷进、拷出。`stbl/test_kernels.py` 用的是 torch 的 CUDA 张量，所以 Mac 上的测试用 numpy 和 `ctypes`。
 4. **已完成。** Metal 库：离线构建 `.metal` 文件，引擎载入时读入这个库，以及第 7 节的 canary 核函数。编译参数是 `-fno-fast-math -ffp-contract=off`：只用前一个时，同一条语句里的乘和加仍会融合（Metal Shading Language Specification 第 1.6.3 节）。`metal/test_canary.py` 用 Makefile 的参数和不带参数各构建一次 canary；canary 不对的库，引擎会拒绝。
 5. **已完成。** 第 5.4 节的预算：shim 对占用的字节计数，一次会超出预算的分配，会带着点明该改哪些选项的信息失败。`stbl/test_metal_budget.py` 把分配撑过一个很小的预算。
@@ -563,7 +563,7 @@ flowchart LR
 | 2.1a | 分配、CPU 指针与 GPU 地址之间的对应表、锁页主机内存、`cudaMemcpy` 和 `cudaMemset`。 | 0.1, 1.1 | Mac |
 | 2.1b | stream、event、错误（带 `CK()` 打印的名字）和引擎做的设备查询。 | 0.2, 1.1 | Mac |
 | 2.4 | 离线构建 `.metal` 文件（`fp contract(off)` 和 safe math）、启动时载入库，以及 canary 核函数。 | 0.6, 1.1 | Mac |
-| 2.2 | 找到 pipeline、转换指针、设置参数并 dispatch；`cuStreamWriteValue32` 背后的单线程核函数经由它启动。 | 2.1a, 2.1b, 2.4 | Mac |
+| 2.2 | 找到 pipeline、转换指针、设置参数并 dispatch。 | 2.1a, 2.1b, 2.4 | Mac |
 | 2.5 | shim 对占用计数，超出预算的分配带着点明选项的信息失败。 | 2.1a, 1.4 | Mac |
 | 2.3 | 对每个 shim 函数各有一个对照 CPU 的测试；用 event 排序的两个 stream；指针表核函数；每条错误路径；带与不带构建参数的 canary 核函数；`numpy` 与 `ctypes` 的测试框架。 | 2.2 | Mac |
 | 3.2 | double 精度的 CPU 参考，以及 0.11 的向量的加载器。 | 2.3, 0.11 | Mac |
@@ -651,9 +651,10 @@ flowchart LR
 stbl/metal/
   shim/                  cuda_runtime.h, cuda.h, cuda_bf16.h, cuda_fp8.h：主机端代码用到的 CUDA 调用；darwin_compat.h 和
                          linux/io_uring.h：用到的 Linux 接口
-  metal_runtime.mm       GPU、核函数库、canary
+  metal_runtime.mm       GPU、核函数库与其中的 pipeline、canary
   mem_runtime.mm         buffer 与它们的对应表、预算、专家缓存可以拿的内存
-  runtime_stub.cpp       在它们之上的 CUDA 调用；stream 和 event 还什么都不做
+  stream.mm              stream 和 event，以及排在它们顺序里的拷贝和填充，后者的核函数在 runtime.metal
+  cuda_shim.cpp          其余的 CUDA 调用：错误、设备、内存，以及被拒绝的那些
   reader.cpp, proc.cpp   用 pread 实现的 io_uring 系统调用；引擎会读的 /proc 文件
   img_area.cpp           OpenCV 的 INTER_AREA，比特与它的 Linux 构建相同
   launch.h, gen_stubs.sh 还没有 Metal 版本的入口

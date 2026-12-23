@@ -5,7 +5,7 @@
 // built-ins (threadIdx, __shfl_sync, ...), the <<< >>> launch or the vector types: device code that is left in a host file
 // does not compile, and cannot run on the CPU by mistake.
 //
-// The functions are defined in stbl/metal/ (runtime_stub.cpp until the runtime is built on Metal), with C linkage.
+// The functions are defined in stbl/metal/ (cuda_shim.cpp, stream.mm), with C linkage.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
