@@ -25,7 +25,8 @@ struct BufEntry {
 
 static std::vector<BufEntry> g_bufs;
 static std::mutex g_mu;
-static size_t g_total = 0;
+static size_t g_total  = 0;
+static size_t g_budget = 0;  // 0 = unlimited; set by mtl_set_budget or lazily from Metal
 
 // ---- helpers (called under g_mu) ------------------------------------------------
 
@@ -33,6 +34,28 @@ static id<MTLBuffer> make_buf(size_t bytes) {
     id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device();
     if (!dev) return nil;
     return [dev newBufferWithLength:(bytes ? bytes : 1) options:MTLResourceStorageModeShared];
+}
+
+// Lazily initialise the budget from recommendedMaxWorkingSetSize (called under g_mu).
+static void ensure_budget(id<MTLDevice> dev) {
+    if (!g_budget && dev)
+        g_budget = (size_t)dev.recommendedMaxWorkingSetSize;
+}
+
+// Returns a non-zero error string if adding `bytes` would exceed the budget.
+static const char *budget_check(size_t bytes) {
+    if (!g_budget) return nullptr;  // unlimited
+    if (g_total + bytes <= g_budget) return nullptr;
+    static char msg[256];
+    size_t limit_mib = g_budget >> 20;
+    size_t used_mib  = g_total  >> 20;
+    size_t ask_mib   = bytes    >> 20;
+    snprintf(msg, sizeof msg,
+             "stbl: Metal: allocation of %zu MiB would exceed the budget "
+             "(%zu MiB used, %zu MiB limit).\n"
+             "       To allow more GPU memory, raise --cache-max-gib or lower --reserve.\n",
+             ask_mib, used_mib, limit_mib);
+    return msg;
 }
 
 static int find_gpu_exact(uint64_t gpu) {
@@ -80,6 +103,7 @@ extern "C" {
 
 int mtl_malloc(void **out, size_t bytes) {
     if (!out) return -1;
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device();
     id<MTLBuffer> buf = make_buf(bytes);
     if (!buf) { *out = nullptr; return -1; }
     BufEntry e;
@@ -89,6 +113,14 @@ int mtl_malloc(void **out, size_t bytes) {
     e.size    = buf.length;
     e.is_host = false;
     std::lock_guard<std::mutex> lk(g_mu);
+    ensure_budget(dev);
+    const char *err = budget_check(e.size);
+    if (err) {
+        CFRelease(e.buf_cf);
+        fprintf(stderr, "%s", err);
+        *out = nullptr;
+        return -1;
+    }
     g_bufs.push_back(e);
     g_total += e.size;
     *out = (void *)(uintptr_t)e.gpu;
@@ -110,6 +142,7 @@ int mtl_free(void *gpu_ptr) {
 
 int mtl_malloc_host(void **out, size_t bytes) {
     if (!out) return -1;
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device();
     id<MTLBuffer> buf = make_buf(bytes);
     if (!buf) { *out = nullptr; return -1; }
     BufEntry e;
@@ -119,6 +152,14 @@ int mtl_malloc_host(void **out, size_t bytes) {
     e.size    = buf.length;
     e.is_host = true;
     std::lock_guard<std::mutex> lk(g_mu);
+    ensure_budget(dev);
+    const char *err = budget_check(e.size);
+    if (err) {
+        CFRelease(e.buf_cf);
+        fprintf(stderr, "%s", err);
+        *out = nullptr;
+        return -1;
+    }
     g_bufs.push_back(e);
     g_total += e.size;
     *out = e.cpu;
@@ -152,6 +193,21 @@ void *mtl_gpu_to_cpu(uint64_t gpu_addr) {
     const BufEntry &b = g_bufs[(size_t)idx];
     uint64_t offset = gpu_addr - b.gpu;
     return (uint8_t *)b.cpu + offset;
+}
+
+void mtl_set_budget(size_t bytes) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_budget = bytes;
+}
+
+size_t mtl_budget(void) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_budget;
+}
+
+size_t mtl_allocated(void) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_total;
 }
 
 int mtl_mem_info(size_t *free_bytes, size_t *total_bytes) {

@@ -27,6 +27,14 @@ void    *mtl_gpu_to_cpu(uint64_t gpu_addr);
 // GPU memory information (recommendedMaxWorkingSetSize and currentAllocatedSize from MTLDevice).
 int mtl_mem_info(size_t *free_bytes, size_t *total_bytes);
 
+// Budget enforcement (Phase 2 step 2.5).
+// Set the maximum bytes the shim may hold simultaneously.  0 means no limit.
+// The default after the first allocation is recommendedMaxWorkingSetSize (Metal's hard limit).
+// Call this before model load with the computed cache budget to enforce a tighter limit.
+void   mtl_set_budget(size_t bytes);
+size_t mtl_budget(void);        // current budget (0 = unlimited)
+size_t mtl_allocated(void);     // bytes currently held by live allocations
+
 #ifdef __cplusplus
 }
 #endif
