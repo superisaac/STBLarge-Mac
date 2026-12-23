@@ -44,7 +44,7 @@ On macOS (Apple Silicon, Metal backend) the Linux-specific checks are replaced:
 | Check | What it looks at | When it is not met |
 |---|---|---|
 | macOS | The macOS version and chip from `sysctl machdep.cpu.brand_string` | note when below macOS 13 (Ventura). |
-| RAM | Total from `sysctl hw.memsize`; available (free + inactive) from `vm_stat` | FAIL when less than the engine's headroom is available. |
+| RAM | Total from `sysctl hw.memsize`; available (the free, purgeable and file-backed pages) from `vm_stat` | FAIL when less than the engine's headroom is available. |
 | page size | The kernel's page size (16 KiB on Apple Silicon) | FAIL only with `STBL_UPLOAD_STAGE=0` (same threshold as Linux). |
 | Metal toolchain | `xcrun metal --version` | FAIL. The fix is `xcode-select --install` or Xcode from the App Store. |
 | F_NOCACHE reads | The first checkpoint shard opens with `F_NOCACHE` (bypass the page cache on reads) | warn. Expert reads go through the page cache. Keep the checkpoint on a local APFS or HFS+ volume. |
@@ -57,4 +57,4 @@ The `io_uring`, `locked memory`, `GPU`, `memory` and `direct reads` checks are L
 |---|---|
 | 0 | No warn and no FAIL |
 | 1 | At least one warn and no FAIL: the engine runs, with the fallbacks named |
-| 2 | At least one FAIL, or not Linux: the engine does not run here |
+| 2 | At least one FAIL, or a system that is neither Linux nor macOS: the engine does not run here |
