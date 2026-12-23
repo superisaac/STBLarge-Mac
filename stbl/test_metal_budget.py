@@ -29,8 +29,21 @@ lib.mtl_malloc.restype      = ctypes.c_int
 lib.mtl_free.argtypes       = [ctypes.c_void_p]
 lib.mtl_free.restype        = ctypes.c_int
 
+lib.mtl_mem_info.argtypes   = [ctypes.POINTER(ctypes.c_size_t)] * 2
+lib.mtl_mem_info.restype    = ctypes.c_int
+
 MiB = 1 << 20
 budget_mib = 64
+
+
+def metal_free():
+    """What Metal itself says is left of the working set."""
+    free, total = ctypes.c_size_t(), ctypes.c_size_t()
+    assert lib.mtl_mem_info(ctypes.byref(free), ctypes.byref(total)) == 0
+    return free.value
+
+
+free_before = metal_free()
 
 # ---- set a small budget --------------------------------------------------------
 lib.mtl_set_budget(budget_mib * MiB)
@@ -66,5 +79,8 @@ lib.mtl_free(p1)
 lib.mtl_free(p2)
 assert lib.mtl_allocated() == 0, \
     f"mtl_allocated() not 0 after all frees: {lib.mtl_allocated()}"
+assert metal_free() >= free_before - MiB, \
+    f"the freed buffers are still allocated: {(free_before - metal_free()) // MiB} MiB"
+print("OK: the freed buffers are gone in Metal's own count too")
 
 print(f"PASS: budget enforcement works ({budget_mib} MiB budget)")

@@ -30,10 +30,15 @@ static size_t g_budget = 0;  // 0 = unlimited; set by mtl_set_budget or lazily f
 
 // ---- helpers (called under g_mu) ------------------------------------------------
 
-static id<MTLBuffer> make_buf(size_t bytes) {
-    id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device();
-    if (!dev) return nil;
-    return [dev newBufferWithLength:(bytes ? bytes : 1) options:MTLResourceStorageModeShared];
+// A new buffer, retained (the caller releases it), or null. The engine's threads have no autorelease pool, and an object that is
+// autoreleased without one is never freed: so there is a pool here.
+static CFTypeRef make_buf(size_t bytes, BufEntry &e, bool is_host) {
+    @autoreleasepool {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device();
+        id<MTLBuffer> buf = [dev newBufferWithLength:(bytes ? bytes : 1) options:MTLResourceStorageModeShared];
+        e = {buf ? CFBridgingRetain(buf) : nullptr, buf.contents, buf.gpuAddress, buf.length, is_host};
+        return e.buf_cf;
+    }
 }
 
 // Lazily initialise the budget from recommendedMaxWorkingSetSize (called under g_mu).
@@ -104,14 +109,8 @@ extern "C" {
 int mtl_malloc(void **out, size_t bytes) {
     if (!out) return -1;
     id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device();
-    id<MTLBuffer> buf = make_buf(bytes);
-    if (!buf) { *out = nullptr; return -1; }
     BufEntry e;
-    e.buf_cf  = CFBridgingRetain(buf);
-    e.cpu     = buf.contents;
-    e.gpu     = (uint64_t)buf.gpuAddress;
-    e.size    = buf.length;
-    e.is_host = false;
+    if (!make_buf(bytes, e, false)) { *out = nullptr; return -1; }
     std::lock_guard<std::mutex> lk(g_mu);
     ensure_budget(dev);
     const char *err = budget_check(e.size);
@@ -143,14 +142,8 @@ int mtl_free(void *gpu_ptr) {
 int mtl_malloc_host(void **out, size_t bytes) {
     if (!out) return -1;
     id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device();
-    id<MTLBuffer> buf = make_buf(bytes);
-    if (!buf) { *out = nullptr; return -1; }
     BufEntry e;
-    e.buf_cf  = CFBridgingRetain(buf);
-    e.cpu     = buf.contents;
-    e.gpu     = (uint64_t)buf.gpuAddress;
-    e.size    = buf.length;
-    e.is_host = true;
+    if (!make_buf(bytes, e, true)) { *out = nullptr; return -1; }
     std::lock_guard<std::mutex> lk(g_mu);
     ensure_budget(dev);
     const char *err = budget_check(e.size);
