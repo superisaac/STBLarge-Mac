@@ -22,17 +22,17 @@ calls (Pillow, OpenCV, numpy), in the official order.
              [IMG] positions take the tower's features (vLLM's PromptUpdateDetails.select_token_id)
 The resize is OpenCV's own (opencv-python-headless): INTER_AREA on float32 runs three different code paths (an integer factor, a
 fractional downscale, and a bilinear path for any side scaled up) with SIMD sums; calling the same function is the way to get the
-official bits on every scale. STBL_IMAGE_BACKEND does not change these pixels: the official processor has this one path (vLLM's
-torchcodec backend is opt-in there, and differs only on images this path decodes the same). A value other than torchvision or pil
-is still an error, as on the other models. Pillow, numpy and OpenCV are imported on the first image only (libs()).
-macOS difference (Phase 1 step 1.7): when an image is upscaled in both dimensions (output side > input side), INTER_AREA uses
-bilinear interpolation, whose ARM NEON and x86 SSE SIMD implementations accumulate float32 in a different order. The resulting
-BF16 pixel values differ in the low-order bits from the DGX Spark (x86-64) reference. The token grids and layouts are equal.
-test_mistral_images.py skips the three known cases (55×57, 333×777, 1000×999 PNG RGB)."""
+official bits on every scale. macOS is the exception (resize()): OpenCV's build there rounds the last two paths otherwise than the
+Linux aarch64 build the official pixels come from, so the engine library computes those two. STBL_IMAGE_BACKEND does not change
+these pixels: the official processor has this one path (vLLM's torchcodec backend is opt-in there, and differs only on images this
+path decodes the same). A value other than torchvision or pil is still an error, as on the other models. Pillow, numpy and OpenCV
+are imported on the first image only (libs())."""
+import ctypes
 import importlib.util
 import io
 import json
 import os
+import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("stbl_vision_decode", os.path.join(_HERE, os.pardir, os.pardir, "vision_decode.py"))
@@ -196,13 +196,52 @@ def bf16_bits(x):
     return ((u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
 
 
+_AREA = None
+
+
+def _area():
+    """macOS: stbl_img_area (metal/img_area.cpp) of the first of STBL_IMG_LIB, the library serve.py loads (vision_np.LIB) and the one
+    this machine uses (stbl/backends.py) that has it; ValueError without one: OpenCV's own pixels would not be the official ones"""
+    global _AREA
+    if _AREA is None:
+        paths = [os.environ.get("STBL_IMG_LIB"), getattr(sys.modules.get("vision_np"), "LIB", None)]
+        try:
+            import backends
+            paths.append(backends.pick().lib)
+        except ImportError:
+            pass
+        for p in filter(None, paths):
+            try:
+                f = ctypes.CDLL(p).stbl_img_area
+            except (OSError, AttributeError):
+                continue
+            P, N = ctypes.c_void_p, ctypes.c_int
+            f.argtypes, f.restype = [P, N, N, P, N, N, N], N
+            _AREA = f
+            break
+        else:
+            raise ValueError("images on this model need the Metal engine library on macOS, for the official resize (make -C stbl)")
+    return _AREA
+
+
+def resize(a, w, h):
+    """cv2.resize(a, (w, h), interpolation=cv2.INTER_AREA) of a float32 RGB array, with the bits of OpenCV's Linux aarch64 build"""
+    _, _, np, cv2 = libs()
+    if sys.platform == "darwin":
+        a, out = np.ascontiguousarray(a), np.empty((h, w, 3), np.float32)
+        threads = max(1, int(os.environ.get("STBL_IMG_THREADS") or 2))  # as vision_np's loops
+        if _area()(a.ctypes.data, a.shape[1], a.shape[0], out.ctypes.data, w, h, threads) == 0:
+            return out  # else whole factors: OpenCV's bits are the same everywhere
+    return cv2.resize(a, (w, h), interpolation=cv2.INTER_AREA)
+
+
 def pixels_f32(im, cfg):
     """an RGB Pillow image -> (float32 [3][H][W], (h_tok, w_tok)): ImageEncoder's transform_image as it computes it"""
-    _, _, np, cv2 = libs()
+    np = libs()[2]
     w, h = im.size
     g = grid_of(h, w, cfg)
     a = np.array(to_rgb(im), dtype=np.float32)
-    a = cv2.resize(a, (g[1] * cfg.cell, g[0] * cfg.cell), interpolation=cv2.INTER_AREA)
+    a = resize(a, g[1] * cfg.cell, g[0] * cfg.cell)
     # mistral_common normalize: np.divide by float32 255 in float32, then -= mean, /= std as float32 arrays
     a = np.divide(a, np.float32(255.0), dtype=np.float32)
     a -= np.asarray(MEAN, dtype=np.float32)
