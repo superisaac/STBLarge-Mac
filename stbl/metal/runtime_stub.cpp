@@ -28,6 +28,7 @@ static const char *stub_str(cudaError_t e) {
     case cudaSuccess:              return "cudaSuccess";
     case cudaErrorInvalidValue:    return "cudaErrorInvalidValue";
     case cudaErrorMemoryAllocation:return "cudaErrorMemoryAllocation";
+    case cudaErrorInitializationError: return "cudaErrorInitializationError";
     case cudaErrorNotSupported:    return "cudaErrorNotSupported";
     case cudaErrorNotReady:        return "cudaErrorNotReady";
     case cudaErrorInvalidResourceHandle: return "cudaErrorInvalidResourceHandle";
@@ -37,6 +38,15 @@ static const char *stub_str(cudaError_t e) {
 }
 
 static cudaError_t g_last = cudaSuccess;
+
+// False when the GPU or the kernels are not there; cudaGetErrorString(cudaErrorInitializationError) then says why.
+static char g_init_why[640];
+static bool started() {
+    char err[512] = {};
+    if (mtl_init(err, sizeof err) == 0) return true;
+    snprintf(g_init_why, sizeof g_init_why, "cudaErrorInitializationError: Metal: %s", err);
+    return false;
+}
 
 static cudaError_t not_supported(const char *fn) {
     fprintf(stderr, "stbl: Metal stub: %s is not yet implemented (Phase 2)\n", fn);
@@ -57,7 +67,9 @@ __attribute__((constructor)) static void metal_defaults() {
 
 extern "C" {
 
-const char *cudaGetErrorString(cudaError_t e) { return stub_str(e); }
+const char *cudaGetErrorString(cudaError_t e) {
+    return e == cudaErrorInitializationError && g_init_why[0] ? g_init_why : stub_str(e);
+}
 const char *cudaGetErrorName(cudaError_t e)   { return stub_str(e); }
 cudaError_t cudaGetLastError()                { cudaError_t e = g_last; g_last = cudaSuccess; return e; }
 cudaError_t cudaPeekAtLastError()             { return g_last; }
@@ -67,15 +79,8 @@ cudaError_t cudaPeekAtLastError()             { return g_last; }
 cudaError_t cudaGetDeviceProperties(struct cudaDeviceProp *p, int) {
     if (!p) return cudaErrorInvalidValue;
     memset(p, 0, sizeof *p);
-    // Phase 2 step 2.4: load the Metal library and run the canary on first call.
-    char err[256] = {};
-    if (mtl_init(err, sizeof err) != 0) {
-        fprintf(stderr, "stbl: Metal not ready: %s\n", err);
-        strncpy(p->name, "Apple GPU (Metal library missing)", 255);
-        return cudaSuccess;  // non-fatal: the engine logs the name; GPU work will fail later
-    }
+    if (!started()) return cudaErrorInitializationError;
     strncpy(p->name, mtl_device_name(), 255);
-    p->totalGlobalMem = 0;
     return cudaSuccess;
 }
 
@@ -88,6 +93,7 @@ cudaError_t cudaDeviceGetAttribute(int *, enum cudaDeviceAttr, int) { return not
 cudaError_t cudaDeviceSynchronize() { return not_supported("cudaDeviceSynchronize"); }
 
 cudaError_t cudaDeviceGetStreamPriorityRange(int *lo, int *hi) {
+    if (!started()) return cudaErrorInitializationError;  // the engine's first call: a load without the GPU stops here
     // Return a valid but flat priority range so the engine's stream creation succeeds.
     if (lo) *lo = 0;
     if (hi) *hi = 0;

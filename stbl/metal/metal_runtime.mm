@@ -1,120 +1,116 @@
-// Metal device initialization, metallib loading and canary kernel (Phase 2 step 2.4).
-// Compiled as Objective-C++ (Clang with ARC); linked into libstbl-metal.dylib.
-//
-// At dylib load time (__attribute__((constructor))), this module:
-//   1. Creates the system default MTLDevice.
-//   2. Finds libstbl.metallib next to this dylib (via dladdr) and loads it.
-//   3. Runs stbl_metal_canary (metal/canary.metal) to confirm fp contract(off).
-//
-// All results are reported via fprintf(stderr) during init; callers can check
-// mtl_canary_ok() / mtl_device() / mtl_library() without re-triggering the work.
+// The GPU, the kernel library and its canary (metal/metal_runtime.h).
 #import <Metal/Metal.h>
 #include <dlfcn.h>
 #include <stdio.h>
 #include <string.h>
-#include "metal_runtime.h"
 
-static id<MTLDevice>  g_device  = nil;
-static id<MTLLibrary> g_library = nil;
-static int g_canary = -1;              // -1 not run, 0 wrong, 1 ok
-static char g_device_name[256] = "?";
-static int g_ok = -1;                  // -1 not tried, 0 error, 1 ok
+#include <mutex>
+#include <string>
 
-// Find libstbl.metallib in the same directory as this dylib.
-static NSURL *metallib_url(void) {
-    Dl_info dli;
-    if (!dladdr((void *)&metallib_url, &dli) || !dli.dli_fname) return nil;
-    NSString *dir = [[NSString stringWithUTF8String:dli.dli_fname]
-                     stringByDeletingLastPathComponent];
-    return [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"libstbl.metallib"]];
+#include "metal/metal_runtime.h"
+
+namespace {
+
+id<MTLDevice> g_device;
+id<MTLLibrary> g_library;
+std::string g_name = "?", g_why;  // the GPU's name; why mtl_init failed
+bool g_ok = false;
+
+std::string text(NSError *e) { return e ? std::string(e.localizedDescription.UTF8String) : std::string("no reason given"); }
+
+id<MTLLibrary> load(id<MTLDevice> dev, NSString *path, std::string &why) {
+    NSError *e = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:path] error:&e];
+    if (!lib) why = std::string(path.UTF8String) + ": " + text(e);
+    return lib;
 }
 
-static int run_canary(char *err, int errlen) {
-    id<MTLFunction> fn = [g_library newFunctionWithName:@"stbl_metal_canary"];
-    if (!fn) {
-        snprintf(err, errlen, "stbl_metal_canary not found in libstbl.metallib");
-        return -1;
-    }
-    NSError *psoErr = nil;
-    id<MTLComputePipelineState> pso =
-        [g_device newComputePipelineStateWithFunction:fn error:&psoErr];
-    if (!pso) {
-        snprintf(err, errlen, "canary pipeline: %s",
-                 psoErr ? [[psoErr localizedDescription] UTF8String] : "unknown");
-        return -1;
-    }
-    id<MTLCommandQueue>   q   = [g_device newCommandQueue];
-    id<MTLBuffer>         buf = [g_device newBufferWithLength:sizeof(float)
-                                                      options:MTLResourceStorageModeShared];
-    *(float *)[buf contents] = -1.0f;
-    id<MTLCommandBuffer>       cb  = [q commandBuffer];
+constexpr int kPairs = 64;
+
+// The canary kernel of lib: the bits of mtl_canary, or -1.
+int canary(id<MTLDevice> dev, id<MTLLibrary> lib, std::string &why) {
+    NSError *e = nil;
+    id<MTLFunction> f = [lib newFunctionWithName:@"stbl_metal_canary"];
+    id<MTLComputePipelineState> pso = f ? [dev newComputePipelineStateWithFunction:f error:&e] : nil;
+    if (!pso) return why = f ? "the canary kernel: " + text(e) : "no kernel stbl_metal_canary in the library", -1;
+    id<MTLBuffer> in = [dev newBufferWithLength:(5 + 2 * kPairs) * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out = [dev newBufferWithLength:(3 + 3 * kPairs) * sizeof(float) options:MTLResourceStorageModeShared];
+    if (!in || !out) return why = "no memory for the canary kernel", -1;
+    float *x = (float *)in.contents, *y = (float *)out.contents;
+    // 4097^2 = 16785409 rounds to 16785408, so the unfused sum is 0 and the fused one 1; 2^25 + 1 rounds to 2^25
+    const float abc[5] = {4097.f, 4097.f, -16785408.f, 33554432.f, 1.f};
+    memcpy(x, abc, sizeof abc);
+    for (int i = 0; i < kPairs; i++) x[5 + 2 * i] = -3.f + 0.09371f * (float)i, x[6 + 2 * i] = 0.7f + 0.1313f * (float)i;
+    for (int i = 0; i < 3 + 3 * kPairs; i++) y[i] = -1.f;
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:pso];
-    [enc setBuffer:buf offset:0 atIndex:0];
-    [enc dispatchThreads:MTLSizeMake(1, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [enc setBuffer:in offset:0 atIndex:0];
+    [enc setBuffer:out offset:0 atIndex:1];
+    [enc setBytes:&kPairs length:sizeof kPairs atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
-    float v = *(float *)[buf contents];
-    g_canary = (v == 0.0f) ? 1 : 0;
-    if (!g_canary)
-        fprintf(stderr, "stbl: Metal canary FAILED: fp contract(off) not in effect "
-                "(got %.8g, want 0.0 — recheck Makefile flags or metal/canary.metal)\n", (double)v);
-    return 0;
+    if (cb.status != MTLCommandBufferStatusCompleted) return why = "the canary kernel: " + text(cb.error), -1;
+    int bad = (y[0] != 0.f ? 1 : 0) | (y[1] != 0.f ? 2 : 0) | (y[2] != 0.f ? 4 : 0);
+    for (int i = 0; i < kPairs; i++) {
+        volatile float q = x[5 + 2 * i] / x[6 + 2 * i];
+        if (y[3 + 3 * i] != q) bad |= 8;
+        if (y[4 + 3 * i] != y[5 + 3 * i]) bad |= 16;
+    }
+    return bad;
 }
 
-static int do_init(char *err, int errlen) {
+bool start() {
     g_device = MTLCreateSystemDefaultDevice();
-    if (!g_device) {
-        snprintf(err, errlen, "MTLCreateSystemDefaultDevice: no Metal device");
-        return -1;
-    }
-    snprintf(g_device_name, sizeof g_device_name, "%s", [[g_device name] UTF8String]);
-
-    NSURL *url = metallib_url();
-    if (!url) {
-        snprintf(err, errlen, "dladdr failed: cannot find this dylib's path");
-        return -1;
-    }
-    NSError *lderr = nil;
-    g_library = [g_device newLibraryWithURL:url error:&lderr];
-    if (!g_library) {
-        snprintf(err, errlen, "Metal library not found at %s: %s",
-                 [[url path] UTF8String],
-                 lderr ? [[lderr localizedDescription] UTF8String] : "unknown");
-        return -1;
-    }
-    char cerr[256] = {};
-    if (run_canary(cerr, sizeof cerr) != 0) {
-        snprintf(err, errlen, "canary: %s", cerr);
-        return -1;
-    }
-    return 0;
+    if (!g_device) return g_why = "no Metal GPU", false;
+    Dl_info self;
+    if (!dladdr((const void *)&mtl_init, &self) || !self.dli_fname) return g_why = "the library's own path is unknown", false;
+    NSString *dir = [[NSString stringWithUTF8String:self.dli_fname] stringByDeletingLastPathComponent];
+    g_library = load(g_device, [dir stringByAppendingPathComponent:@"libstbl.metallib"], g_why);
+    if (!g_library) return g_why = "the kernels did not load (make -C stbl builds them): " + g_why, false;
+    const int bad = canary(g_device, g_library, g_why);
+    if (bad > 0)
+        g_why = "the kernels were built with other floating-point flags than stbl/Makefile's (canary " + std::to_string(bad) + "): make -C stbl clean, then make -C stbl";
+    if (bad) return g_library = nil, false;
+    g_name = g_device.name.UTF8String;
+    return true;
 }
 
-// Runs once at dylib load time; later callers use mtl_init() which returns cached status.
-__attribute__((constructor))
-static void metal_auto_init(void) {
-    char err[512] = {};
-    g_ok = (do_init(err, sizeof err) == 0) ? 1 : 0;
-    if (!g_ok && err[0])
-        fprintf(stderr, "stbl: Metal init: %s\n", err);
+bool ready() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        @autoreleasepool {
+            g_ok = start();
+        }
+    });
+    return g_ok;
 }
+
+int say(char *err, int errlen, const std::string &why) {
+    if (err && errlen > 0) snprintf(err, (size_t)errlen, "%s", why.c_str());
+    return -1;
+}
+
+}  // namespace
 
 extern "C" {
 
-int mtl_init(char *errbuf, int errlen) {
-    if (g_ok < 0) {
-        // constructor should have run; call directly as a fallback
-        g_ok = (do_init(errbuf, errlen) == 0) ? 1 : 0;
-    }
-    return g_ok ? 0 : -1;
-}
+int mtl_init(char *err, int errlen) { return ready() ? 0 : say(err, errlen, g_why); }
+const void *mtl_device(void) { return ready() ? (__bridge const void *)g_device : nullptr; }
+const void *mtl_library(void) { return ready() ? (__bridge const void *)g_library : nullptr; }
+const char *mtl_device_name(void) { return ready() ? g_name.c_str() : "?"; }
 
-const void *mtl_device(void)      { return (__bridge const void *)g_device; }
-const void *mtl_library(void)     { return (__bridge const void *)g_library; }
-int         mtl_canary_ok(void)   { return g_canary; }
-const char *mtl_device_name(void) { return g_device_name; }
+int mtl_canary(const char *metallib, char *err, int errlen) {
+    @autoreleasepool {
+        std::string why;
+        id<MTLDevice> dev = metallib ? MTLCreateSystemDefaultDevice() : ready() ? g_device : nil;
+        id<MTLLibrary> lib = !dev ? nil : metallib ? load(dev, [NSString stringWithUTF8String:metallib], why) : g_library;
+        if (!lib) return say(err, errlen, why.empty() ? g_why.empty() ? "no Metal GPU" : g_why : why);
+        const int bad = canary(dev, lib, why);
+        return bad < 0 ? say(err, errlen, why) : bad;
+    }
+}
 
 }  // extern "C"

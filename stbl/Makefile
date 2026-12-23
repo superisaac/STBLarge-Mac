@@ -161,9 +161,11 @@ $(MTL_OUT)/stubs.cpp: metal/gen_stubs.sh $(MTL_OBJS)
 $(MTL_OUT)/stubs.o: $(MTL_OUT)/stubs.cpp metal/launch.h
 	$(CXX) $(MTL_CXXFLAGS) -c $< -o $@
 
-# the kernels: compiled ahead of time with fp contraction and fast math off (section 5.3)
+# the kernels, compiled ahead of time. -fno-fast-math selects the precise functions and the safe math mode, which still fuses a
+# multiply and an add of one statement; -ffp-contract=off stops that (Metal Shading Language Specification, section 1.6.3).
+# metal/canary.metal checks both when the library loads
 MTL_METAL = $(sort $(wildcard metal/*.metal))
-MTL_FLAGS = -std=metal3.1 -O2 -fno-fast-math
+MTL_FLAGS = -std=metal3.1 -O2 -fno-fast-math -ffp-contract=off
 $(MTL_OUT)/%.air: %.metal Makefile
 	@mkdir -p $(dir $@)
 	xcrun -sdk macosx metal $(MTL_FLAGS) -c $< -o $@
