@@ -35,8 +35,7 @@ struct MtlKernel {
 
 template <class T>
 constexpr MtlType mtl_type() {
-    if constexpr (std::is_void_v<T> || std::is_same_v<T, double>) return {0, 0};  // (behind a pointer; Metal has no double)
-    else if constexpr (std::is_pointer_v<T>) return {'p', sizeof(T)};
+    if constexpr (std::is_pointer_v<T>) return {'p', sizeof(T)};
     else if constexpr (std::is_same_v<T, bool>) return {'b', sizeof(T)};
     else if constexpr (std::is_same_v<T, float>) return {'f', sizeof(T)};
     else if constexpr (std::is_same_v<T, __nv_bfloat16>) return {'x', 2};
@@ -45,6 +44,15 @@ constexpr MtlType mtl_type() {
         static_assert(std::is_class_v<T> && std::is_trivially_copyable_v<T>, "a Metal kernel takes no argument of this type");
         return {'s', sizeof(T)};
     }
+}
+
+// What an argument that is a pointer leads to. Metal has no double and no pointer to pointers: the first is not compared, and the
+// kernel's form of the second leads to a struct that holds a pointer.
+template <class T, class To = std::remove_cv_t<std::remove_pointer_t<T>>>
+constexpr MtlType mtl_pointee() {
+    if constexpr (!std::is_pointer_v<T> || std::is_void_v<To> || std::is_same_v<To, double>) return {0, 0};
+    else if constexpr (std::is_pointer_v<To>) return {'s', sizeof(To)};
+    else return mtl_type<To>();
 }
 
 // The arguments of types A... as the members of a struct
@@ -56,7 +64,7 @@ struct MtlArgs {
         static_assert(!(std::is_same_v<A, double> || ...), "Metal has no double");
         size_t i = 0, align = 1;
         ((bytes = (bytes + alignof(A) - 1) / alignof(A) * alignof(A), arg[i].at = (unsigned)bytes, arg[i].type = mtl_type<A>(),
-          arg[i++].to = mtl_type<std::remove_cv_t<std::remove_pointer_t<A>>>(), bytes += sizeof(A), align = alignof(A) > align ? alignof(A) : align),
+          arg[i++].to = mtl_pointee<A>(), bytes += sizeof(A), align = alignof(A) > align ? alignof(A) : align),
          ...);
         bytes = (bytes + align - 1) / align * align;
     }

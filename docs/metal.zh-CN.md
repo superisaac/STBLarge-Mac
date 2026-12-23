@@ -9,7 +9,7 @@ STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Met
 |---|---|---|---|
 | 0 | 用测量把待决的问题定下来 | M | 0.1 已有答案，只差“缓存大于这台 Mac 的工作集”这一种情形；0.2 和 0.3 已有答案；0.10 有了部分答案；其他预研还没做 |
 | 1 | 不带 GPU 的 Mac 主机端：构建、`doctor`、读盘模块、内存估算 | M | 步骤 1.1 到 1.7 已完成。退出标准 E1 还差 `scripts/cmp_build.sh`，它要有 CUDA 工具链 |
-| 2 | Metal 上的 CUDA runtime（shim） | M | 2.1、2.2、2.4 和 2.5 已完成 |
+| 2 | Metal 上的 CUDA runtime（shim） | M | 已完成 |
 | 3 | NemoChonk 的解码与预填，结果正确 | L | 未开始 |
 | 4 | Mac 上的 `run` 与 `serve` | M | 未开始 |
 | 5 | 速度 | L | 未开始 |
@@ -314,11 +314,11 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 1. shim 的核心，全都按第 5.3 节所说，分成互不等待的两部分。(a) 内存：分配、CPU 指针与 GPU 地址之间的对应表、锁页主机内存、`cudaMemcpy` 和 `cudaMemset`。它遵循阶段 0 第 1 项得出的指针模型。**已完成：** `metal/mem_runtime.mm`，包括 `cuMemAlloc` 和 `cuMemFree`；拷贝或填充的设备一侧如果不在同一次分配之内，会以错误拒绝。(b) stream、event、错误（带 `CK()` 打印的名字）和引擎做的设备查询。它遵循阶段 0 第 2 项得出的 event 规则。**已完成：** `metal/stream.mm` 和 `metal/cuda_shim.cpp`。`metal/test_streams.cpp` 运行由启动、拷贝、填充、record 和同步随机组成的程序，先在一个 stream 上，再在六个 stream 上同时跑，每个都与 CPU 上的同一个程序对照；6,000 次启动，每次都读上一次的输出；两个 stream 轮流工作，各自等对方的 event；event 的时间；以及各种拒绝。故意在代码里放进 12 个错误，它能发现 11 个；第 12 个去掉的是一个等待，这里没有测试能证明它是必需的。没有见过 GPU 真正失败，因为错误的地址不会让它失败，所以测试是请 shim 装作失败一次。
 2. launch 辅助函数：找到 pipeline、转换指针、设置参数并 dispatch。它需要第 4 项的库。**已完成：** `metal/launch.h` 和 `metal/launch.cpp`。启动如果与核函数或 GPU 不符，会抛出错误，写明核函数的名字、启动的形状和原因：参数类型不同、指针指向核函数访问不到的内存、一个 threadgroup 的线程太多、threadgroup 内存太大。两个参数的启动占 0.1 µs 的 CPU 时间。`metal/test_launch.cpp` 检查了这一切，故意放进代码的 13 个错误它都能发现。在此之前它还发现了一个并非故意的：对指针数组，Metal 的反射给出的步长是 0。
-3. 在现有入口旁边加几个新的 C 入口，供测试用：分配、拷进、拷出。`stbl/test_kernels.py` 用的是 torch 的 CUDA 张量，所以 Mac 上的测试用 numpy 和 `ctypes`。
+3. **已完成。** Mac 上写测试用的 `metal/harness.py`。`stbl/test_kernels.py` 用的是 torch 的 CUDA 张量，Mac 上的测试用 numpy 和 `ctypes`。库不需要为它们增加 C 入口，因为 shim 的 `cuda*` 函数是 C 链接。测试按头文件声明的参数类型调用 `kernels.h` 的入口，把 GPU 的内存当作数组来看，并有 BF16、E4M3、E8M0 和 E2M1 的转换。`metal/test_shim.py` 测试这些，以及上面三个程序没有调用的 shim 函数。
 4. **已完成。** Metal 库：离线构建 `.metal` 文件，引擎载入时读入这个库，以及第 7 节的 canary 核函数。编译参数是 `-fno-fast-math -ffp-contract=off`：只用前一个时，同一条语句里的乘和加仍会融合（Metal Shading Language Specification 第 1.6.3 节）。`metal/test_canary.py` 用 Makefile 的参数和不带参数各构建一次 canary；canary 不对的库，引擎会拒绝。
 5. **已完成。** 第 5.4 节的预算：shim 对占用的字节计数，一次会超出预算的分配，会带着点明该改哪些选项的信息失败。`stbl/test_metal_budget.py` 把分配撑过一个很小的预算。
 
-*退出标准：* 对每个 shim 函数各有一个对照 CPU 的测试。一个用两个 stream 和 event 把工作跨 stream 排好顺序的测试。指针表核函数。每条错误路径都打印出失败的是什么。canary 核函数在带构建参数时给出不融合的 IEEE 运算的结果，不带时给出另一个结果。
+*退出标准：* 对每个 shim 函数各有一个对照 CPU 的测试（`metal/test_shim.py` 会检查 52 个函数每个都有测试调用）。一个用两个 stream 和 event 把工作跨 stream 排好顺序的测试（`metal/test_streams.cpp`）。指针表核函数（`metal/test_launch.cpp`：5,000 块 buffer）。每条错误路径都打印出失败的是什么。canary 核函数在带构建参数时给出不融合的 IEEE 运算的结果，不带时给出另一个结果（`metal/test_canary.py`）。这些在测过的这台 Mac 上全部通过。
 
 ### 阶段 3：NemoChonk 的解码与预填，结果正确（L）
 
@@ -662,7 +662,7 @@ stbl/metal/
   launch.h, launch.cpp   Metal 核函数的 launch()，以及对参数的检查
   gen_stubs.sh           为每个还没有 Metal 版本的入口生成一个会抛出错误的函数
   canary.metal           检查编译参数的核函数
-  test_*.py, test_*.cpp  测试；test_programs.py 构建并运行其中的 C++ 程序
+  test_*.py, test_*.cpp  测试；test_programs.py 构建并运行其中的 C++ 程序，harness.py 供核函数的测试使用
 stbl/Makefile            一个 Darwin 分支；Linux 的规则不动
 stbl/backends.py         后端表：CUDA、Metal
 stbl/doctor.py, serve.py macOS 分支

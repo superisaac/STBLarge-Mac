@@ -123,6 +123,25 @@ void test_shapes() {
     say("grids and blocks of 1 to 3 dimensions, with threadgroup memory up to the GPU's 32 KiB", bad.empty(), bad.empty() ? std::to_string(shapes) + " shapes" : bad);
 }
 
+// A table of pointers in device memory, as the engine keeps them: to as many buffers, each its own allocation
+void test_table() {
+    const uint32_t n = 5000;
+    std::vector<uint32_t *> p(n), own(n);
+    for (uint32_t i = 0; i < n; i++) {
+        if (i % 7) CK(cudaMalloc(&own[i], 8)), p[i] = own[i];
+        else CK(cudaMallocHost(&own[i], 8)), CK(cudaHostGetDevicePointer((void **)&p[i], own[i], 0));
+        ((uint32_t *)mtl_gpu_to_cpu((uint64_t)p[i]))[0] = i * 11;
+    }
+    uint32_t **table = dev(p), *out = dev(std::vector<uint32_t>(n));
+    launch(MtlKernel{"test_table"}, (n + 255) / 256, 256, 0, g_st, table, out, n);
+    const std::vector<uint32_t> v = get(out, n);
+    uint32_t right = 0;
+    for (uint32_t i = 0; i < n; i++) right += v[i] == i * 12 && ((uint32_t *)mtl_gpu_to_cpu((uint64_t)p[i]))[1] == i * 33;
+    say("a kernel follows a table of pointers to 5000 buffers", right == n, std::to_string(right) + " right");
+    for (uint32_t i = 0; i < n; i++) CK(i % 7 ? cudaFree(own[i]) : cudaFreeHost(own[i]));
+    CK(cudaFree(table)), CK(cudaFree(out));
+}
+
 template <class F>
 void refused(const std::string &what, const std::vector<std::string> &words, F f) {
     std::string text = "no error";
@@ -153,6 +172,8 @@ void test_refusals() {
     refused("an int for a uint", {"argument 2: the launch passes int32, the kernel takes uint32"}, [&] { launch(k_add, 1, 1, 0, g_st, d, 5); });
     refused("a float for a uint", {"argument 2: the launch passes float, the kernel takes uint32"}, [&] { launch(k_add, 1, 1, 0, g_st, d, 5.f); });
     refused("a pointer to another type", {"argument 1: the launch passes a pointer to float, the kernel takes a pointer to uint32"}, [&] { launch(k_add, 1, 1, 0, g_st, (float *)d, 5u); });
+    refused("a pointer to values for one to pointers", {"argument 1: the launch passes a pointer to uint32, the kernel takes a pointer to a struct of 8 bytes"},
+            [&] { launch(MtlKernel{"test_table"}, 1, 1, 0, g_st, d, d, 1u); });
     refused("a value for a pointer", {"argument 1: the launch passes uint64, the kernel takes a pointer to uint32"}, [&] { launch(k_add, 1, 1, 0, g_st, (size_t)d, 5u); });
     refused("a kernel with two buffers", {"test_two_buffers", "something else than one struct"}, [&] { launch(MtlKernel{"test_two_buffers"}, 1, 1, 0, g_st, d, 5u); });
     refused("a kernel without a struct", {"test_no_struct", "something else than one struct"}, [&] { launch(MtlKernel{"test_no_struct"}, 1, 1, 0, g_st, d); });
@@ -190,6 +211,7 @@ int main(int, char **argv) {
         CK(cudaStreamCreateWithFlags(&g_st, cudaStreamNonBlocking));
         test_arguments();
         test_shapes();
+        test_table();
         test_refusals();
         time_launches();
     } catch (const std::exception &e) {

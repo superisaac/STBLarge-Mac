@@ -9,7 +9,7 @@ STBLarge runs on Linux with an NVIDIA GPU. This is the plan to run it on Apple-s
 |---|---|---|---|
 | 0 | Settle the open questions with measurements | M | 0.1 is answered but for a cache larger than this Mac's working set, 0.2 and 0.3 are answered, 0.10 in part; the other spikes are open |
 | 1 | The host side on a Mac, without a GPU: build, `doctor`, the reader, memory sizing | M | Steps 1.1 to 1.7 are done. E1, the exit, waits for `scripts/cmp_build.sh`, which needs the CUDA toolchain |
-| 2 | The CUDA runtime on Metal (the shim) | M | 2.1, 2.2, 2.4 and 2.5 are done |
+| 2 | The CUDA runtime on Metal (the shim) | M | Done |
 | 3 | NemoChonk decode and prefill, correct | L | Not started |
 | 4 | `run` and `serve` on a Mac | M | Not started |
 | 5 | Speed | L | Not started |
@@ -314,11 +314,11 @@ The tests that are programs (`metal/test_*.cpp`) are built and run by `python3 s
 
 1. The core of the shim, all as section 5.3 says, in two parts that do not wait for each other. (a) Memory: allocation, the table between CPU pointers and GPU addresses, pinned host memory, `cudaMemcpy` and `cudaMemset`. It follows the pointer model that Phase 0 item 1 ends with. **Done:** `metal/mem_runtime.mm`, with `cuMemAlloc` and `cuMemFree`; a copy or a fill whose device side is not in one allocation is refused with an error. (b) Streams, events, errors (with the names that `CK()` prints) and the device queries the engine makes. It follows the event rule that Phase 0 item 2 ends with. **Done:** `metal/stream.mm` and `metal/cuda_shim.cpp`. `metal/test_streams.cpp` runs random programs of launches, copies, fills, records and synchronizations, on one stream and on six at once, each beside the same program on the CPU; 6,000 launches that each read the last one's output; two streams that take turns behind each other's events; the times of events; and the refusals. Of 12 faults put into the code on purpose it finds 11; the twelfth takes out a wait that no test here could show to be needed. No real failure of the GPU has been seen, for a wrong address gives none, so the test asks the shim for one.
 2. The launch helper: it finds the pipeline, translates pointers, sets arguments and dispatches. It needs the library of item 4. **Done:** `metal/launch.h` and `metal/launch.cpp`. A launch that does not fit its kernel or the GPU throws an error with the kernel's name, its shape and the reason: another type of argument, a pointer to memory that no kernel reaches, too many threads in a threadgroup, too much threadgroup memory. A launch of two arguments takes 0.1 µs of the CPU. `metal/test_launch.cpp` checks all of it, and finds each of 13 faults put into the code on purpose. One that it found before was no planned one: for an array of pointers, Metal's reflection gives a stride of 0.
-3. A few new C entry points beside the existing ones, for tests: allocate, copy in and out. `stbl/test_kernels.py` uses CUDA tensors from torch, so the Mac tests use numpy and `ctypes`.
+3. **Done.** What the Mac tests are written with, `metal/harness.py`. `stbl/test_kernels.py` uses CUDA tensors from torch; the Mac tests use numpy and `ctypes`. The library needs no new C entry points for them, because the shim's `cuda*` functions have C linkage. A test calls the entry points of `kernels.h` with the argument types that the headers declare, sees the GPU's memory as an array, and has the conversions of BF16, E4M3, E8M0 and E2M1. `metal/test_shim.py` tests these, and the shim's functions that the three programs above do not call.
 4. **Done.** The Metal library: the offline build of the `.metal` files, the library read when the engine loads, and the canary kernel of section 7. The flags are `-fno-fast-math -ffp-contract=off`: the first alone still fuses a multiply and an add of one statement (Metal Shading Language Specification, section 1.6.3). `metal/test_canary.py` builds the canary with the Makefile's flags and without them, and the engine refuses a library whose canary fails.
 5. **Done.** The budget of section 5.4: the shim counts the bytes it holds, and an allocation that would pass the budget fails with a message that names the options to change. `stbl/test_metal_budget.py` allocates past a small budget.
 
-*Exit:* a test of every shim function against the CPU. A test with two streams and events that orders work across them. The pointer-table kernel. Every error path prints the name of what failed. The canary kernel gives the result of unfused IEEE operations with the build flags, and another result without them.
+*Exit:* a test of every shim function against the CPU (`metal/test_shim.py` checks that each of the 52 is called by a test). A test with two streams and events that orders work across them (`metal/test_streams.cpp`). The pointer-table kernel (`metal/test_launch.cpp`: 5,000 buffers). Every error path prints the name of what failed. The canary kernel gives the result of unfused IEEE operations with the build flags, and another result without them (`metal/test_canary.py`). All of these pass on the measured Mac.
 
 ### Phase 3: NemoChonk decode and prefill, correct (L)
 
@@ -662,7 +662,7 @@ stbl/metal/
   launch.h, launch.cpp   launch() of a Metal kernel, and the check of its arguments
   gen_stubs.sh           makes a function that throws for each entry point without a Metal version
   canary.metal           the kernel that checks the compiler flags
-  test_*.py, test_*.cpp  the tests; test_programs.py builds and runs the C++ ones
+  test_*.py, test_*.cpp  the tests; test_programs.py builds and runs the C++ ones, harness.py is what the kernels' tests use
 stbl/Makefile            one branch for Darwin; the rules for Linux are not touched
 stbl/backends.py         the table of backends: CUDA, Metal
 stbl/doctor.py, serve.py the macOS branches

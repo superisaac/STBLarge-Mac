@@ -1,0 +1,213 @@
+"""What the tests of the Metal kernels are written with, in numpy: the library's C functions with the argument types of its headers,
+memory of the GPU as arrays, and the number formats that numpy has no type for. Memory and streams are the engine's own calls (the
+cuda* functions of metal/shim, which have C linkage), so the library needs no entry points for tests.
+
+    from harness import *
+    x, y = dev(values), dev((4, 256), np.float32)       # .np is the memory itself: the CPU and the GPU share it
+    lib.stbl_ml5_add(y, x, x.at(1), 256, None)          # (None: stream 0)
+    sync()
+    same("a sum", y.np[0], want)
+    done()
+"""
+import ctypes
+import glob
+import os
+import re
+import sys
+
+import numpy as np
+
+STBL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_dll = ctypes.CDLL(os.path.join(STBL, "libstbl-metal.dylib"))
+
+# ---- the functions ----
+
+_TYPES = {"void": None, "int": ctypes.c_int, "unsigned": ctypes.c_uint, "float": ctypes.c_float, "double": ctypes.c_double, "long": ctypes.c_long,
+          "size_t": ctypes.c_size_t, "int64_t": ctypes.c_int64, "uint64_t": ctypes.c_uint64, "uint32_t": ctypes.c_uint32,
+          "unsigned long long": ctypes.c_ulonglong}
+
+
+def struct(name, fields):
+    """Declares a struct of the headers, so that functions can take it, by value or by reference."""
+    _TYPES[name] = type(name, (ctypes.Structure,), {"_fields_": fields})
+    return _TYPES[name]
+
+
+def _type(text, name):
+    t = re.sub(r"\b(const|enum|struct)\b", " ", text)
+    base = " ".join(re.sub(r"[*&]", " ", t).split())
+    if "*" in t:
+        return ctypes.c_char_p if base == "char" else ctypes.c_void_p
+    if text.lstrip().startswith("enum "):
+        return ctypes.c_int
+    if base not in _TYPES:
+        raise TypeError(f"{name}: declare the type {base} first (harness.struct)")
+    return ctypes.POINTER(_TYPES[base]) if "&" in t else _TYPES[base]
+
+
+def _prototypes():
+    out = {}
+    for path in sorted(sum((glob.glob(os.path.join(STBL, d, "*.h")) for d in (".", "core", "models/*", "metal", "metal/shim")), [])):
+        text = re.sub(r"//[^\n]*|/\*.*?\*/", " ", open(path, encoding="utf-8").read(), flags=re.S)
+        _TYPES.update({t: ctypes.c_int for t in re.findall(r"typedef enum \w*\s*\{[^}]*\}\s*(\w+)\s*;", text)})
+        _TYPES.update({t: ctypes.c_void_p for t in re.findall(r"typedef struct \w+\s*\*\s*(\w+)\s*;", text)})
+        _TYPES.update({t: _TYPES[b] for b, t in re.findall(r"typedef ([\w ]+?) (\w+)\s*;", text) if b in _TYPES})
+        for ret, name, args in re.findall(r"\b((?:const\s+|unsigned\s+(?:long\s+long\s+)?)?\w*\s*\**)\s*\b((?:stbl_|cuda[A-Z]|cu[A-Z]|mtl_)\w*)\s*\(([^()]*)\)\s*;", text):
+            args = [re.sub(r"=.*|\[\w*\]", lambda m: "*" if m[0][0] == "[" else "", " ".join(a.split())) for a in args.split(",")]
+            out.setdefault(name, (ret, [a for a in args if a and a != "void"]))
+    return out
+
+
+class _Library:
+    """The C functions by name, each with the argument types that its header declares: numbers and pointers cannot be mixed up."""
+
+    def __init__(self):
+        self._declared = _prototypes()
+
+    def __getattr__(self, name):
+        if name not in self._declared:
+            raise AttributeError(f"no header declares {name}")
+        ret, args = self._declared[name]
+        f = getattr(_dll, name)
+        f.restype = _type(ret, name)
+        f.argtypes = [_type(re.sub(r"\b\w+(\**)$", r"\1", a) if re.search(r"[\s*&]\w+\**$", a) else a, name) for a in args]
+        setattr(self, name, f)
+        return f
+
+
+lib = _Library()
+
+
+def ck(e):
+    if e:
+        raise RuntimeError(lib.cudaGetErrorString(e).decode())
+
+
+def sync():
+    """Waits for the GPU: what the kernels wrote is in the arrays then."""
+    ck(lib.cudaDeviceSynchronize())
+
+
+# ---- memory ----
+
+
+class Mem:
+    """Device memory (or pinned memory), as an array of the CPU (np) and as an argument of the library's functions."""
+
+    def __init__(self, shape, dtype, pinned=False):
+        dtype = np.dtype(dtype)
+        n, p = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize, ctypes.c_void_p()
+        ck((lib.cudaMallocHost if pinned else lib.cudaMalloc)(ctypes.byref(p), max(n, 1)))
+        self.ptr, self.pinned = p.value, pinned
+        cpu = self.ptr if pinned else lib.mtl_gpu_to_cpu(self.ptr)
+        self.np = np.frombuffer((ctypes.c_char * n).from_address(cpu), dtype).reshape(shape)
+
+    def at(self, *index):
+        """The address of an element, or of a row when fewer indices are given."""
+        return self.ptr + sum(i * s for i, s in zip(index, self.np.strides))
+
+    @property
+    def _as_parameter_(self):
+        return ctypes.c_void_p(self.ptr)
+
+    def free(self):  # (not when the object goes: a view of np may live on)
+        self.np = None
+        ck((lib.cudaFreeHost if self.pinned else lib.cudaFree)(self.ptr))
+
+
+def dev(a, dtype=None, pinned=False):
+    """Device memory with the values of an array; dev(shape, dtype): zeros."""
+    if isinstance(a, tuple) or np.isscalar(a):
+        m = Mem(a, dtype or np.float32, pinned)
+        m.np[...] = 0
+    else:
+        a = np.asarray(a, dtype)
+        m = Mem(a.shape, a.dtype, pinned)
+        m.np[...] = a
+    return m
+
+
+# ---- number formats ----
+
+
+def bf16(x):
+    """The codes (uint16) of the BF16 values nearest to float32 x, ties to even."""
+    x = np.asarray(x, np.float32)
+    u = x.view(np.uint32)
+    return np.where(np.isnan(x), 0x7FC0, (u + 0x7FFF + (u >> 16 & 1)) >> 16).astype(np.uint16)
+
+
+def f32(c):
+    """The values (float32) of BF16 codes."""
+    return (np.asarray(c, np.uint16).astype(np.uint32) << 16).view(np.float32)
+
+
+def bf16r(x):
+    """float32 x rounded to BF16."""
+    return f32(bf16(x))
+
+
+def _e4m3_table():
+    c = np.arange(256)
+    e, m = c >> 3 & 15, c & 7
+    v = np.where(e == 0, m * 2.0**-9, (8 + m) * 2.0 ** (e - 10.0))
+    v[e * 8 + m == 127] = np.nan
+    return np.where(c < 128, v, -v).astype(np.float32)
+
+
+E4M3 = _e4m3_table()  # the values of the E4M3 codes
+FP4 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6], np.float32)  # and of the E2M1 codes
+
+
+def e4m3(x):
+    """The codes (uint8) of the E4M3 values nearest to float32 x, ties to even, saturating at +-448; NaN: 0x7f."""
+    x = np.asarray(x, np.float32)
+    a = np.minimum(np.abs(np.where(np.isnan(x), 0, x)).astype(np.float64), 448.0)
+    e = np.where(a < 2.0**-6, -6, np.frexp(a)[1] - 1)  # the exponent of a's binade, -6 below the normal numbers
+    c = np.rint(a / 2.0 ** (e - 3)).astype(np.int64) + (e + 6) * 8
+    return np.where(np.isnan(x), 0x7F, np.minimum(c, 126) | np.signbit(x) * 0x80).astype(np.uint8)
+
+
+def e8m0(c):
+    """The values of scale bytes as the kernels take them: the exponent field of a float32."""
+    return (np.asarray(c, np.uint8).astype(np.uint32) << 23).view(np.float32)
+
+
+# ---- results ----
+
+_failed = 0
+
+
+def say(name, ok, detail=""):
+    global _failed
+    _failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}{': ' + str(detail) if detail != '' else ''}", flush=True)
+    return ok
+
+
+def same(name, got, want):
+    """Bit for bit."""
+    got, want = np.asarray(got), np.asarray(want)
+    if got.shape != want.shape or got.dtype != want.dtype:
+        return say(name, False, f"{got.dtype}{got.shape}, expected {want.dtype}{want.shape}")
+    u = f"u{got.dtype.itemsize}"
+    bad = np.ascontiguousarray(got).view(u) != np.ascontiguousarray(want).view(u)
+    n = int(bad.sum())
+    if not n:
+        return say(name, True, f"{got.size} values")
+    i = tuple(int(k[0]) for k in np.nonzero(bad))
+    return say(name, False, f"{n} of {got.size} values differ, the first at {i}: {got[i]!r}, expected {want[i]!r}")
+
+
+def near(name, got, want, tol, scale=None):
+    """Within tol times scale (by default the largest magnitude of want)."""
+    got, want = np.asarray(got, np.float64), np.asarray(want, np.float64)
+    err = np.abs(got - want)
+    worst = float(np.max(err / (np.maximum(np.max(np.abs(want)), 1e-300) if scale is None else scale))) if got.size else 0.0
+    return say(name, bool(worst <= tol), f"the largest error is {worst:.2e}, allowed {tol:.1e}")
+
+
+def done():
+    name = os.path.splitext(os.path.basename(sys.argv[0]))[0]
+    print(f"{name}: {_failed} failed")
+    sys.exit(1 if _failed else 0)

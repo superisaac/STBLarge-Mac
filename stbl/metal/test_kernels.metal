@@ -102,6 +102,22 @@ struct AddArgs {
 };
 kernel void test_add(constant AddArgs &a [[buffer(0)]], uint i [[thread_position_in_grid]]) { a.p[i] += a.v; }
 
+// Pointers that the CPU wrote into memory: the kernel follows each and writes through it. (Metal has no pointer to pointers.)
+struct Entry {
+    device uint *p;
+};
+struct TableArgs {
+    device const Entry *table;
+    device uint *out;
+    uint n;
+};
+kernel void test_table(constant TableArgs &a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if (i >= a.n) return;
+    device uint *p = a.table[i].p;
+    a.out[i] = p[0] + i;
+    p[1] = p[0] * 3;
+}
+
 // kernels that launch() cannot serve
 kernel void test_two_buffers(constant AddArgs &a [[buffer(0)]], constant uint &b [[buffer(1)]], uint i [[thread_position_in_grid]]) { a.p[i] = b; }
 kernel void test_no_struct(device uint *p [[buffer(0)]], uint i [[thread_position_in_grid]]) { p[i] = 1; }
