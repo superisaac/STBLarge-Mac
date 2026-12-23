@@ -152,7 +152,6 @@ void hy_conc_engram_read(stbl_model *m, void *const *seqs, const ConcBatch &b) {
             }
         }
     }
-#ifndef __APPLE__
     if (s.eng_ring.ur) {
         RowRing &rr = s.eng_ring;
         row_reap(rr, -1);  // the last forward's reads (its Engram layers have reaped them unless it failed)
@@ -164,7 +163,6 @@ void hy_conc_engram_read(stbl_model *m, void *const *seqs, const ConcBatch &b) {
         row_submit(rr, tail, queued);
         return;
     }
-#endif  // !__APPLE__
     s.eng_read = std::async(std::launch::async, [items] {
         std::atomic<size_t> next{0};
         std::atomic<bool> ok{true};

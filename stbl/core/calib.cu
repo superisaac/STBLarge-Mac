@@ -145,7 +145,6 @@ bool disk_sectors(dev_t dev, uint64_t &rd, uint64_t &wr) {
 // with up to 5 more passes while the passes differ by more than 10%. The drive's own counters (/proc/diskstats) tell
 // whether something else read or wrote it meanwhile: then, or when the passes stay unsteady, the value is provisional
 // (cal.provisional: used for this load, measured again at the next).
-#ifndef __APPLE__  // calib_disk: uses io_uring; on macOS cal.disk_gbps is left at its default
 void calib_disk(stbl_model *m, Calib &cal, const std::vector<uint64_t> &ckpt_seg, const std::vector<uint64_t> &ckpt_src) {
     const char *ud = getenv("STBL_URING_DEPTH");
     const int kDepth = std::max(1, std::min(ud && ud[0] ? atoi(ud) : 16, 64));
@@ -227,7 +226,6 @@ void calib_disk(stbl_model *m, Calib &cal, const std::vector<uint64_t> &ckpt_seg
     std::sort(ms.begin(), ms.end());
     cal.t0_ms = ms[ms.size() / 2];
 }
-#endif  // !__APPLE__: calib_disk
 
 // GB/s of the BF16 GEMV of [vocab][dim] at w (one position), over 5 launches after one to warm up.
 double calib_gemv(stbl_model *m, const void *w) {
@@ -298,9 +296,7 @@ void calibrate(stbl_model *m, const std::vector<uint64_t> &ckpt_seg, const std::
         cal = old, cal.from = "calib.json";
     } else if (!off) {
         const auto t0 = std::chrono::steady_clock::now();
-#ifndef __APPLE__
         if (m->direct) calib_disk(m, cal, ckpt_seg, ckpt_src);  // (without O_DIRECT descriptors the page cache would be measured: the reference)
-#endif
         const uint64_t hb = (uint64_t)m->c.vocab * m->c.dim * 2;
         // STBL_HEAD_ROWS: the head's GEMV goes to the drive (=1: no device copy); as many bytes of the expert cache stand in for it
         cal.b_dev_gbps = !stbl_hr_owns(m->head) ? calib_gemv(m, m->head)

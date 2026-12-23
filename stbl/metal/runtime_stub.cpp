@@ -17,9 +17,6 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <errno.h>
 
 // ---- error strings ----------------------------------------------------------
 
@@ -292,72 +289,5 @@ CUresult cuMemRelease(CUmemGenericAllocationHandle)  { return CUDA_ERROR_NOT_SUP
 CUresult cuMemMap(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long) { return CUDA_ERROR_NOT_SUPPORTED; }
 CUresult cuMemUnmap(CUdeviceptr, size_t)          { return CUDA_ERROR_NOT_SUPPORTED; }
 CUresult cuMemSetAccess(CUdeviceptr, size_t, const CUmemAccessDesc *, size_t) { return CUDA_ERROR_NOT_SUPPORTED; }
-
-// ---- reader test entry point (Phase 1 step 1.3; stbl/test_reader_mac.py) -------------------
-// Opens `path` with F_NOCACHE, reads `npieces` consecutive pieces of `piece_bytes` bytes each
-// starting at `start_off`, and verifies every byte against a second pread on a plain (cached) fd.
-// Returns nullptr on success, or a static error string on failure.
-const char *stbl_test_pread_nocache(const char *path, uint64_t piece_bytes, int npieces, uint64_t start_off) {
-    static char err[512];
-    const int F_NOCACHE_MAC = 48;
-    // Open with F_NOCACHE
-    int nc_fd = open(path, O_RDONLY);
-    if (nc_fd < 0) { snprintf(err, sizeof err, "open nocache: %s", strerror(errno)); return err; }
-    if (fcntl(nc_fd, F_NOCACHE_MAC, 1) != 0) {
-        snprintf(err, sizeof err, "F_NOCACHE: %s", strerror(errno));
-        close(nc_fd); return err;
-    }
-    // Open plain fd for reference
-    int ref_fd = open(path, O_RDONLY);
-    if (ref_fd < 0) { snprintf(err, sizeof err, "open ref: %s", strerror(errno)); close(nc_fd); return err; }
-
-    uint8_t *nc_buf  = (uint8_t *)malloc(piece_bytes);
-    uint8_t *ref_buf = (uint8_t *)malloc(piece_bytes);
-    if (!nc_buf || !ref_buf) {
-        free(nc_buf); free(ref_buf); close(nc_fd); close(ref_fd);
-        snprintf(err, sizeof err, "malloc %llu bytes", (unsigned long long)piece_bytes); return err;
-    }
-    const char *result = nullptr;
-    for (int i = 0; i < npieces && !result; i++) {
-        const uint64_t off = start_off + (uint64_t)i * piece_bytes;
-        // pread via F_NOCACHE fd
-        uint64_t got = 0;
-        while (got < piece_bytes) {
-            ssize_t n = pread(nc_fd, nc_buf + got, (size_t)(piece_bytes - got), (off_t)(off + got));
-            if (n <= 0) {
-                snprintf(err, sizeof err, "pread(nocache) at %llu+%llu: %s",
-                         (unsigned long long)off, (unsigned long long)got, n < 0 ? strerror(errno) : "EOF");
-                result = err; break;
-            }
-            got += (uint64_t)n;
-        }
-        if (result) break;
-        // pread via plain fd for reference
-        got = 0;
-        while (got < piece_bytes) {
-            ssize_t n = pread(ref_fd, ref_buf + got, (size_t)(piece_bytes - got), (off_t)(off + got));
-            if (n <= 0) {
-                snprintf(err, sizeof err, "pread(ref) at %llu+%llu: %s",
-                         (unsigned long long)off, (unsigned long long)got, n < 0 ? strerror(errno) : "EOF");
-                result = err; break;
-            }
-            got += (uint64_t)n;
-        }
-        if (result) break;
-        // Compare
-        if (memcmp(nc_buf, ref_buf, piece_bytes) != 0) {
-            for (size_t b = 0; b < piece_bytes; b++) {
-                if (nc_buf[b] != ref_buf[b]) {
-                    snprintf(err, sizeof err, "mismatch piece %d byte %zu (off %llu): got 0x%02x want 0x%02x",
-                             i, b, (unsigned long long)(off + b), nc_buf[b], ref_buf[b]);
-                    result = err; break;
-                }
-            }
-        }
-    }
-    free(nc_buf); free(ref_buf);
-    close(nc_fd); close(ref_fd);
-    return result;
-}
 
 }  // extern "C"

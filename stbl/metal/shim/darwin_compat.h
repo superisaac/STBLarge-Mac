@@ -1,7 +1,5 @@
-// macOS compatibility stubs for Linux-only POSIX features, force-included via -include in the Darwin
-// Makefile branch (docs/metal.md, section 5.3, Phase 1 step 1.1). The stubs below are dead code on
-// macOS (io_uring, O_DIRECT and cpu_set_t guards never fire). The Mach/sysctl headers are live:
-// core/memguard.h uses them in mg_sample() (Phase 1 step 1.4).
+// What the engine's host code takes from Linux and macOS does not have, force-included (-include) into every unit of the macOS
+// build (docs/metal.md, section 5.3). The io_uring reader is not here: linux/io_uring.h beside this file, and metal/reader.cpp.
 #pragma once
 #ifdef __APPLE__
 #include <fcntl.h>
@@ -14,8 +12,7 @@
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 
-// O_DIRECT: replaced by F_NOCACHE (metal/reader.cpp). Defined as 0 so flag expressions compile; the
-// engine takes the !m->direct path at runtime (metal/reader.cpp does not set m->direct).
+// O_DIRECT: macOS has fcntl(fd, F_NOCACHE, 1) after the open instead (core/engine_load.cu, for the experts' descriptors).
 #ifndef O_DIRECT
 #define O_DIRECT 0
 #endif
@@ -25,15 +22,13 @@
 #define MAP_POPULATE 0
 #endif
 
-// posix_fadvise / POSIX_FADV_DONTNEED: macOS has no posix_fadvise; replaced by fcntl(F_NOCACHE) in
-// the reader. The calls in core/engine_load.cu and the stores are dead code on macOS.
+// posix_fadvise: a hint, and macOS has none of its kind.
 #ifndef POSIX_FADV_DONTNEED
 #define POSIX_FADV_DONTNEED 6
 static inline int posix_fadvise(int, off_t, off_t, int) { return 0; }
 #endif
 
-// cpu_set_t / CPU_* / pthread_setaffinity_np: thread pinning used in the io_uring reader loop and
-// in the ENT/GDEC stores; all dead code on macOS (the pread reader does not pin threads).
+// Pinning a thread to a CPU (STBL_IO_CPU, the decode threads of the entropy-coded stores): macOS cannot, so it does nothing.
 #ifndef _CPU_SET_T
 #define _CPU_SET_T
 typedef struct { uint64_t bits[16]; } cpu_set_t;

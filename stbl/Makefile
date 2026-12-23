@@ -140,7 +140,7 @@ MTL_CXXFLAGS = -std=c++17 -O2 -fPIC -I. -Imetal/shim -march=armv8-a+crc -DSTBL_N
     -Wno-deprecated-declarations -Wno-unneeded-internal-declaration -MMD -MP
 MTL_CU = model.cu kc10_engine.cu core/conc_rows.cu core/leaf.cu core/sample.cu models/deepseek_v41/vision_cuda.cu
 MTL_CPP = safetensors.cpp core/head_rows.cpp core/upload_stage.cpp core/close_ledger.cpp $(sort $(wildcard models/*/*.cpp)) \
-    $(filter-out metal/reader.cpp,$(sort $(wildcard metal/*.cpp)))
+    $(filter-out metal/test_%,$(sort $(wildcard metal/*.cpp)))
 MTL_MM = $(sort $(wildcard metal/*.mm))
 # the runtime's objects first: its initializers run before the engine's
 MTL_OBJS = $(MTL_MM:%.mm=$(MTL_OUT)/%.o) $(MTL_CPP:%.cpp=$(MTL_OUT)/%.o) $(MTL_CU:%.cu=$(MTL_OUT)/%.o) ent_decode.o img_resize.o gdec_cpu.o
@@ -154,7 +154,7 @@ $(MTL_OUT)/%.o: %.cpp Makefile
 $(MTL_OUT)/%.o: %.mm Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(MTL_CXXFLAGS) -fobjc-arc -c $< -o $@
-$(MTL_OUT)/model.o: $(MODELS_GEN)
+$(MTL_OUT)/model.o $(MTL_OUT)/metal/test_reader.o: $(MODELS_GEN)
 
 $(MTL_OUT)/stubs.cpp: metal/gen_stubs.sh $(MTL_OBJS)
 	sh metal/gen_stubs.sh $@ $(MTL_OBJS)
@@ -175,9 +175,15 @@ libstbl.metallib: $(MTL_METAL:%.metal=$(MTL_OUT)/%.air)
 libstbl-metal.dylib: $(MTL_OBJS) $(MTL_OUT)/stubs.o libstbl.metallib
 	$(CXX) -shared $(MTL_OBJS) $(MTL_OUT)/stubs.o -framework Metal -framework Foundation -o $@
 
+# the tests that are programs, metal/test_*.cpp: linked with the library's objects except model.o, for they include model.cu to
+# reach what is in its anonymous namespace. The runtime looks for the kernels beside the program
+$(MTL_OUT)/test_%: $(MTL_OUT)/metal/test_%.o $(MTL_OBJS) $(MTL_OUT)/stubs.o libstbl.metallib
+	ln -sf ../../libstbl.metallib $(MTL_OUT)/libstbl.metallib
+	$(CXX) $(filter-out $(MTL_OUT)/model.o,$(filter %.o,$^)) -framework Metal -framework Foundation -o $@
+
 clean: clean-metal
 clean-metal:
 	rm -rf libstbl-metal.dylib libstbl.metallib $(MTL_OUT) gdec_cpu.o
 
--include $(MTL_OBJS:.o=.d)
+-include $(MTL_OBJS:.o=.d) $(wildcard $(MTL_OUT)/metal/test_*.d)
 endif

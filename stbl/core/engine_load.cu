@@ -275,6 +275,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->direct = true;  // O_DIRECT descriptors for the expert reads, or buffered ones where the file system refuses it
     for (const std::string &p : f.paths) {
         m->rfd.push_back(open(p.c_str(), O_RDONLY | O_DIRECT));
+#ifdef __APPLE__
+        fcntl(m->rfd.back(), F_NOCACHE, 1);  // macOS's O_DIRECT (the flag is 0 there)
+#endif
         if (m->rfd.back() < 0) m->direct = false;
     }
     if (!m->direct && m->dslot) {  // STBL_DIRECT_SLOT: the pieces are copied from the stage into the host NUMA slots

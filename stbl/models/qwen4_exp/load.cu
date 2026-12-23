@@ -1336,11 +1336,9 @@ void QwRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         s.ng_dev = dalloc((NP * per * s.ng_row + 3) / 4);
         const char *eu = getenv("STBL_ENGRAM_URING");
         if (!eu || !eu[0] || atoi(eu)) {
-#ifndef __APPLE__
             s.ng_ring.ur = std::make_unique<Uring>();
             ring_setup(*s.ng_ring.ur, (unsigned)(4 * NP * per));  // a row and its companion: two reads
             s.ng_ring.left.assign(1, 0);
-#endif
         }
         if ((s.ng_early = qw_switch(s, "STBL_QW_NG_EARLY", 1))) {  // ngram.cu qw_ng_early
             if (!s.ng_ring.ur) throw std::runtime_error("qwen4_exp: STBL_QW_NG_EARLY queues the rows on the n-gram ring: not with STBL_ENGRAM_URING=0");
