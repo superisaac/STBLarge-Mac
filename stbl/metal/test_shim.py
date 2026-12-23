@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import tempfile
+from fractions import Fraction
 
 import harness
 from harness import *
@@ -124,6 +125,42 @@ def formats():
     same("E4M3 saturates at 448", e4m3(np.float32([449, 1e30, np.inf, -480, -np.inf])), np.uint8([0x7E, 0x7E, 0x7E, 0xFE, 0xFE]))
 
 
+def arithmetic():
+    """The harness's fma and sums, against exact arithmetic."""
+
+    def nearest(q):  # the float32 nearest to a Fraction, ties to even; below 2^-126: 0
+        if abs(q) < Fraction(2) ** -126:
+            return np.float32(0)
+        e = max(q.numerator.bit_length() - q.denominator.bit_length() - 25, -149)
+        while abs(q) / Fraction(2) ** e >= 2**24:
+            e += 1
+        return np.float32(float(round(q / Fraction(2) ** e) * Fraction(2) ** e))
+
+    rng = np.random.default_rng(1)
+    n = 4000
+    u = lambda lo, hi: ((rng.integers(0, 2, n) << 31 | rng.integers(127 + lo, 127 + hi, n) << 23 | rng.integers(0, 1 << 23, n)).astype(np.uint32)).view(np.float32)
+    a, b = u(-20, 20), u(-20, 20)
+    ab = (a.astype(np.float64) * b).astype(np.float32)
+    c, m = u(-40, 40), rng.integers(1, 1000, n) * 2.0**-23
+    half = (np.spacing(np.abs(c)) / 2 * (1 + m)).astype(np.float32)  # times 1 - m: c and a half of its last place, less 2^-46 m^2 of that
+    sets = {"any": (a, b, c), "that nearly cancel": (a, b, -ab), "that miss the middle of two floats by a hair": (half, np.float32(1 - m), c),
+            "at the bottom of the range": (u(-80, -60), u(-66, -46), u(-126, -122))}
+    for name, (x, y, z) in sets.items():
+        want = np.array([nearest(Fraction(float(p)) * Fraction(float(q)) + Fraction(float(r))) for p, q, r in zip(x, y, z)], np.float32)
+        same(f"fma of numbers {name}", fma(x, y, z) + np.float32(0), want + np.float32(0))
+    say("(which two roundings get wrong)", bool(((half.astype(np.float64) * np.float32(1 - m) + c).astype(np.float32) != fma(half, np.float32(1 - m), c)).any()))
+    x, w = rng.normal(size=(50, 256)).astype(np.float32), bf16r(rng.normal(size=(50, 256)).astype(np.float32))
+    lanes = [[Fraction(0)] * 32 for _ in range(50)]
+    for r in range(50):
+        for i in range(256):
+            lanes[r][i % 32] = Fraction(float(nearest(lanes[r][i % 32] + Fraction(float(x[r, i])) * Fraction(float(w[r, i])))))
+        for o in (16, 8, 4, 2, 1):
+            lanes[r] = [Fraction(float(nearest(lanes[r][k] + lanes[r][k ^ o]))) for k in range(32)]
+    same("a product of a row and a column, as a warp adds it", dot(x, w), np.float32([float(v[0]) for v in lanes]))
+    say("where every lane has the same sum", all(len(set(v)) == 1 for v in lanes))
+    near("it is the product", dot(x, w), (x.astype(np.float64) * w).sum(1), 2.0**-20)
+
+
 def the_harness():
     a, b = dev(np.arange(12, dtype=np.float32).reshape(3, 4)), dev((3, 4))
     ck(lib.cudaMemcpy(b.at(1), a.at(2), 16, 3))
@@ -143,6 +180,6 @@ def the_harness():
         m.free()
 
 
-for test in (every_function_is_tested, errors, device, streams, refused, formats, the_harness):
+for test in (every_function_is_tested, errors, device, streams, refused, formats, arithmetic, the_harness):
     test()
 done()

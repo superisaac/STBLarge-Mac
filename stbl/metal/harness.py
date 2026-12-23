@@ -1,6 +1,7 @@
 """What the tests of the Metal kernels are written with, in numpy: the library's C functions with the argument types of its headers,
-memory of the GPU as arrays, and the number formats that numpy has no type for. Memory and streams are the engine's own calls (the
-cuda* functions of metal/shim, which have C linkage), so the library needs no entry points for tests.
+memory of the GPU as arrays, the number formats that numpy has no type for, and the kernels' arithmetic with their roundings and their
+order of additions, so that a kernel can be compared with the CPU bit for bit. Memory and streams are the engine's own calls (the cuda*
+functions of metal/shim, which have C linkage), so the library needs no entry points for tests.
 
     from harness import *
     x, y = dev(values), dev((4, 256), np.float32)       # .np is the memory itself: the CPU and the GPU share it
@@ -171,6 +172,48 @@ def e4m3(x):
 def e8m0(c):
     """The values of scale bytes as the kernels take them: the exponent field of a float32."""
     return (np.asarray(c, np.uint8).astype(np.uint32) << 23).view(np.float32)
+
+
+# ---- the kernels' arithmetic, bit for bit ----
+
+
+def flush(x):
+    """The GPU's float32 operations take numbers below 2^-126 as 0, those that they are given and those that they would give."""
+    return np.where(np.abs(x) < 2.0**-126, x * 0, x)
+
+
+def fma(a, b, c):
+    """a * b + c in float32 with one rounding. The product is exact in float64; the sum there is rounded to odd, so that the rounding to
+    float32 behind it gives the nearest number."""
+    p, c = flush(np.asarray(a, np.float32)).astype(np.float64) * flush(np.asarray(b, np.float32)), flush(np.asarray(c, np.float32)).astype(np.float64)
+    s = np.asarray(p + c)
+    t = s - p
+    rest = (p - (s - t)) + (c - t)  # s + rest is the exact sum
+    u = s.view(np.int64)
+    u = u + np.where(np.isfinite(s) & (rest != 0) & (u & 1 == 0), np.where((rest > 0) == (s > 0), 1, -1), 0)
+    return flush(u.view(np.float64)).astype(np.float32)
+
+
+def warp_sum(v):
+    """The sum of 32 lanes (the last axis) as ops/common.cuh's warp_sum adds them: those 16 apart first, then 8, 4, 2 and 1."""
+    for o in (16, 8, 4, 2, 1):
+        v = v[..., :o] + v[..., o:]
+    return v[..., 0]
+
+
+def chain(x, w, lanes=32):
+    """Each lane's sum of products: lane l adds x[l] w[l], x[l + lanes] w[l + lanes], ... with an fma each, from 0."""
+    x, w = np.broadcast_arrays(x, w)
+    assert x.shape[-1] % lanes == 0
+    s = np.zeros(x.shape[:-1] + (lanes,), np.float32)
+    for i in range(0, x.shape[-1], lanes):
+        s = fma(x[..., i : i + lanes], w[..., i : i + lanes], s)
+    return s
+
+
+def dot(x, w):
+    """The product of a row and a column as a warp computes it."""
+    return warp_sum(chain(x, w))
 
 
 # ---- results ----

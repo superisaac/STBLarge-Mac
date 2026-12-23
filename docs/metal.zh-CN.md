@@ -323,7 +323,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 ### 阶段 3：NemoChonk 的解码与预填，结果正确（L）
 
 1. 核函数按一次前向遇到它们的顺序来做：wide residual 的读和写（三条 BF16 流）、MXFP8 激活量化、clamped squared ReLU、Gated DeltaProduct（卷积、records、递推、gated norm）、带 fp8 缓存的稀疏 MQA 与 DSA indexer、router、被选中的专家的 MXFP4 乘积、RMSNorm 模块，以及输出头（`stbl_step` 返回它的 argmax）。这就是 M1 头文件里的 33 个入口，加上阶段 0 第 11 项列出的共享入口，再加 `prefill.cu` 的设备部分。M1 预填的两个 tensor core 形式（`stbl_ml5_xtc_limbs` 和 `stbl_ml5_xtc`）等到阶段 5 第 3 项：`STBL_ML5_PF_XTC=0` 改用 `stbl_ml5_xpf`，二者的输出逐位相同（`prefill.cu` 里这么写）。采样器（`core/sample.cu`）随阶段 4，草稿头的 leaf（`core/leaf.cu`）随草稿头。
-2. 每个核函数都带一个测试：对照 double 精度的 CPU 参考，也对照 CUDA 核函数在 DGX Spark 上产生的参考向量。转换（E4M3、E8M0、BF16）对它们的全部编码做测试，编码方向对全部 2^32 个 float 做测试。
+2. 每个核函数都带一个测试：对照 double 精度的 CPU 参考，也对照 CUDA 核函数在 DGX Spark 上产生的参考向量。转换（E4M3、E8M0、BF16）对它们的全部编码做测试，编码方向对全部 2^32 个 float 做测试。**目前：** CPU 这一侧已有，在 `metal/harness.py` 里：用 numpy 写出核函数的算术，包括每次舍入和每个加法顺序（只舍入一次的 `fma`、一个 warp 的求和），所以核函数可以逐位对比，旁边再放一个 double 的和。`metal/test_shim.py` 用精确的分数检查这套算术。参考向量要等阶段 0 第 11 项。
 3. 逐层预填是精确路径：`prefill.cu` 说它的每个输出与解码路径对那个位置算出的结果逐位相同。Metal 版本对它自己的解码路径保持这一性质。
 4. 全部用 `STBL_GRAPH=0`、`STBL_PDL=0`、`STBL_ML5_PF_XTC=0`（第 1 项）和 `STBL_CALIB=0`（校准是阶段 5 第 4 项）、不带草稿头（`STBL_DSPARK=0`）、不带图片来跑。
 
