@@ -128,11 +128,11 @@ kc10_engine.o: kc10_engine.cu core/kc10_engine.h core/kc10_reader_view.h core/kc
 	$(NVCC) $(FLAGS) -c $< -o $@
 
 ifeq ($(shell uname -s),Darwin)
-# Darwin (macOS) Metal backend, Phase 1 step 1.1 (docs/metal.md, section 5.3).
-# model.cu and the host code it #includes compile as C++ against metal/shim/cuda_runtime.h in place of
-# the CUDA headers. Metal kernel compile units (Phase 2 and 3) are not yet built; their symbols are
-# allowed to be absent at link time (-undefined dynamic_lookup) and resolved by Phase 2.
-.DEFAULT_GOAL := libstbl-metal.dylib
+# Darwin (macOS) Metal backend (docs/metal.md, section 5.3).
+#   Phase 1 step 1.1: host code as C++, GPU stubs, pread reader.
+#   Phase 2 step 2.4: Metal kernel library (libstbl.metallib) built offline from .metal sources;
+#                     metal_runtime.mm loads it at dylib init and runs the fp-contract canary.
+.DEFAULT_GOAL := libstbl-metal.dylib libstbl.metallib
 
 DARWIN_CXX ?= $(CXX)
 DARWIN_FLAGS = -std=c++17 -O2 -fPIC -I. -Imetal/shim -march=armv8-a+crc \
@@ -140,6 +140,23 @@ DARWIN_FLAGS = -std=c++17 -O2 -fPIC -I. -Imetal/shim -march=armv8-a+crc \
     -DSTBL_DIRECT_SLOT=0 -DSTBL_MEMGUARD=0 -DSTBL_CACHE_BANDS=0 \
     -Wno-deprecated-declarations -Wno-unneeded-internal-declaration \
     -include metal/shim/darwin_compat.h
+
+# Metal kernel compiler (xcrun metal).  Compile with fp contract(off) and no fast-math so that
+# in-source #pragma METAL fp contract(off) is consistent with the build flags.
+# Phase 0 spike 0.6 settles the minimum language version; metal3.1 covers Phase 2 step 2.4.
+DARWIN_XCRUN = xcrun -sdk macosx
+METAL_FLAGS  = -std=metal3.1 -O2 -fno-fast-math -Wno-unneeded-internal-declaration
+
+# .metal -> .air (one per source file)
+metal/%.air: metal/%.metal
+	$(DARWIN_XCRUN) metal $(METAL_FLAGS) -c $< -o $@
+
+# All .air files linked into one .metallib.  Phase 3 adds ops/*.metal and models/*/*.metal here.
+METAL_SRCS = metal/canary.metal
+METAL_AIRS = $(METAL_SRCS:.metal=.air)
+
+libstbl.metallib: $(METAL_AIRS)
+	$(DARWIN_XCRUN) metallib $^ -o $@
 
 # model.cu compiled as C++ (the -x c++ flag is scoped to its object to avoid forcing .cpp files).
 metal/model.o: model.cu kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(MODELS_GEN) \
@@ -166,21 +183,28 @@ metal/head_rows.o: core/head_rows.cpp core/head_rows.h
 metal/safetensors.o: safetensors.cpp safetensors.h
 	$(DARWIN_CXX) $(DARWIN_FLAGS) -c safetensors.cpp -o $@
 
-metal/runtime_stub.o: metal/runtime_stub.cpp metal/shim/cuda_runtime.h metal/shim/cuda.h
+# Phase 2 step 2.4: Objective-C++ Metal runtime (device init, metallib loading, canary).
+metal/metal_runtime.o: metal/metal_runtime.mm metal/metal_runtime.h
+	$(DARWIN_CXX) $(DARWIN_FLAGS) -fobjc-arc -c metal/metal_runtime.mm -o $@
+
+metal/runtime_stub.o: metal/runtime_stub.cpp metal/shim/cuda_runtime.h metal/shim/cuda.h \
+    metal/metal_runtime.h
 	$(DARWIN_CXX) $(DARWIN_FLAGS) -c metal/runtime_stub.cpp -o $@
 
+# libstbl-metal.dylib depends on libstbl.metallib so both are always built together.
 libstbl-metal.dylib: metal/model.o metal/close_ledger.o metal/upload_stage.o metal/conc_rows.o \
-    metal/head_rows.o metal/safetensors.o metal/runtime_stub.o ent_decode.o img_resize.o
+    metal/head_rows.o metal/safetensors.o metal/runtime_stub.o metal/metal_runtime.o \
+    ent_decode.o img_resize.o libstbl.metallib
 	$(DARWIN_CXX) $(DARWIN_FLAGS) -shared \
 	    metal/model.o metal/close_ledger.o metal/upload_stage.o metal/conc_rows.o \
-	    metal/head_rows.o metal/safetensors.o metal/runtime_stub.o \
+	    metal/head_rows.o metal/safetensors.o metal/runtime_stub.o metal/metal_runtime.o \
 	    ent_decode.o img_resize.o \
 	    -Wl,-undefined,dynamic_lookup \
 	    -framework Metal -framework Foundation \
 	    -o $@
 
 clean::
-	rm -f libstbl-metal.dylib
-	rm -rf metal/*.o
+	rm -f libstbl-metal.dylib libstbl.metallib
+	rm -rf metal/*.o metal/*.air
 
 endif

@@ -1,12 +1,14 @@
-// CUDA runtime stub for the macOS (Metal) build, Phase 1 steps 1.1 + 1.3 (docs/metal.md, section 5.3).
-// GPU calls that the reader does NOT need fail with cudaErrorNotSupported.  Calls the pread reader uses
-// (cudaMallocHost, cudaFreeHost, streams, events, HostToHost/HostToDevice memcpy) work as CPU operations
-// so the reader can be exercised in Phase 1 without a GPU.
-//
-// Phase 2 (docs/metal.md) rewrites this file: Metal memory, streams and events replace these stubs.
+// CUDA runtime stub for the macOS (Metal) build (docs/metal.md, section 5.3).
+//   Phase 1 (steps 1.1 + 1.3): GPU calls fail with cudaErrorNotSupported.
+//     cudaMallocHost, cudaFreeHost, streams, events, HostToHost/HostToDevice memcpy work as CPU
+//     operations so the reader can be exercised without a GPU.
+//   Phase 2 step 2.4: cudaGetDeviceProperties calls mtl_init() (metal/metal_runtime.mm) to load
+//     libstbl.metallib, run the fp-contract canary, and report the real GPU name.
+//     The remaining GPU operations are still stubs (phases 2.1a/b and beyond fill them in).
 
 #include <metal/shim/cuda_runtime.h>
 #include <metal/shim/cuda.h>
+#include <metal/metal_runtime.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -52,7 +54,14 @@ cudaError_t cudaPeekAtLastError()             { return g_last; }
 cudaError_t cudaGetDeviceProperties(struct cudaDeviceProp *p, int) {
     if (!p) return cudaErrorInvalidValue;
     memset(p, 0, sizeof *p);
-    strncpy(p->name, "Apple GPU (Metal stub)", 255);
+    // Phase 2 step 2.4: load the Metal library and run the canary on first call.
+    char err[256] = {};
+    if (mtl_init(err, sizeof err) != 0) {
+        fprintf(stderr, "stbl: Metal not ready: %s\n", err);
+        strncpy(p->name, "Apple GPU (Metal library missing)", 255);
+        return cudaSuccess;  // non-fatal: the engine logs the name; GPU work will fail later
+    }
+    strncpy(p->name, mtl_device_name(), 255);
     p->totalGlobalMem = 0;
     return cudaSuccess;
 }
