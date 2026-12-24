@@ -6,6 +6,9 @@ from harness import *
 
 D = 3072  # the model's width
 F3 = struct("Ml5F3", [("v", ctypes.c_float * 3)])
+XArgs = struct("Ml5XArgs", [("w", ctypes.c_uint64 * 16), ("s", ctypes.c_uint64 * 16), ("nc", ctypes.c_int * 16), ("x", ctypes.c_uint64 * 128),
+                            ("y", ctypes.c_uint64 * 128)])
+SumW = struct("Ml5SumW", [("w", ctypes.c_float * 128)])
 HALF = 2.0**-8 * 1.0001  # half a unit of BF16, relative, and the float32 arithmetic before the rounding
 TINY = 2.0**-126 / HALF  # with it as the least scale an error of 2^-126 is allowed: smaller results are 0
 
@@ -523,6 +526,60 @@ def test_attn():
         same(f"attn, {n} positions from {p}, at most {topk} keys", out, np.stack([bf16r(attention(*x)) for x in part]))
         want, size = (np.stack(x) for x in zip(*(attention64(*x) for x in part)))
         near("  in double", out, want, 1, HALF * np.abs(want) + 2.0**-17 * size)
+
+
+# ---- the routed experts ----
+
+
+def fp4(codes):
+    """The values of MXFP4 codes [rows][k / 2], two a byte, the low bits' first"""
+    return FP4[np.stack([codes & 15, codes >> 4], -1)].reshape(len(codes), -1)
+
+
+def xgemv(codes, scales, x):
+    """Every row of a matrix times a column: lane l takes the 32-value blocks l, l + 32, .., each one's sum an FMA chain from 0."""
+    nb = scales.shape[1]
+    w, x, d = fp4(codes).reshape(-1, nb, 32), x.reshape(nb, 32), np.zeros((len(codes), nb), np.float32)
+    for i in range(32):
+        d = fma(x[None, :, i], w[:, :, i], d)
+    d, s = threads(d, 32), threads(e8m0(scales), 32)
+    return warp_sum(chain(d, s))
+
+
+def test_xgemv():
+    for rows, k, nc in ((4096, 768, (1,) * 8), (768, 4096, (1, 3, 1, 1, 2)), (4096, 768, (2, 0, 1)), (50, 1056, (0, 1, 8, 2, 7, 1, 0, 3, 5, 4, 1, 2, 6, 1, 1, 8)),
+                        (33, 96, (3, 1)), (1, 32, (2, 1))):
+        nm, nb = len(nc), k // 32
+        w = np.concatenate([rng.integers(0, 256, (nm, rows, k // 2), np.uint8), rng.integers(100, 135, (nm, rows, nb), np.uint8)], -1)
+        codes, scales = w[..., : k // 2], w[..., k // 2 :]
+        x = np.stack([mx_qdq(values(8, k)) if j % 3 == 0 else floats(8, k) for j in range(nm)])  # (the model's are MXFP8)
+        dw, ds, dx, y = dev(codes), dev(scales), dev(x), room((nm, 8, rows))
+        want, a = y.np.copy(), XArgs()
+        for j in range(nm):
+            a.w[j], a.s[j], a.nc[j] = dw.at(j), ds.at(j), nc[j]
+            for c in range(nc[j]):
+                a.x[j * 8 + c], a.y[j * 8 + c] = dx.at(j, c), y.at(j, c)
+                want[j, c] = xgemv(codes[j], scales[j], x[j, c])
+        lib.stbl_ml5_xgemv(a, nm, rows, k, None)
+        sync()
+        same(f"xgemv, {rows} x {k}, columns {' '.join(map(str, nc))}", y, want)
+        j = int(np.argmax(nc))
+        product("  in double", y.np[j, : nc[j]], fp4(codes[j]) * np.repeat(e8m0(scales[j]), 32, 1).astype(np.float64), x[j, : nc[j]])
+
+
+def test_xsum():
+    for n, K, dim in ((1, 10, 768), (8, 16, 768), (3, 5, 100)):
+        eo, w, out = floats(n * K, dim), floats(n * K, lo=-6, hi=0), room((n, dim))
+        a = SumW()
+        a.w[: n * K] = w.tolist()
+        lib.stbl_ml5_xsum(out, dev(eo), a, n, K, dim, None)
+        sync()
+        acc, part = np.float32(0), (w[:, None] * eo).reshape(n, K, dim)
+        for r in range(K):
+            acc = acc + part[:, r]
+        same(f"xsum, {n} positions, {K} experts, {dim} values", out, acc)
+        part = part.astype(np.float64)
+        near("  in double", out, part.sum(1), (K + 1) * 2.0**-24, np.abs(part).sum(1))
 
 
 # ---- the residual and the norms ----

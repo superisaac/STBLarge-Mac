@@ -6,7 +6,8 @@ namespace {
 constexpr MtlKernel k_mx_weight{"ml5_mx_weight"}, k_read{"ml5_read"}, k_write{"ml5_write"}, k_qdq{"ml5_qdq"}, k_act{"ml5_act"}, k_layernorm{"ml5_layernorm"},
     k_add{"ml5_add"}, k_gdp_conv{"ml5_gdp_conv"}, k_gdp_prep{"ml5_gdp_prep"}, k_gdp_rec{"ml5_gdp_rec"}, k_gdp_rec_pf{"ml5_gdp_rec_pf"},
     k_gdp_out{"ml5_gdp_out"}, k_kv_write{"ml5_kv_write"}, k_idx_post{"ml5_idx_post"}, k_idx_score{"ml5_idx_score"}, k_idx_topk{"ml5_idx_topk"},
-    k_attn{"ml5_attn"};
+    k_attn{"ml5_attn"}, k_xsum{"ml5_xsum"};
+constexpr MtlKernel k_xgemv[2] = {{"ml5_xgemv_1"}, {"ml5_xgemv_2"}};
 constexpr int kH = 24, kK = 128, kV = 64, kC = 16896, kAH = 16, kAD = 256, kID = 128;  // as in kernels_ml5.metal
 }  // namespace
 
@@ -76,6 +77,20 @@ void stbl_ml5_attn(float *out, const float *q, int ldq, const uint16_t *kv, cons
     if (topk > 2048) throw std::runtime_error("stbl_ml5_attn: top k above 2048");
     if (n >= 32) return stbl_ml5_attn_mh(out, q, ldq, kv, sel, dv, topk, n, st);  // the same outputs (kernels_ml5_pf.cu)
     launch(k_attn, dim3(kAH, n), 256, 0, st, out, q, ldq, kv, sel, dv, topk);
+}
+void stbl_ml5_xgemv(const Ml5XArgs &a, int nm, int rows, int k, cudaStream_t st) {
+    if (k % 32 || nm > kMl5XMats) throw std::runtime_error("stbl_ml5_xgemv: unexpected shape");
+    int pairs = 0, ones = 0;  // the matrices' columns two at a time, and the ones that are left
+    for (int j = 0; j < nm; j++) {
+        if ((uintptr_t)a.w[j] % 4) throw std::runtime_error("stbl_ml5_xgemv: codes that are not at a multiple of 4 bytes");
+        pairs += a.nc[j] / 2, ones += a.nc[j] % 2;
+    }
+    launch(k_xgemv[1], dim3(GRID(rows, 16), pairs), 64, 0, st, a, rows, k);
+    launch(k_xgemv[0], dim3(GRID(rows, 8), ones), 64, 0, st, a, rows, k);
+}
+void stbl_ml5_xsum(float *out, const float *eo, const Ml5SumW &w, int n, int K, int dim, cudaStream_t st) {
+    if (n * K > kMl5SumMax) throw std::runtime_error("stbl_ml5_xsum: too many weights");
+    launch(k_xsum, GRID(n * dim, 256), 256, 0, st, out, eo, w, n, K, dim);
 }
 void stbl_ml5_add(float *out, const float *a, const float *b, int count, cudaStream_t st) {
     launch(k_add, GRID(count, 256), 256, 0, st, out, a, b, count);

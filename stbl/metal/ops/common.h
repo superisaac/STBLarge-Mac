@@ -63,6 +63,17 @@ inline float4 e4m3x4(uint v) {
     return float4(half4(a.x, b.x, a.y, b.y)) * 256.f;
 }
 
+// The values of the 8 E2M1 codes of a word, the lowest bits' first, times 2^-14: value i is w[i % 4][i / 4]. With the sign at bit 15 and
+// the other three bits from bit 9 on, a code is the half of 2^-14 times its value, the subnormal one too. Shifts are the slow part (a
+// GPU core makes a quarter as many as additions or bitwise operations), so each moves the whole word and serves two codes.
+inline void fp4x8(uint u, thread half2 *w) {
+    constexpr uint kSign = 0x80008000u, kRest = 0x0e000e00u;
+    w[0] = as_type<half2>((u << 12 & kSign) | (u << 9 & kRest));
+    w[1] = as_type<half2>((u << 8 & kSign) | (u << 5 & kRest));
+    w[2] = as_type<half2>((u << 4 & kSign) | (u << 1 & kRest));
+    w[3] = as_type<half2>((u & kSign) | (u >> 3 & kRest));
+}
+
 // The E4M3 value nearest to x, ties to even, x within +-448: behind the sum with 2^20 times the power of two below |x| (2^-6 for
 // the subnormal numbers) there is room for 3 bits after the first.
 inline float e4m3_round(float x) {
