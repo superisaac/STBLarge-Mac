@@ -140,7 +140,11 @@ void describe(MtlPipeline &p, NSArray<id<MTLBinding>> *bindings) {
             for (MTLStructMember *m in x.bufferStructType.members) {
                 MtlArg a{(unsigned)m.offset, type_of(m.dataType), {0, 0}};
                 if (m.dataType == MTLDataTypePointer) a.to = type_of(m.pointerType.elementType);
-                if (a.to.kind == 's') a.to.bytes = (unsigned)m.pointerType.dataSize;
+                if (a.to.kind == 's') {
+                    NSArray<MTLStructMember *> *in = m.pointerType.elementStructType.members;
+                    if (in.count == 1 && [in[0].name isEqualToString:@"__s"]) a.to = type_of(in[0].dataType);  // so Metal describes an atomic
+                    else a.to.bytes = (unsigned)m.pointerType.dataSize;
+                }
                 p.args.push_back(a);
             }
             find_pointers(x.bufferStructType, 0, p.pointers);

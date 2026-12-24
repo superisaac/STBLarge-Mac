@@ -4,10 +4,10 @@ order of additions, so that a kernel can be compared with the CPU bit for bit. M
 functions of metal/shim, which have C linkage), so the library needs no entry points for tests.
 
     from harness import *
-    x, y = dev(values), dev((4, 256), np.float32)       # .np is the memory itself: the CPU and the GPU share it
-    lib.stbl_ml5_add(y, x, x.at(1), 256, None)          # (None: stream 0)
+    x, y = dev(values), room((4, 256), np.float32)      # .np is the memory itself: the CPU and the GPU share it
+    lib.stbl_ml5_add(y, x, x.at(1), 1024, None)         # (None: stream 0)
     sync()
-    same("a sum", y.np[0], want)
+    same("a sum", y, want)                              # also that nothing was written before and behind y
     done()
 """
 import ctypes
@@ -95,13 +95,15 @@ def sync():
 class Mem:
     """Device memory (or pinned memory), as an array of the CPU (np) and as an argument of the library's functions."""
 
-    def __init__(self, shape, dtype, pinned=False):
+    def __init__(self, shape, dtype, pinned=False, margin=0):
         dtype = np.dtype(dtype)
         n, p = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize, ctypes.c_void_p()
-        ck((lib.cudaMallocHost if pinned else lib.cudaMalloc)(ctypes.byref(p), max(n, 1)))
-        self.ptr, self.pinned = p.value, pinned
-        cpu = self.ptr if pinned else lib.mtl_gpu_to_cpu(self.ptr)
-        self.np = np.frombuffer((ctypes.c_char * n).from_address(cpu), dtype).reshape(shape)
+        ck((lib.cudaMallocHost if pinned else lib.cudaMalloc)(ctypes.byref(p), max(n + 2 * margin, 1)))
+        self.base, self.ptr, self.pinned = p.value, p.value + margin, pinned
+        cpu = self.base if pinned else lib.mtl_gpu_to_cpu(self.base)
+        whole = np.frombuffer((ctypes.c_char * (n + 2 * margin)).from_address(cpu), np.uint8)
+        self.np = whole[margin : margin + n].view(dtype).reshape(shape)
+        self.margins = whole[:margin], whole[margin + n :]
 
     def at(self, *index):
         """The address of an element, or of a row when fewer indices are given."""
@@ -112,8 +114,8 @@ class Mem:
         return ctypes.c_void_p(self.ptr)
 
     def free(self):  # (not when the object goes: a view of np may live on)
-        self.np = None
-        ck((lib.cudaFreeHost if self.pinned else lib.cudaFree)(self.ptr))
+        self.np = self.margins = None
+        ck((lib.cudaFreeHost if self.pinned else lib.cudaFree)(self.base))
 
 
 def dev(a, dtype=None, pinned=False):
@@ -125,6 +127,15 @@ def dev(a, dtype=None, pinned=False):
         a = np.asarray(a, dtype)
         m = Mem(a.shape, a.dtype, pinned)
         m.np[...] = a
+    return m
+
+
+def room(shape, dtype=np.float32):
+    """Device memory for what a kernel writes: all of its bytes are 0xa5, and those of a margin on either side, which same() and near()
+    look at when they are given the memory itself. A value that a kernel leaves out shows, and so does one that it writes elsewhere."""
+    m = Mem(shape, dtype, margin=16384)
+    for a in (*m.margins, m.np.reshape(-1).view(np.uint8)):
+        a[...] = 0xA5
     return m
 
 
@@ -248,6 +259,14 @@ def warp_sum(v):
     return v[..., 0]
 
 
+def block_sum(v):
+    """The sum of the threads of a block (the last axis): each warp's warp_sum, then those in their order, from 0."""
+    t = np.float32(0)
+    for w in np.moveaxis(warp_sum(v.reshape(v.shape[:-1] + (-1, 32))), -1, 0):
+        t = t + w
+    return t
+
+
 def chain(x, w, lanes=32):
     """Each lane's sum of products: lane l adds x[l] w[l], x[l + lanes] w[l + lanes], ... with an fma each, from 0."""
     x, w = np.broadcast_arrays(x, w)
@@ -275,9 +294,18 @@ def say(name, ok, detail=""):
     return ok
 
 
+def _inside(got):
+    """The values of an array or of a Mem, and whether the margins of the latter are as room() left them"""
+    if not isinstance(got, Mem):
+        return np.asarray(got), True
+    return got.np, all((a == 0xA5).all() for a in got.margins)
+
+
 def same(name, got, want):
     """Bit for bit."""
-    got, want = np.asarray(got), np.asarray(want)
+    (got, clean), want = _inside(got), np.asarray(want)
+    if not clean:
+        return say(name, False, "something was written outside of the output")
     if got.shape != want.shape or got.dtype != want.dtype:
         return say(name, False, f"{got.dtype}{got.shape}, expected {want.dtype}{want.shape}")
     u = f"u{got.dtype.itemsize}"
@@ -291,7 +319,10 @@ def same(name, got, want):
 
 def near(name, got, want, tol, scale=None):
     """Within tol times scale (by default the largest magnitude of want)."""
-    got, want = np.asarray(got, np.float64), np.asarray(want, np.float64)
+    got, clean = _inside(got)
+    if not clean:
+        return say(name, False, "something was written outside of the output")
+    got, want = got.astype(np.float64), np.asarray(want, np.float64)
     err = np.abs(got - want)
     worst = float(np.max(err / (np.maximum(np.max(np.abs(want)), 1e-300) if scale is None else scale))) if got.size else 0.0
     return say(name, bool(worst <= tol), f"the largest error is {worst:.2e}, allowed {tol:.1e}")

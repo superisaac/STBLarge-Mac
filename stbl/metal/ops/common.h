@@ -1,11 +1,20 @@
 // What the Metal kernels share: the helpers of ops/common.cuh under their names, with the same results, and the library functions.
-// A warp of CUDA is a SIMD-group here: 32 lanes, which mtl_pipeline() checks. A thread's place in its group is simdgroup_index * 32 +
-// lane, as threadIdx.x is on CUDA, and not thread_index_in_threadgroup: Metal does not say which threads make a SIMD-group.
+// A kernel is written as its CUDA twin is, so that the two can be read side by side.
 //
 // The compiler fuses no multiply and add here (MTL_FLAGS in the Makefile) and CUDA's does: where a CUDA kernel adds a product without
 // an intrinsic, its Metal version says fma. Numbers below 2^-126 are 0 to the operations of this GPU, which CUDA's keep.
 #pragma once
 #include "metal/ops/math.h"
+
+// A thread's place, by CUDA's names. (Built-ins at program scope: Metal Shading Language Specification, section 5.9.) A warp is a
+// SIMD-group: 32 lanes, which mtl_pipeline() checks. threadIdx.x is not thread_index_in_threadgroup: Metal does not say which threads
+// make a SIMD-group.
+uint3 blockIdx [[threadgroup_position_in_grid]];
+uint3 blockDim [[threads_per_threadgroup]];
+uint warpIdx [[simdgroup_index_in_threadgroup]];
+uint laneIdx [[thread_index_in_simdgroup]];
+inline int threadIdx_x() { return (int)(warpIdx * 32 + laneIdx); }
+inline void syncthreads() { threadgroup_barrier(mem_flags::mem_threadgroup); }
 
 inline float rsqrtf(float x) { return rsqrt(x); }  // correctly rounded (Metal Shading Language Specification, table 8.1)
 
@@ -20,6 +29,27 @@ inline float warp_sum(float v) {
     return v + simd_shuffle_xor(v, 1);
 }
 inline float warp_max(float v) { return simd_max(v); }
+
+// The sum over a block of whole warps: each one's warp_sum, then those in their order, from 0. Every thread gets it, and the largest
+// value from block_max. sh: a float for each warp.
+inline float block_sum(float v, threadgroup float *sh) {
+    v = warp_sum(v);
+    syncthreads();
+    if (laneIdx == 0) sh[warpIdx] = v;
+    syncthreads();
+    float t = 0.f;
+    for (uint i = 0; i < blockDim.x / 32; i++) t += sh[i];
+    return t;
+}
+inline float block_max(float v, threadgroup float *sh) {
+    v = warp_max(v);
+    syncthreads();
+    if (laneIdx == 0) sh[warpIdx] = v;
+    syncthreads();
+    float t = sh[0];
+    for (uint i = 1; i < blockDim.x / 32; i++) t = max(t, sh[i]);
+    return t;
+}
 
 inline float e8m0(uint s) { return as_type<float>(s << 23); }
 

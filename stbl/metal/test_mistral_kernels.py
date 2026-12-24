@@ -1,0 +1,298 @@
+"""NemoChonk-Nano's kernels on Metal (models/mistral_large5/*.metal; docs/metal.md, Phase 3 item 1): every entry point against the same
+arithmetic in numpy, bit for bit, and beside it the formula in double, within what the roundings of the result allow.
+  python3 stbl/metal/test_mistral_kernels.py [NAME...]    all tests, or those whose names begin so
+"""
+from harness import *
+
+D = 3072  # the model's width
+F3 = struct("Ml5F3", [("v", ctypes.c_float * 3)])
+HALF = 2.0**-8 * 1.0001  # half a unit of BF16, relative, and the float32 arithmetic before the rounding
+TINY = 2.0**-126 / HALF  # with it as the least scale an error of 2^-126 is allowed: smaller results are 0
+rng = np.random.default_rng(31)
+
+
+def values(*shape, lo=-8, hi=4):
+    """BF16 values of both signs, their magnitudes from 2^lo to 2^hi"""
+    return bf16r((np.exp2(rng.uniform(lo, hi, shape)) * rng.choice((-1, 1), shape)).astype(np.float32))
+
+
+def rows(n, d):
+    """n rows of BF16 values. Of five in a row the first is an ordinary one, then come zeros, a single value, numbers whose squares are
+    large, and numbers whose squares are 0 to the GPU."""
+    x = values(n, d)
+    x[1::5] = 0
+    x[2::5, np.arange(d) != d // 2] = 0
+    x[3::5] *= np.float32(2.0**40)
+    x[4::5] *= np.float32(2.0**-70)
+    return x
+
+
+def middles(*shape):
+    """Numbers of 1 to 256 in the middle of two BF16 values. A result that comes beside one shows the last bit of the arithmetic before
+    the rounding to BF16, which hides it in all but one of 65,536 others."""
+    return np.ldexp(rng.integers(128, 256, shape) + 0.5, rng.integers(-7, 1, shape))
+
+
+def column(k):
+    """A row of float32 values of which every third is full, and the others are 0 but for the 12 values of one thread, whose additions
+    then make the sum of the squares."""
+    x = np.zeros((1, D), np.float32)
+    at = slice(None) if k % 3 == 0 else slice(int(rng.integers(256)), None, 256)
+    x[:, at] = values(*x[:, at].shape, lo=-2) * rng.uniform(1, 2, x[:, at].shape).astype(np.float32)
+    return x
+
+
+def f3(v):
+    return F3((ctypes.c_float * 3)(*map(float, v)))
+
+
+def threads(x, n=256):
+    """x with zeros behind each row, up to a multiple of n values"""
+    return np.concatenate([x, np.zeros(x.shape[:-1] + (-x.shape[-1] % n,), np.float32)], -1)
+
+
+def bf16r64(x):
+    """float64 x rounded to 8 bits, ties to even"""
+    m, e = np.frexp(x)
+    return np.ldexp(np.rint(m * 256), e - 8)
+
+
+# ---- MXFP8 blocks ----
+
+
+def mx_exp(b):
+    """The exponent of each block of 32 (the last axis): amax / 448, rounded up to a power of two by its bits"""
+    u = flush(np.abs(b).max(-1) / np.float32(448)).view(np.uint32).astype(np.int64)
+    return np.minimum((u >> 23) + (u & 0x7FFFFF != 0), 254)
+
+
+def mx_qdq(v):
+    b = v.reshape(-1, 32)
+    e = mx_exp(b)[:, None]
+    q = E4M3[e4m3(flush(b).astype(np.float64) * 2.0 ** (127 - e))]
+    return flush(np.where(e == 0, np.copysign(0, b), q * 2.0 ** (e - 127)).astype(np.float32)).reshape(v.shape)
+
+
+def blocks():
+    """Blocks of 32 values: magnitudes over the whole range of BF16, amax at and beside 448 times a power of two, ties, zeros of both signs"""
+    b = values(6000, 32, lo=-12, hi=0) * np.exp2(rng.integers(-110, 120, (6000, 1))).astype(np.float32)
+    s = np.exp2(np.arange(-100, 100)).astype(np.float32)[:, None]
+    edge = values(600, 32, lo=-14, hi=8)
+    edge[:, 7] = np.repeat(np.float32([448, 446, 450]), 200)
+    ties = np.float32([448] + [(m + 0.5) * 2.0**k for k in range(-9, 6) for m in (8, 11)] + [-0.0])[None] * s
+    few = np.zeros((64, 32), np.float32)
+    few[np.arange(64), np.arange(64) % 32] = np.where(np.arange(64) < 32, 1, -3)
+    return np.concatenate([b, edge * np.tile(s, (3, 1)), ties, np.zeros((2, 32), np.float32), np.full((1, 32), -0.0, np.float32), few,
+                           values(64, 32) * np.float32(2.0**-126)]).astype(np.float32)
+
+
+def test_qdq():
+    v = blocks()
+    x = (rng.standard_normal((500, 32)) * 3).astype(np.float32)
+    x[:200, 9] = np.nextafter(np.float32(448), np.float32([0, 1000]))[np.arange(200) % 2] * np.exp2(np.arange(-100, 100)).astype(np.float32)
+    for name, v in (("blocks", v), ("one block", v[:1]), ("float32 values", x)):
+        out = room(v.shape)
+        lib.stbl_ml5_qdq(out, dev(v), v.size, None)
+        sync()
+        same(f"qdq, {name}", out, mx_qdq(v))
+    near("qdq in double: within half a step of E4M3 at the block's exponent", out.np, v, 1.0001 * 16, 2.0 ** (mx_exp(v) - 127.0)[:, None])
+
+
+def test_weight():
+    # every BF16 code, in blocks with scales of 2^-24 to 2^7
+    w = np.arange(65536, dtype=np.uint16).reshape(64, 1024)
+    qs = np.exp2(rng.integers(-24, 8, (64, 32))).astype(np.float32)
+    s, x = np.repeat(qs, 32, 1), f32(w)
+    d = room(w.shape, np.uint16)
+    d.np[...] = w
+    lib.stbl_ml5_mx_weight(d, dev(qs), 64, 1024, None)
+    sync()
+    with np.errstate(invalid="ignore", over="ignore"):
+        code = np.where(np.isnan(x), 0xFE, e4m3(flush(x) / s))  # (CUDA's fmaxf makes -448 of a NaN)
+    served = bf16(E4M3[code] * s)
+    same("mx_weight, all BF16 codes", d, served)
+    codes, exps = room(w.shape, np.uint8), room(qs.shape, np.uint8)
+    bad = lib.stbl_ml5_mx_pack(codes, exps, d, dev(qs), 64, 1024, None)
+    say("mx_pack: every served value is a code times the scale", bad == 0, bad)
+    same("mx_pack, codes", codes, code.astype(np.uint8))
+    same("mx_pack, exponents", exps, (qs.view(np.uint32) >> 23).astype(np.uint8))
+    same("mx_pack, code x 2^e", bf16(E4M3[codes.np] * np.repeat(e8m0(exps.np), 32, 1)), served)
+    # as the checkpoint's own values: the ones that are no code times the scale are counted
+    bad = lib.stbl_ml5_mx_pack(codes, exps, dev(w), dev(qs), 64, 1024, None)
+    x[np.isnan(x)] = 1e30
+    say("mx_pack counts the values that are not", bad == (w != served).sum() and bad > 1000, f"{bad} of {w.size}")
+    for r, k in ((1, 32), (5, 96)):  # fewer values than threads
+        d, e = room((r, k), np.uint8), room((r, k // 32), np.uint8)
+        bad = lib.stbl_ml5_mx_pack(d, e, dev(bf16(np.full((r, k), 1.5))), dev(np.ones((r, k // 32), np.float32)), r, k, None)
+        same(f"mx_pack, {r} x {k}", d, np.full((r, k), 0x3C, np.uint8))
+
+
+def test_act():
+    for inter, cnt, more in ((4096, 3, 4096), (32, 1, 0), (96, 5, 32)):
+        h = rows(cnt, inter + more)
+        h[0, : inter // 2] = np.linspace(-20, 90, inter // 2, dtype=np.float32)
+        t = np.maximum(16 * tanhf(flush(h[:, :inter]) * np.float32(0.0625)), 0)
+        a = bf16r(flush(t * t))
+        for q in (0, 1):
+            out = room((cnt, inter + 64))
+            want = out.np.copy()
+            lib.stbl_ml5_act(out, inter + 64, dev(h), inter + more, inter, cnt, q, None)
+            sync()
+            want[:, :inter] = mx_qdq(a) if q else a
+            same(f"act, {cnt} x {inter}{', quantized' if q else ''}", out, want)
+            if not q:
+                x = flush(h[:, :inter]).astype(np.float64)
+                near("  in double", out.np[:, :inter], np.maximum(16 * np.tanh(x / 16), 0) ** 2, HALF, np.maximum(np.tanh(np.abs(x) / 16) ** 2 * 256, TINY))
+    h = (16 * np.arctanh(np.sqrt(np.minimum(middles(5, 4096), 250.5)) / 16)).astype(np.float32)
+    t, out = 16 * tanhf(h * np.float32(0.0625)), room(h.shape)
+    lib.stbl_ml5_act(out, 4096, dev(h), 4096, 4096, 5, 0, None)
+    sync()
+    same("act, to the last bit", out, bf16r(t * t))
+
+
+# ---- the residual and the norms ----
+
+
+def rms(x, eps):
+    """rsqrt(sum x^2 / D + eps)"""
+    return rsqrtf(block_sum(chain(threads(x), threads(x), 256)) / np.float32(x.shape[-1]) + np.float32(eps))[:, None]
+
+
+def norm(x, w, eps):
+    return bf16r(x * rms(x, eps) * w)
+
+
+def norm64(x, w, eps):
+    x = np.asarray(x, np.float64)
+    return x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * w
+
+
+def relative(name, out, want):
+    near(name, out, want, HALF, np.maximum(np.abs(want), TINY))
+
+
+def test_read():
+    for d, n in ((D, 7), (96, 3)):
+        S, f, w = np.stack([rows(n, d) for _ in range(3)], 1), values(3, lo=-1, hi=1), values(d, lo=-2, hi=2)
+        out = room((n, d))
+        lib.stbl_ml5_read(out, dev(S), f3(f), dev(w), 1e-5, d, n, None)
+        sync()
+        mix = np.float32(0)
+        for t in range(3):
+            mix = fma(f[t], S[:, t], mix)
+        same(f"read, {n} x {d}", out, norm(bf16r(mix), w, 1e-5))
+        relative("  in double", out, norm64(bf16r64(np.einsum("t,ntd->nd", f.astype(np.float64), S.astype(np.float64))), w, np.float32(1e-5)))
+    got, want = [], []
+    for _ in range(12):
+        S = values(1, 3, D) * np.float32([1, 2**-14, 2**-14])[:, None]
+        x = bf16r(S.sum(1))
+        w = (middles(D) / (x[0] * rms(x, 1e-5)[0].astype(np.float64))).astype(np.float32)
+        got.append(room((1, D)))
+        want.append(norm(x, w, 1e-5))
+        lib.stbl_ml5_read(got[-1], dev(S), f3((1, 1, 1)), dev(w), 1e-5, D, 1, None)
+    sync()
+    same("read, to the last bit", np.stack([g.np for g in got]), np.stack(want))
+
+
+def test_write():
+    for d, n in ((D, 7), (96, 3)):
+        S, u, wr, ret = np.stack([rows(n, d) for _ in range(3)], 1), rows(n, d), values(3, lo=-1, hi=1), values(3, lo=-1, hi=1)
+        out = room(S.shape)
+        out.np[...] = S
+        lib.stbl_ml5_write(out, dev(u), f3(wr), f3(ret), d, n, None)
+        sync()
+        a, b = u[:, None] * wr[None, :, None], S * ret[None, :, None]
+        same(f"write, {n} x 3 x {d}", out, bf16r(a + b))
+        near("  in double", out, a.astype(np.float64) + b, HALF, np.maximum(np.abs(a.astype(np.float64)) + np.abs(b), TINY))
+    S = values(4, 3, D)
+    u = ((middles(4, D) - S[:, 0] * ret[0].astype(np.float64)) / wr[0]).astype(np.float32)
+    out = room(S.shape)
+    out.np[...] = S
+    lib.stbl_ml5_write(out, dev(u), f3(wr), f3(ret), D, 4, None)
+    sync()
+    same("write, to the last bit", out, bf16r(u[:, None] * wr[None, :, None] + S * ret[None, :, None]))
+
+
+def centred(x):
+    """x less the mean of its row"""
+    s = np.float32(0)
+    for part in np.moveaxis(threads(x).reshape(len(x), -1, 256), 1, 0):
+        s = s + part
+    return x - (block_sum(s) / np.float32(x.shape[-1]))[:, None]
+
+
+def test_layernorm():
+    for d, n in ((D, 7), (300, 3)):
+        x, w, b = rows(n, d), values(d, lo=-2, hi=2), values(d, lo=-4, hi=0)
+        out = room((n, d))
+        lib.stbl_ml5_layernorm(out, dev(x), dev(w), dev(b), 1e-6, d, n, None)
+        sync()
+        c = centred(x)
+        same(f"layernorm, {n} x {d}", out, bf16r(c * rms(c, 1e-6) * w + b))
+        y = x.astype(np.float64)
+        y -= y.mean(-1, keepdims=True)
+        y = y / np.sqrt((y * y).mean(-1, keepdims=True) + np.float32(1e-6)) * w
+        near("  in double", out, y + b, HALF, np.abs(y) + np.abs(b))
+    got, want = [], []
+    for k in range(90):
+        x, w = column(k) + np.float32(k % 9), values(D, lo=-2, hi=2)
+        c = centred(x)
+        y = c * rms(c, 1e-6) * w
+        b = (middles(D) - y[0]).astype(np.float32)
+        got.append(room((1, D)))
+        want.append(bf16r(y + b))
+        lib.stbl_ml5_layernorm(got[-1], dev(x), dev(w), dev(b), 1e-6, D, 1, None)
+    sync()
+    same("layernorm, to the last bit", np.stack([g.np for g in got]), np.stack(want))
+
+
+def test_rmsn():
+    for d, n in ((D, 7), (768, 6), (4096, 1), (300, 3)):
+        a, b, c = (rows(n, d) + rng.standard_normal((n, d)).astype(np.float32) * 1e-3 for _ in range(3))  # (not BF16: rin rounds them)
+        w = values(d, lo=-2, hi=2)
+        x, wide = dev(np.concatenate([a, b], 1)), 2 * d
+        for rin in (1, 0):
+            rnd, rnd64 = (bf16r, bf16r64) if rin else (lambda v: v, lambda v: v)
+            out = room((n, d + 32))
+            want = out.np.copy()
+            lib.stbl_ml5_rmsn(out, d + 32, x, wide, dev(w), 1e-5, d, n, rin, None)
+            sync()
+            want[:, :d] = norm(rnd(a), w, 1e-5)
+            same(f"rmsn, {n} x {d}, rin {rin}", out, want)
+            relative("  in double", out.np[:, :d], norm64(rnd(a), w, np.float32(1e-5)))
+            for more in (None, c):
+                s = rnd(rnd(a) + b)
+                s = s if more is None else rnd(s + c)
+                out, res = room((n, d)), room((n, d))
+                lib.stbl_ml5_add_rmsn(out, res, dev(a), dev(b), None if more is None else dev(c), dev(w), 1e-5, d, n, rin, None)
+                sync()
+                same(f"add_rmsn of {2 if more is None else 3}, {n} x {d}, rin {rin}", out, norm(s, w, 1e-5))
+                same("  the residual", res, s)
+            out = room((n, d))
+            lib.stbl_ml5_add_rmsn(out, None, dev(a), dev(b), dev(c), dev(w), 1e-5, d, n, rin, None)
+            sync()
+            same("  without a residual to keep", out, norm(s, w, 1e-5))
+    got, want = [], []
+    for k in range(90):
+        x = column(k)
+        w = (middles(D) / np.where(x[0] == 0, 1, x[0] * rms(x, 1e-5)[0].astype(np.float64))).astype(np.float32)
+        got.append(room((1, D)))
+        want.append(norm(x, w, 1e-5))
+        lib.stbl_ml5_rmsn(got[-1], D, dev(x), D, dev(w), 1e-5, D, 1, 0, None)
+    sync()
+    same("rmsn, to the last bit", np.stack([g.np for g in got]), np.stack(want))
+
+
+def test_add():
+    for n in (1, 1000, 7 * D):
+        a, b = rows(1, n)[0], values(n)
+        out = room(n)
+        lib.stbl_ml5_add(out, dev(a), dev(b), n, None)
+        sync()
+        same(f"add, {n}", out, a + b)
+
+
+for name, f in list(globals().items()):
+    if name.startswith("test_") and (len(sys.argv) < 2 or any(name[5:].startswith(a) for a in sys.argv[1:])):
+        f()
+done()

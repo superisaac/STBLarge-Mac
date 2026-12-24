@@ -298,7 +298,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 7 项都已完成。每一项是什么，怎么检查过：
 
-1. **构建。** 在 Mac 上 `make -C stbl` 构建出 `libstbl-metal.dylib` 和 `libstbl.metallib`，目标文件在 `stbl/build/metal`。主机端是 CUDA 库里每个不含设备代码的单元，按 C++ 对着 `metal/shim` 编译。没有 Metal 版本的入口（现在 205 个）是一个抛出带自己名字的错误的函数（`metal/gen_stubs.sh`），其他任何未定义的符号都会让链接失败。`metal/test_library.py` 检查：库加载时每个符号都有着落，`stbl.h` 的 69 个函数都有定义，遇到不支持的模型会拒绝，报错里写明支持哪些。`make` 在 Linux 上执行的命令与移植前的相同（按 Linux 系统做 `make -n`，逐字比较）。
+1. **构建。** 在 Mac 上 `make -C stbl` 构建出 `libstbl-metal.dylib` 和 `libstbl.metallib`，目标文件在 `stbl/build/metal`。主机端是 CUDA 库里每个不含设备代码的单元，按 C++ 对着 `metal/shim` 编译。没有 Metal 版本的入口（现在 195 个）是一个抛出带自己名字的错误的函数（`metal/gen_stubs.sh`），其他任何未定义的符号都会让链接失败。`metal/test_library.py` 检查：库加载时每个符号都有着落，`stbl.h` 的 69 个函数都有定义，遇到不支持的模型会拒绝，报错里写明支持哪些。`make` 在 Linux 上执行的命令与移植前的相同（按 Linux 系统做 `make -n`，逐字比较）。
 2. **`doctor`。** 在 Mac 上它检查 macOS 版本与芯片、内存、页大小、Metal 工具链、库、Python 包、读速度；给了模型时，还检查它的文件，以及其中一个能否用 `F_NOCACHE` 打开。状态沿用 `docs/doctor.md` 的，该文档有 macOS 小节。GPU family 和 Metal 的工作集还没有放进去。
 3. 第 5.3 节的**读盘模块**。`metal/test_reader.cpp` 把 1 字节到 2 MiB 的随机块逐字节与文件对比：请求、预取和后台读一起进行，提升、取消和放弃的任务，读到文件末尾的短读，错误，以及完成数超过环容量的情形。它还检查这些读不进页缓存。在第 3.4 节的 48 GiB 文件上，引擎的读盘模块在 4 到 32 个读在途时是 6.12 到 6.15 GiB/s（`test_reader speed FILE`），与直接用 `pread` 的速度相当。
 4. 第 5.4 节的**内存估算**，由 `metal/test_memory.cpp` 检查：计数器对照 `vm_stat`，以及每一条限制。还没有用它载入过模型。
@@ -322,7 +322,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 ### 阶段 3：NemoChonk 的解码与预填，结果正确（L）
 
-1. 核函数按一次前向遇到它们的顺序来做：wide residual 的读和写（三条 BF16 流）、MXFP8 激活量化、clamped squared ReLU、Gated DeltaProduct（卷积、records、递推、gated norm）、带 fp8 缓存的稀疏 MQA 与 DSA indexer、router、被选中的专家的 MXFP4 乘积、RMSNorm 模块，以及输出头（`stbl_step` 返回它的 argmax）。这就是 M1 头文件里的 33 个入口，加上阶段 0 第 11 项列出的共享入口，再加 `prefill.cu` 的设备部分。M1 预填的两个 tensor core 形式（`stbl_ml5_xtc_limbs` 和 `stbl_ml5_xtc`）等到阶段 5 第 3 项：`STBL_ML5_PF_XTC=0` 改用 `stbl_ml5_xpf`，二者的输出逐位相同（`prefill.cu` 里这么写）。采样器（`core/sample.cu`）随阶段 4，草稿头的 leaf（`core/leaf.cu`）随草稿头。**目前：** 核函数共用的部分：`metal/ops/common.h`，内容是 `ops/common.cuh` 的辅助函数；`metal/ops/math.h`，内容是 `expf`、`tanhf` 和 `log1pf`，误差最多 1、1.34 和 1 个末位单位。`metal/test_math.cpp` 对全部 2^32 个 float 试过各种转换和这些函数，用时半分钟。
+1. 核函数按一次前向遇到它们的顺序来做：wide residual 的读和写（三条 BF16 流）、MXFP8 激活量化、clamped squared ReLU、Gated DeltaProduct（卷积、records、递推、gated norm）、带 fp8 缓存的稀疏 MQA 与 DSA indexer、router、被选中的专家的 MXFP4 乘积、RMSNorm 模块，以及输出头（`stbl_step` 返回它的 argmax）。这就是 M1 头文件里的 33 个入口，加上阶段 0 第 11 项列出的共享入口，再加 `prefill.cu` 的设备部分。M1 预填的两个 tensor core 形式（`stbl_ml5_xtc_limbs` 和 `stbl_ml5_xtc`）等到阶段 5 第 3 项：`STBL_ML5_PF_XTC=0` 改用 `stbl_ml5_xpf`，二者的输出逐位相同（`prefill.cu` 里这么写）。采样器（`core/sample.cu`）随阶段 4，草稿头的 leaf（`core/leaf.cu`）随草稿头。**目前：** 核函数共用的部分：`metal/ops/common.h`，内容是 `ops/common.cuh` 的辅助函数；`metal/ops/math.h`，内容是 `expf`、`tanhf` 和 `log1pf`，误差最多 1、1.34 和 1 个末位单位。`metal/test_math.cpp` 对全部 2^32 个 float 试过各种转换和这些函数，用时半分钟。M1 的入口里已有步骤 3.1b 的 10 个：wide residual、各个 norm、MXFP8、激活函数，以及主干权重的打包。`metal/test_mistral_kernels.py` 把它们与 numpy 里同样的算术逐位对比，也包括结果落在两个 BF16 值正中间附近的输入：这时舍入之前那些运算的最后一位才看得出来。有意放进去的 22 个错误，它每个都找得出。
 2. 每个核函数都带一个测试：对照 double 精度的 CPU 参考，也对照 CUDA 核函数在 DGX Spark 上产生的参考向量。转换（E4M3、E8M0、BF16）对它们的全部编码做测试，编码方向对全部 2^32 个 float 做测试。**目前：** CPU 这一侧已有，在 `metal/harness.py` 里：用 numpy 写出核函数的算术，包括每次舍入和每个加法顺序（只舍入一次的 `fma`、一个 warp 的求和），所以核函数可以逐位对比，旁边再放一个 double 的和。`metal/test_shim.py` 用精确的分数检查这套算术。参考向量要等阶段 0 第 11 项。
 3. 逐层预填是精确路径：`prefill.cu` 说它的每个输出与解码路径对那个位置算出的结果逐位相同。Metal 版本对它自己的解码路径保持这一性质。
 4. 全部用 `STBL_GRAPH=0`、`STBL_PDL=0`、`STBL_ML5_PF_XTC=0`（第 1 项）和 `STBL_CALIB=0`（校准是阶段 5 第 4 项）、不带草稿头（`STBL_DSPARK=0`）、不带图片来跑。
@@ -664,6 +664,8 @@ stbl/metal/
   gen_stubs.sh           为每个还没有 Metal 版本的入口生成一个会抛出错误的函数
   canary.metal           检查编译参数的核函数
   test_*.py, test_*.cpp  测试；test_programs.py 构建并运行其中的 C++ 程序，harness.py 供核函数的测试使用
+stbl/models/mistral_large5/
+  kernels_*.metal, *.mm  NemoChonk 的核函数，每个文件对应同名的 .cu 文件，以及它们的 launcher：ml5、ml5_mx、mtp
 stbl/Makefile            一个 Darwin 分支；Linux 的规则不动
 stbl/backends.py         后端表：CUDA、Metal
 stbl/doctor.py, serve.py macOS 分支
@@ -674,7 +676,7 @@ stbl/doctor.py, serve.py macOS 分支
 ```
 stbl/metal/ops/*.metal, ops/*.mm                         共享核函数，C 函数与 stbl/ops/*.cu 相同
 stbl/models/mistral_large5/
-  kernels_ml5*.metal, kernels_mtp.metal, kernels_vision.metal, *.mm
+  kernels_ml5_pf.metal, kernels_vision.metal, *.mm
 ```
 
 Makefile 的 Darwin 分支会收进这些目录里的每个 `.metal` 和 `.mm`。

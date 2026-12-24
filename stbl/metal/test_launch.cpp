@@ -60,7 +60,7 @@ struct Table {
     Row row[3];
     uint32_t *two[2][3];
 };
-constexpr MtlKernel k_args{"test_args"}, k_grid{"test_grid"}, k_add{"test_add"};
+constexpr MtlKernel k_args{"test_args"}, k_grid{"test_grid"}, k_add{"test_add"}, k_count{"test_count"};
 
 void test_arguments() {
     uint64_t *out = dev(std::vector<uint64_t>(24, 7));
@@ -142,6 +142,13 @@ void test_table() {
     CK(cudaFree(table)), CK(cudaFree(out));
 }
 
+void test_counters() {
+    uint32_t *up = dev<uint32_t>({5});
+    int *down = dev<int>({5});
+    launch(k_count, 40, 256, 0, g_st, up, down, 10000u);
+    say("10000 threads add to one counter and take from another", get(up, 1)[0] == 5 + 10000 * 9999 / 2 && get(down, 1)[0] == 5 - 10000);
+}
+
 template <class F>
 void refused(const std::string &what, const std::vector<std::string> &words, F f) {
     std::string text = "no error";
@@ -174,6 +181,10 @@ void test_refusals() {
     refused("a pointer to another type", {"argument 1: the launch passes a pointer to float, the kernel takes a pointer to uint32"}, [&] { launch(k_add, 1, 1, 0, g_st, (float *)d, 5u); });
     refused("a pointer to values for one to pointers", {"argument 1: the launch passes a pointer to uint32, the kernel takes a pointer to a struct of 8 bytes"},
             [&] { launch(MtlKernel{"test_table"}, 1, 1, 0, g_st, d, d, 1u); });
+    refused("a float for a counter", {"argument 1: the launch passes a pointer to float, the kernel takes a pointer to uint32"},
+            [&] { launch(k_count, 1, 1, 0, g_st, (float *)d, (int *)d, 1u); });
+    refused("a uint for a counter that is an int", {"argument 2: the launch passes a pointer to uint32, the kernel takes a pointer to int32"},
+            [&] { launch(k_count, 1, 1, 0, g_st, d, d, 1u); });
     refused("a value for a pointer", {"argument 1: the launch passes uint64, the kernel takes a pointer to uint32"}, [&] { launch(k_add, 1, 1, 0, g_st, (size_t)d, 5u); });
     refused("a kernel with two buffers", {"test_two_buffers", "something else than one struct"}, [&] { launch(MtlKernel{"test_two_buffers"}, 1, 1, 0, g_st, d, 5u); });
     refused("a kernel without a struct", {"test_no_struct", "something else than one struct"}, [&] { launch(MtlKernel{"test_no_struct"}, 1, 1, 0, g_st, d); });
@@ -212,6 +223,7 @@ int main(int, char **argv) {
         test_arguments();
         test_shapes();
         test_table();
+        test_counters();
         test_refusals();
         time_launches();
     } catch (const std::exception &e) {

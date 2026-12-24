@@ -152,7 +152,8 @@ $(MTL_OUT)/%.o: %.cu Makefile
 $(MTL_OUT)/%.o: %.cpp Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(MTL_CXXFLAGS) -c $< -o $@
-$(MTL_OUT)/%.o: %.mm Makefile
+# (by name: a kernel's launcher has the name of its .cu file)
+$(MTL_MM:%.mm=$(MTL_OUT)/%.o): $(MTL_OUT)/%.o: %.mm Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(MTL_CXXFLAGS) -fobjc-arc -c $< -o $@
 $(MTL_OUT)/model.o $(patsubst %.cpp,$(MTL_OUT)/%.o,$(wildcard metal/test_*.cpp)): $(MODELS_GEN)
@@ -169,7 +170,7 @@ MTL_METAL = $(filter-out metal/test_%,$(sort $(wildcard metal/*.metal metal/ops/
 MTL_FLAGS = -std=metal3.1 -O2 -fno-fast-math -ffp-contract=off
 $(MTL_OUT)/%.air: %.metal Makefile
 	@mkdir -p $(dir $@)
-	xcrun -sdk macosx metal $(MTL_FLAGS) -I. -MMD -MP -c $< -o $@
+	xcrun -sdk macosx metal $(MTL_FLAGS) -I. -MMD -MP -MF $@.d -c $< -o $@
 libstbl.metallib: $(MTL_METAL:%.metal=$(MTL_OUT)/%.air)
 	xcrun -sdk macosx metallib $^ -o $@
 $(MTL_OUT)/test_kernels.metallib: $(MTL_OUT)/metal/test_kernels.air
@@ -192,5 +193,5 @@ clean: clean-metal
 clean-metal:
 	rm -rf libstbl-metal.dylib libstbl.metallib $(MTL_OUT) gdec_cpu.o
 
--include $(MTL_OBJS:.o=.d) $(MTL_METAL:%.metal=$(MTL_OUT)/%.d) $(wildcard $(MTL_OUT)/metal/test_*.d)
+-include $(MTL_OBJS:.o=.d) $(MTL_METAL:%.metal=$(MTL_OUT)/%.air.d) $(wildcard $(MTL_OUT)/metal/test_*.d)
 endif

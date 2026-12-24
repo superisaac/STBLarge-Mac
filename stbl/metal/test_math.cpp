@@ -233,32 +233,46 @@ void three_arguments() {
         y.cpu[0] == 0 && y.cpu[2 * 4 + 1] == 0 && y.cpu[2 * 4 + 2] == 0 && y.cpu[4 * 4 + 2] == 0x1p-30f && y.cpu[2 * 4 + 3] == 0x1p-126f);
 }
 
+// The sum of 32 values: those 16 apart first, then 8, 4, 2 and 1
+float butterfly(const float *v) {
+    float s[32];
+    memcpy(s, v, sizeof s);
+    for (int o = 16; o > 0; o >>= 1)
+        for (int i = 0; i < o; i++) s[i] += s[i + o];
+    return s[0];
+}
+
 void warps() {
     std::mt19937_64 rng(7);
     std::string bad;
-    int sums = 0;
+    int warps = 0, other = 0;  // other: the sums that are not what a plain loop gives, so that the order shows
     for (const unsigned block : {32u, 64u, 256u, 1024u}) {
         const unsigned groups = 4096 / (block / 32), n = groups * block;
-        Shared<float> v(n), sum(n), most(n);
+        Shared<float> v(n), warp(n), most(n), whole(n), whole_most(n);
         for (unsigned i = 0; i < n; i++) {
             const uint64_t r = rng();
-            v.cpu[i] = number(((uint32_t)r & 0x807fffffu) | (127 - 12 + (uint32_t)(r >> 32) % 24) << 23);  // so that the order shows
+            v.cpu[i] = number(((uint32_t)r & 0x807fffffu) | (127 - 12 + (uint32_t)(r >> 32) % 24) << 23);
         }
-        launch(k_warp, groups, block, 0, nullptr, sum.gpu, most.gpu, v.gpu);
+        launch(k_warp, groups, block, 0, nullptr, warp.gpu, most.gpu, whole.gpu, whole_most.gpu, v.gpu);
         CK(cudaStreamSynchronize(nullptr));
-        unsigned other = 0;  // the warps whose sum in the lanes' order is another one
-        for (unsigned g = 0; g < n; g += 32, sums++) {
-            float s[32], m = -INFINITY, line = 0;
-            for (int i = 0; i < 32; i++) s[i] = v.cpu[g + i], m = fmaxf(m, s[i]), line += s[i];
-            for (int o = 16; o > 0; o >>= 1)
-                for (int i = 0; i < o; i++) s[i] += s[i + o];
-            for (int i = 0; i < 32; i++)
-                if (bits(sum.cpu[g + i]) != bits(s[0]) || most.cpu[g + i] != m) bad = " block " + std::to_string(block) + ", warp " + std::to_string(g / 32);
-            other += bits(line) != bits(s[0]);
+        for (unsigned g = 0; g < n; g += block) {
+            float all = 0, all_most = -INFINITY, line = 0;
+            for (unsigned w = g; w < g + block; w += 32, warps++) {
+                const float s = butterfly(v.cpu + w);
+                float m = -INFINITY;
+                for (int i = 0; i < 32; i++) m = fmaxf(m, v.cpu[w + i]), line += v.cpu[w + i];
+                for (int i = 0; i < 32; i++)
+                    if (bits(warp.cpu[w + i]) != bits(s) || most.cpu[w + i] != m) bad = " a warp in a block of " + std::to_string(block);
+                all += s, all_most = fmaxf(all_most, m);
+            }
+            for (unsigned i = 0; i < block; i++)
+                if (bits(whole.cpu[g + i]) != bits(all) || whole_most.cpu[g + i] != all_most) bad += " a block of " + std::to_string(block);
+            other += bits(all) != bits(line);
         }
-        if (other < 100) bad += " the numbers do not tell the order";
     }
-    say("warp_sum adds as CUDA's does, and warp_max finds the largest, in every lane", bad.empty(), bad.empty() ? std::to_string(sums) + " warps" : bad);
+    if (other < 1000) bad += " the numbers do not show the order";
+    say("the sums of a warp and of a block are added in CUDA's order, and every lane has them and the largest value", bad.empty(),
+        bad.empty() ? std::to_string(warps) + " warps" : bad.substr(0, 100));
 }
 
 }  // namespace

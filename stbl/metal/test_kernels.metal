@@ -117,6 +117,18 @@ kernel void test_table(constant TableArgs &a [[buffer(0)]], uint i [[thread_posi
     p[1] = p[0] * 3;
 }
 
+// Counters: to the launch, pointers to integers
+struct CountArgs {
+    device atomic_uint *up;
+    device atomic_int *down;
+    uint n;
+};
+kernel void test_count(constant CountArgs &a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if (i >= a.n) return;
+    atomic_fetch_add_explicit(a.up, i, memory_order_relaxed);
+    atomic_fetch_sub_explicit(a.down, 1, memory_order_relaxed);
+}
+
 // kernels that launch() cannot serve
 kernel void test_two_buffers(constant AddArgs &a [[buffer(0)]], constant uint &b [[buffer(1)]], uint i [[thread_position_in_grid]]) { a.p[i] = b; }
 kernel void test_no_struct(device uint *p [[buffer(0)]], uint i [[thread_position_in_grid]]) { p[i] = 1; }
@@ -164,11 +176,12 @@ kernel void test_math3(constant Math3Args &t [[buffer(0)]], uint i [[thread_posi
 }
 
 struct WarpArgs {
-    device float *sum, *most;
+    device float *warp, *most, *block, *block_most;
     device const float *v;
 };
-kernel void test_warp(constant WarpArgs &a [[buffer(0)]], uint group [[threadgroup_position_in_grid]], uint threads [[threads_per_threadgroup]],
-                      uint warp [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    const uint i = group * threads + warp * 32 + lane;
-    a.sum[i] = warp_sum(a.v[i]), a.most[i] = warp_max(a.v[i]);
+kernel void test_warp(constant WarpArgs &a [[buffer(0)]]) {
+    threadgroup float sh[32];
+    const uint i = blockIdx.x * blockDim.x + threadIdx_x();
+    a.warp[i] = warp_sum(a.v[i]), a.most[i] = warp_max(a.v[i]);
+    a.block[i] = block_sum(a.v[i], sh), a.block_most[i] = block_max(a.v[i], sh);
 }

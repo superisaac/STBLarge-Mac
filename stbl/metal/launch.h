@@ -74,6 +74,9 @@ struct MtlArgs {
 // pointers this function replaces with GPU addresses.
 void mtl_launch(const MtlKernel &k, dim3 grid, dim3 block, size_t smem, cudaStream_t st, unsigned char *args, size_t bytes, const MtlArg *arg, size_t n);
 
+// How many blocks of b threads n of them make
+#define GRID(n, b) (((n) + (b) - 1) / (b))
+
 // An empty grid (no work) is not launched, as on CUDA.
 template <class... A>
 void launch(const MtlKernel &k, dim3 grid, dim3 block, size_t smem, cudaStream_t st, const A &...a) {
