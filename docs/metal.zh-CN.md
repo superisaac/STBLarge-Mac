@@ -7,7 +7,7 @@ STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Met
 
 | 阶段 | 内容 | 规模 | 状态 |
 |---|---|---|---|
-| 0 | 用测量把待决的问题定下来 | M | 0.1 已有答案，只差“缓存大于这台 Mac 的工作集”这一种情形；0.2、0.3、0.5 和 0.7 已有答案；0.10 有了部分答案；其他预研还没做 |
+| 0 | 用测量把待决的问题定下来 | M | 0.1 已有答案，只差“缓存大于这台 Mac 的工作集”这一种情形；0.2、0.3、0.5、0.7 和 0.8 已有答案；0.10 有了部分答案；其他预研还没做 |
 | 1 | 不带 GPU 的 Mac 主机端：构建、`doctor`、读盘模块、内存估算 | M | 步骤 1.1 到 1.7 已完成。退出标准 E1 还差 `scripts/cmp_build.sh`，它要有 CUDA 工具链 |
 | 2 | Metal 上的 CUDA runtime（shim） | M | 已完成 |
 | 3 | NemoChonk 的解码与预填，结果正确 | L | 步骤 3.1a 到 3.1f 和 3.2 的 CPU 一侧已完成；其他步骤还没做 |
@@ -318,7 +318,18 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 5. **4 位解码核函数。** 见第 3.6 节。可以试的：在结果仍然精确的地方用打包的算术（一个 E2M1 值与一个 E4M3 值的乘积最多 6 位有效数字，所以在 `half` 里是精确的）、每个值更少的指令、在一步的各个位置上用 `simdgroup_matrix`（`kMaxPos` 是 8）、每个 threadgroup 处理更多行，以及 Xcode 里的 GPU 计数器。*完成标志：* 一个达到只读核函数 70% 或更高的核函数（这是建议的门槛），或者能解释这个上限的计数器数据。**已有答案**（3.6 节）：被选中的专家的乘积读到 82%。它解一个编码用的移位更少，而且一个 SIMD-group 有 4 行，共用读到的激活。
 6. **版本。** 最低的 macOS、Xcode 和 Metal 语言版本，以及最低的 Apple GPU family（这台 Mac 有 apple7 和 apple8）。在只装了 Command Line Tools 的 Mac 上，`makeLibrary(source:)` 能不能用？如果能，构建里就可以不要 Xcode（第 9 节问题 4）。*完成标志：* 写明的最低版本，以及在这个版本上跑过的测试。
 7. **GPU 时间上限。** 一个 command buffer 最长能跑多久，macOS 才会把它停掉；显示器与它共用 GPU。它决定预填怎么切分。*完成标志：* 实测的最长安全时长，以及切分的规则。**已有答案**（3.8 节）：command buffer 的长短没有影响，最长试到 0.5 s。要紧的是一个 threadgroup 跑多久：10 ms 以内，88 个 command buffer 一个都没有被停；400 个 threadgroup、每个 30 或 100 ms 时，15 个停了 3 个。规则：一个 threadgroup 最多跑 3 ms，这样显示器等得也短。所以，如果一个核函数的线程要逐个走过预填的各个位置（Gated DeltaProduct 的核函数就是这样），一次启动里的位置数就不能超过这段时间能走完的数目。预填本来就按每块 256 个位置工作（`STBL_PF_SUB`）；这合乎规则：那些核函数里最长的一次启动是 256 个位置的递推，总共才 0.72 ms（步骤 3.1d，在 macOS 27.3.1 上）。
-8. **Threadgroup 内存。** 把 M1 路径上的核函数请求的动态共享内存列出来（`ops/prefill_xsum.cu`、`ops/expert_cols.cu`、`kernels_ml5.cu`、`kernels_ml5_pf.cu`、`kernels_vision.cu` 等里的 `cudaFuncSetAttribute` 调用处），与 32 KiB 对照。*完成标志：* 需要换一种布局的那些核函数。
+8. **Threadgroup 内存。** 把 M1 路径上的核函数请求的动态共享内存列出来（`ops/prefill_xsum.cu`、`ops/expert_cols.cu`、`kernels_ml5.cu`、`kernels_ml5_pf.cu`、`kernels_vision.cu` 等里的 `cudaFuncSetAttribute` 调用处），与 32 KiB 对照。*完成标志：* 需要换一种布局的那些核函数。**已有答案：** M1 的一次运行会启动的核函数里，有 6 个用到的超过 32 KiB。CUDA 的数字从源码读出，包括静态数组；Metal 的数字是构建好的 pipeline 报告的。
+
+   | 核函数 | 放在里面的东西 | 字节 | 在 Metal 上 |
+   |---|---|---|---|
+   | `k_gemv_wv`：4096 行及以上、2 到 8 列的 BF16 乘积 | 权重 | 36,864 | 不用（步骤 3.1c） |
+   | `k_xpf`：预填里专家的乘积 | 激活 | 36,928 | 不用（步骤 3.1g） |
+   | `k_attn_mh`：预填里的注意力，一次 4 个头 | 概率、query、选中的行号 | 45,184 | 用解码的核函数，一次一个头：17,536 字节 |
+   | `k_idx_score_t`：预填里 indexer 的分数 | key 和 query | 67,584 | 用解码的核函数：2,048 字节 |
+   | `mv_attn`：图像塔的注意力 | key 和 value，各两块 | 69,632 | 还没有（步骤 4.3） |
+   | `mv_gemm`：图像塔的乘积 | 权重和激活，各三级、每级 32 个值 | 92,160 | 还没有（步骤 4.3） |
+
+   没有一个结果取决于这些内存。里面放的是输入的副本，为的是每个输入只读一次或提前读；`k_attn_mh` 里还有 4 个头而不是一个头的概率。所以用得更少的核函数也能给出同样的比特，处理文本的几个就是这样。图像塔里，`mv_gemm` 的一级是 30,720 字节，放得下。`mv_attn` 的一块 key 加一块 value 是 34,816 字节；去掉每行的填充就放得下，正好占满 32 KiB。`ops/prefill_xsum.cu` 和 `ops/expert_cols.cu` 里的调用处不在 M1 的路径上，因为它的专家有自己的核函数。
 9. **参考数据与速度协议。** M1 的官方实现要在一台装得下这个模型的机器上跑。有 DGX Spark 的人，对每个 prompt 把它跑两次（官方跑一次，官方再跑一次，如技术报告第 5.6 节所要求），并用同样的 prompt 跑 `main`。macOS 上速度检查的冷启动协议需要开一个 issue（CONTRIBUTING，“Same measurement”）。*完成标志：* 参考文件，以及这个 issue。
 10. **内存限制。** (a) 一个进程的 Metal 分配超过 `recommendedMaxWorkingSetSize` 时会怎样：报错、变慢，还是被换页？要测超过 24.96 GiB，得用内存更多的 Mac（第 3 节用的那台必须保持在它以下，如第 1 项所说）。(b) `MTLDevice.currentAllocatedSize` 是否跟着 shim 的分配走，从而让 shim 能守住预算？(c) macOS 的哪些计数器（`vm_statistics64` 里的空闲、inactive、speculative 和 purgeable 页数，压缩器，`memory_pressure`），能说明在读过分片的载入之后，能拿多少而不引起 swap？(d) M1 的固定部分：常驻权重、stage buffer，以及 `--ctx` 下的 KV 与状态 buffer。(e) `--cache-max-gib`、`--reserve`、`--headroom` 和 `--ctx` 是否只改变速度？*完成标志：* 预算的公式，以及它对 `run` 和 `serve` 的默认值，M1 能跑的最小内存，以及守住这些的测试。**目前已知：** (b) 它与分配完全一致。(c) 空闲页、文件页和 purgeable 页都可以拿来用而不引起 swap：三者共 13.45 GiB 时，一个逐步占用内存的程序在空闲页用完后，让 macOS 开始压缩其他程序的页；占到 10 GiB 时，系统的内存压力从正常变成警告；没有任何页被换出，程序结束 5 秒后压力恢复正常。(a)、(d)、(e) 还没有答案。
 11. **核函数清单与测试向量。** M1 的一次运行启动了哪些入口，CUDA 核函数读写的又是什么？阶段 3 第 1 项需要前者，阶段 3 第 2 项需要后者。在 DGX Spark 上用阶段 3 第 4 项的设置跑一次 M1，把对 `kernels.h` 里每个入口的每次启动都记录下来：名字、形状，以及它的输入与输出。*完成标志：* 入口清单（共享的和 M1 的），每个都带它被调用时的形状，以及记录下来的输入与输出，作为核函数测试要读的向量。记录用的工具是探测程序，不放进仓库。
@@ -656,7 +667,7 @@ flowchart LR
 | 指针模型与驻留 | 一个核函数通过地址表读了 64,000 块 buffer。核函数拿到错误的地址时会用 0 去计算，没有任何报告。 | 阶段 0 第 1 项：launcher 检查每个指针。核函数的测试对比每一个输出。 |
 | CPU 能看到什么，什么时候看到 | 只有放在 command buffer 末尾的信号，才会在后面的工作还在跑时就到（第 3.5 节）。 | 阶段 0 第 2 项：record 结束 command buffer |
 | 舍入 | Metal 不特别指定就按 fast math 编译。库函数在末位上可能与 CUDA 的不一致。 | 编译参数和 canary（第 5.3 节）；阶段 0 第 4 项 |
-| 32 KiB 的 threadgroup 内存 | CUDA 核函数在 39 处申请了更多。 | 阶段 0 第 8 项 |
+| 32 KiB 的 threadgroup 内存 | M1 的 CUDA 核函数有 6 个用得更多。处理文本的 4 个已有 Metal 的做法，最多用 17.5 KB；处理图像的 2 个还没有。 | 阶段 0 第 8 项；步骤 4.3 |
 | 会被 macOS 停掉的 GPU 工作 | threadgroup 跑 30 ms 或更久的启动，有一些被停掉了。由短 threadgroup 组成的长 command buffer，试到 0.5 s 都没有被停（3.8 节）。 | 阶段 0 第 7 项：threadgroup 最多 3 ms |
 | 工具链 | 测的这台 Mac 有 Xcode 27.2 及其 Metal 工具链。系统自带的 Python 是 3.9.6，而项目要求 3.12。 | 阶段 0 第 6 项；`doctor` 指出缺的是哪一块 |
 | 只有一台机器 | 只测了一台 32 GiB 的 M2 Max 和一块 SSD。其他芯片、内存大小和 SSD 都没有测。 | 最低要求在阶段 0 第 6 项里定，每个调过的常数都写明是哪台 Mac。 |
