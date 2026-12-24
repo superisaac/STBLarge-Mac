@@ -55,6 +55,11 @@ inline float e8m0(uint s) { return as_type<float>(s << 23); }
 
 // The value of an E4M3 code: as a half its bits mean 2^-8 of it, subnormal numbers too. (The NaN codes 0x7f and 0xff give +-480.)
 inline float e4m3_value(uint c) { return float(as_type<half>(ushort((c & 0x7f) << 7 | (c & 0x80) << 8))) * 256.f; }
+// The values of the 4 codes in a word, the lowest byte's first
+inline float4 e4m3x4(uint v) {
+    const half2 a = as_type<half2>((v & 0x007f007fu) << 7 | (v & 0x00800080u) << 8), b = as_type<half2>((v & 0x7f007f00u) >> 1 | (v & 0x80008000u));
+    return float4(half4(a.x, b.x, a.y, b.y)) * 256.f;
+}
 
 // The E4M3 value nearest to x, ties to even, x within +-448: behind the sum with 2^20 times the power of two below |x| (2^-6 for
 // the subnormal numbers) there is room for 3 bits after the first.

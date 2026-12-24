@@ -181,6 +181,11 @@ void codes() {
         if (y.cpu[c] != bits((float)(c & 128 ? -v : v))) bad += " " + std::to_string(c);
     }
     say("e4m3_value of the 256 codes", bad.empty(), bad);
+    std::vector<uint32_t> value(y.cpu, y.cpu + 256);
+    run(13);
+    for (int i = 0; i < 1024; i++)
+        if (y.cpu[i] != value[i % 256]) bad += " " + std::to_string(i);
+    say("e4m3x4 of each code in each of its 4 places", bad.empty(), bad.substr(0, 60));
     run(11);
     for (int c = 0; c < 256; c++)
         if (number(y.cpu[c]) != (float)(c ? ldexp(1.0, c - 127) : 0.0)) bad += " " + std::to_string(c);  // (255: infinity)

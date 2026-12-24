@@ -8,12 +8,6 @@ D = 3072  # the model's width
 F3 = struct("Ml5F3", [("v", ctypes.c_float * 3)])
 HALF = 2.0**-8 * 1.0001  # half a unit of BF16, relative, and the float32 arithmetic before the rounding
 TINY = 2.0**-126 / HALF  # with it as the least scale an error of 2^-126 is allowed: smaller results are 0
-rng = np.random.default_rng(31)
-
-
-def values(*shape, lo=-8, hi=4):
-    """BF16 values of both signs, their magnitudes from 2^lo to 2^hi"""
-    return bf16r((np.exp2(rng.uniform(lo, hi, shape)) * rng.choice((-1, 1), shape)).astype(np.float32))
 
 
 def rows(n, d):
@@ -38,7 +32,7 @@ def column(k):
     then make the sum of the squares."""
     x = np.zeros((1, D), np.float32)
     at = slice(None) if k % 3 == 0 else slice(int(rng.integers(256)), None, 256)
-    x[:, at] = values(*x[:, at].shape, lo=-2) * rng.uniform(1, 2, x[:, at].shape).astype(np.float32)
+    x[:, at] = floats(*x[:, at].shape, lo=-2)
     return x
 
 
@@ -125,6 +119,29 @@ def test_weight():
         d, e = room((r, k), np.uint8), room((r, k // 32), np.uint8)
         bad = lib.stbl_ml5_mx_pack(d, e, dev(bf16(np.full((r, k), 1.5))), dev(np.ones((r, k // 32), np.float32)), r, k, None)
         same(f"mx_pack, {r} x {k}", d, np.full((r, k), 0x3C, np.uint8))
+
+
+def test_products():
+    for r, k, ns in ((1, 32, (1, 8)), (5, 96, (1, 2, 3)), (72, 3072, range(1, 9)), (130, 4096, (1, 4)), (3072, 64, (1, 2))):
+        codes = rng.integers(0, 256, (r, k), np.uint8)
+        codes[codes & 127 == 127] = 5  # (no NaN)
+        half = k // 64
+        exps = np.concatenate([rng.integers(100, 135, (r, half), np.uint8)] * 2 + [rng.integers(100, 135, (r, k // 32 - 2 * half), np.uint8)], 1)
+        take_back(codes, lambda c: c ^ 128)
+        w = E4M3[codes] * np.repeat(e8m0(exps), 32, 1)
+        x = twice(mx_qdq(values(8, k)) if r % 2 else floats(8, k))  # (the model's are MXFP8)
+        dc, de, dw, dx = dev(codes), dev(exps), dev(bf16(w)), dev(x)
+        want = bf16r(dots(w, x))
+        for n in ns:
+            y, s, b = room((n, r)), room((n, r)), room((n, r))
+            lib.stbl_ml5_mx_gemv(y, dc, de, dx, r, k, n, None)
+            lib.stbl_ml5_mx_gemv_strided(s, dc, de, dx, r, k, n, None)
+            lib.stbl_gemv_bf16_n(b, dw, dx, k, r, k, 1, 0, n, None)
+            sync()
+            same(f"mx_gemv, {r} x {k}, {n} columns", y, want[:n])
+            same("  strided", s, want[:n])
+            same("  on the BF16 matrix of the same values", b, want[:n])
+        product("  in double", y, w, x[:n], 1 + HALF)
 
 
 def test_act():
@@ -292,7 +309,4 @@ def test_add():
         same(f"add, {n}", out, a + b)
 
 
-for name, f in list(globals().items()):
-    if name.startswith("test_") and (len(sys.argv) < 2 or any(name[5:].startswith(a) for a in sys.argv[1:])):
-        f()
-done()
+tests(globals())

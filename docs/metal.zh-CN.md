@@ -1,7 +1,7 @@
 <!-- docs/metal.md is this page in English: change them together. -->
 # macOS 上的 Metal：计划
 
-STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Metal 在 Apple 芯片的 Mac 上运行的计划。**还没有任何模型能在 Mac 上跑。** 已经有的是：引擎的库能在 macOS 上构建和加载，读盘模块和内存估算在那里能用，`stblarge doctor` 会检查一台 Mac。模型的核函数还没有一个有 Metal 版本。
+STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Metal 在 Apple 芯片的 Mac 上运行的计划。**还没有任何模型能在 Mac 上跑。** 已经有的是：引擎的库能在 macOS 上构建和加载，读盘模块和内存估算在那里能用，`stblarge doctor` 会检查一台 Mac。第一个模型的核函数有一部分已有 Metal 版本。
 
 [第 3 节](#3-实测结果)是在一台 Mac 上测得的，每一行都写明了是怎么测的。[第 6 节](#6-各阶段)里，做完的项写明做了什么、怎么检查过。其余都是计划、提议或待决的问题，并且会注明是哪一种。一个阶段完成后，它那一节会改写成实际检查过的内容，这个文件也就变成 macOS 移植的文档。README 把“AMD 与 macOS 端的适配，社区在做”列为进行中；本文是 macOS 这一半的提案。
 
@@ -10,7 +10,7 @@ STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Met
 | 0 | 用测量把待决的问题定下来 | M | 0.1 已有答案，只差“缓存大于这台 Mac 的工作集”这一种情形；0.2 和 0.3 已有答案；0.10 有了部分答案；其他预研还没做 |
 | 1 | 不带 GPU 的 Mac 主机端：构建、`doctor`、读盘模块、内存估算 | M | 步骤 1.1 到 1.7 已完成。退出标准 E1 还差 `scripts/cmp_build.sh`，它要有 CUDA 工具链 |
 | 2 | Metal 上的 CUDA runtime（shim） | M | 已完成 |
-| 3 | NemoChonk 的解码与预填，结果正确 | L | 未开始 |
+| 3 | NemoChonk 的解码与预填，结果正确 | L | 步骤 3.1a 到 3.1c 和 3.2 的 CPU 一侧已完成；其他步骤还没做 |
 | 4 | Mac 上的 `run` 与 `serve` | M | 未开始 |
 | 5 | 速度 | L | 未开始 |
 | 6 | 更多模型 | 每个 L | 未开始 |
@@ -298,7 +298,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 7 项都已完成。每一项是什么，怎么检查过：
 
-1. **构建。** 在 Mac 上 `make -C stbl` 构建出 `libstbl-metal.dylib` 和 `libstbl.metallib`，目标文件在 `stbl/build/metal`。主机端是 CUDA 库里每个不含设备代码的单元，按 C++ 对着 `metal/shim` 编译。没有 Metal 版本的入口（现在 195 个）是一个抛出带自己名字的错误的函数（`metal/gen_stubs.sh`），其他任何未定义的符号都会让链接失败。`metal/test_library.py` 检查：库加载时每个符号都有着落，`stbl.h` 的 69 个函数都有定义，遇到不支持的模型会拒绝，报错里写明支持哪些。`make` 在 Linux 上执行的命令与移植前的相同（按 Linux 系统做 `make -n`，逐字比较）。
+1. **构建。** 在 Mac 上 `make -C stbl` 构建出 `libstbl-metal.dylib` 和 `libstbl.metallib`，目标文件在 `stbl/build/metal`。主机端是 CUDA 库里每个不含设备代码的单元，按 C++ 对着 `metal/shim` 编译。没有 Metal 版本的入口（现在 188 个）是一个抛出带自己名字的错误的函数（`metal/gen_stubs.sh`），其他任何未定义的符号都会让链接失败。`metal/test_library.py` 检查：库加载时每个符号都有着落，`stbl.h` 的 69 个函数都有定义，遇到不支持的模型会拒绝，报错里写明支持哪些。`make` 在 Linux 上执行的命令与移植前的相同（按 Linux 系统做 `make -n`，逐字比较）。
 2. **`doctor`。** 在 Mac 上它检查 macOS 版本与芯片、内存、页大小、Metal 工具链、库、Python 包、读速度；给了模型时，还检查它的文件，以及其中一个能否用 `F_NOCACHE` 打开。状态沿用 `docs/doctor.md` 的，该文档有 macOS 小节。GPU family 和 Metal 的工作集还没有放进去。
 3. 第 5.3 节的**读盘模块**。`metal/test_reader.cpp` 把 1 字节到 2 MiB 的随机块逐字节与文件对比：请求、预取和后台读一起进行，提升、取消和放弃的任务，读到文件末尾的短读，错误，以及完成数超过环容量的情形。它还检查这些读不进页缓存。在第 3.4 节的 48 GiB 文件上，引擎的读盘模块在 4 到 32 个读在途时是 6.12 到 6.15 GiB/s（`test_reader speed FILE`），与直接用 `pread` 的速度相当。
 4. 第 5.4 节的**内存估算**，由 `metal/test_memory.cpp` 检查：计数器对照 `vm_stat`，以及每一条限制。还没有用它载入过模型。
@@ -322,7 +322,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 ### 阶段 3：NemoChonk 的解码与预填，结果正确（L）
 
-1. 核函数按一次前向遇到它们的顺序来做：wide residual 的读和写（三条 BF16 流）、MXFP8 激活量化、clamped squared ReLU、Gated DeltaProduct（卷积、records、递推、gated norm）、带 fp8 缓存的稀疏 MQA 与 DSA indexer、router、被选中的专家的 MXFP4 乘积、RMSNorm 模块，以及输出头（`stbl_step` 返回它的 argmax）。这就是 M1 头文件里的 33 个入口，加上阶段 0 第 11 项列出的共享入口，再加 `prefill.cu` 的设备部分。M1 预填的两个 tensor core 形式（`stbl_ml5_xtc_limbs` 和 `stbl_ml5_xtc`）等到阶段 5 第 3 项：`STBL_ML5_PF_XTC=0` 改用 `stbl_ml5_xpf`，二者的输出逐位相同（`prefill.cu` 里这么写）。采样器（`core/sample.cu`）随阶段 4，草稿头的 leaf（`core/leaf.cu`）随草稿头。**目前：** 核函数共用的部分：`metal/ops/common.h`，内容是 `ops/common.cuh` 的辅助函数；`metal/ops/math.h`，内容是 `expf`、`tanhf` 和 `log1pf`，误差最多 1、1.34 和 1 个末位单位。`metal/test_math.cpp` 对全部 2^32 个 float 试过各种转换和这些函数，用时半分钟。M1 的入口里已有步骤 3.1b 的 10 个：wide residual、各个 norm、MXFP8、激活函数，以及主干权重的打包。`metal/test_mistral_kernels.py` 把它们与 numpy 里同样的算术逐位对比，也包括结果落在两个 BF16 值正中间附近的输入：这时舍入之前那些运算的最后一位才看得出来。有意放进去的 22 个错误，它每个都找得出。
+1. 核函数按一次前向遇到它们的顺序来做：wide residual 的读和写（三条 BF16 流）、MXFP8 激活量化、clamped squared ReLU、Gated DeltaProduct（卷积、records、递推、gated norm）、带 fp8 缓存的稀疏 MQA 与 DSA indexer、router、被选中的专家的 MXFP4 乘积、RMSNorm 模块，以及输出头（`stbl_step` 返回它的 argmax）。这就是 M1 头文件里的 33 个入口，加上阶段 0 第 11 项列出的共享入口，再加 `prefill.cu` 的设备部分。M1 预填的两个 tensor core 形式（`stbl_ml5_xtc_limbs` 和 `stbl_ml5_xtc`）等到阶段 5 第 3 项：`STBL_ML5_PF_XTC=0` 改用 `stbl_ml5_xpf`，二者的输出逐位相同（`prefill.cu` 里这么写）。采样器（`core/sample.cu`）随阶段 4，草稿头的 leaf（`core/leaf.cu`）随草稿头。**目前：** 核函数共用的部分：`metal/ops/common.h`，内容是 `ops/common.cuh` 的辅助函数；`metal/ops/math.h`，内容是 `expf`、`tanhf` 和 `log1pf`，误差最多 1、1.34 和 1 个末位单位。`metal/test_math.cpp` 对全部 2^32 个 float 试过各种转换和这些函数，用时半分钟。M1 的入口里已有步骤 3.1b 的 10 个：wide residual、各个 norm、MXFP8、激活函数，以及主干权重的打包。`metal/test_mistral_kernels.py` 把它们与 numpy 里同样的算术逐位对比，也包括结果落在两个 BF16 值正中间附近的输入：这时舍入之前那些运算的最后一位才看得出来。有意放进去的 22 个错误，它每个都找得出。步骤 3.1c 有 8 个入口：一个矩阵与 1 到 8 列的乘积，BF16 和 MXFP8 权重共用一个模板（`metal/ops/gemv.h`），以及 embedding 和 router 的分数。它们的测试（共享核函数的在 `metal/test_ops.py`）还用了会把先前加上的再减掉的行：剩下的只有舍入误差，加法的顺序和每个 `fma` 都从中看得出来。有意放进去的 16 个错误，这些测试每个都找得出。
 2. 每个核函数都带一个测试：对照 double 精度的 CPU 参考，也对照 CUDA 核函数在 DGX Spark 上产生的参考向量。转换（E4M3、E8M0、BF16）对它们的全部编码做测试，编码方向对全部 2^32 个 float 做测试。**目前：** CPU 这一侧已有，在 `metal/harness.py` 里：用 numpy 写出核函数的算术，包括每次舍入和每个加法顺序（只舍入一次的 `fma`、一个 warp 的求和），所以核函数可以逐位对比，旁边再放一个 double 的和。`metal/test_shim.py` 用精确的分数检查这套算术。参考向量要等阶段 0 第 11 项。
 3. 逐层预填是精确路径：`prefill.cu` 说它的每个输出与解码路径对那个位置算出的结果逐位相同。Metal 版本对它自己的解码路径保持这一性质。
 4. 全部用 `STBL_GRAPH=0`、`STBL_PDL=0`、`STBL_ML5_PF_XTC=0`（第 1 项）和 `STBL_CALIB=0`（校准是阶段 5 第 4 项）、不带草稿头（`STBL_DSPARK=0`）、不带图片来跑。
@@ -341,7 +341,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 ### 阶段 5：速度（L）
 
 1. 往返，第一版移植接受它（阶段 0 第 3 项）：在有 Metal 4 的 macOS 上用它的 queue，以及 GPU 端的专家缓存查找。
-2. 解码核函数，达到阶段 0 第 5 项的门槛。
+2. 解码核函数，达到阶段 0 第 5 项的门槛。**目前：** 步骤 3.1c 的稠密乘积在只有一列、矩阵又不小时已经达到。通过库来调用，18528 × 3072 的 BF16 乘积读到 333 GiB/s，12288 × 3072 的 MXFP8 乘积读到 295，而只读的核函数是 344（3.1 节）。让它们变快的有两点：每行 8 个线程，每个线程负责 4 个 lane；4 个 32 值的块的 load 一起发出。小矩阵的时间花在等自己的 load 上（BF16 的 512 × 3072：19 µs，156 GiB/s）。8 列用的时间，BF16 是一列的 1.7 倍，MXFP8 是 4.3 倍；等有了草稿头、一步里有几个位置时，这一点就重要了。
 3. 基于 `simdgroup_matrix` 的预填。CUDA 的 tensor core 预填把每个对齐的 32 个乘积块精确地按整数相加（`kernels_ml5_xtc.cu`、`ops/prefill_xsum.cu`）。Metal 版本需要自己对累加做出论证，并用专门构造来击穿它的输入去测，而不是假定它成立。
 4. 校准（`core/calib.cu`）、对照 swap 与内存压力的缓存估算、预取深度，以及读与计算的重叠（第 3.4 节：16 个读线程在跑时，GPU 慢了约 4%）。
 5. 调过的常数，每个都写明是在哪台 Mac 上调的。
@@ -661,6 +661,8 @@ stbl/metal/
   img_area.cpp           OpenCV 的 INTER_AREA，比特与它的 Linux 构建相同
   launch.h, launch.cpp   Metal 核函数的 launch()，以及对参数的检查
   ops/common.h, math.h   核函数共用的部分：ops/common.cuh 的辅助函数，以及库函数
+  ops/gemv.h             一个矩阵与 1 到 8 列的乘积，权重可以是任何格式
+  ops/*.metal, ops/*.mm  共享核函数与它们的 launcher，C 函数与 stbl/ops/*.cu 相同：gemv_n、embed、router_sigmoid
   gen_stubs.sh           为每个还没有 Metal 版本的入口生成一个会抛出错误的函数
   canary.metal           检查编译参数的核函数
   test_*.py, test_*.cpp  测试；test_programs.py 构建并运行其中的 C++ 程序，harness.py 供核函数的测试使用
@@ -674,7 +676,7 @@ stbl/doctor.py, serve.py macOS 分支
 核函数部分的提议：
 
 ```
-stbl/metal/ops/*.metal, ops/*.mm                         共享核函数，C 函数与 stbl/ops/*.cu 相同
+stbl/metal/ops/*.metal, ops/*.mm                         一次运行会用到的其他共享核函数
 stbl/models/mistral_large5/
   kernels_ml5_pf.metal, kernels_vision.metal, *.mm
 ```

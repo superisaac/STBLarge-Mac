@@ -130,10 +130,10 @@ def dev(a, dtype=None, pinned=False):
     return m
 
 
-def room(shape, dtype=np.float32):
+def room(shape, dtype=np.float32, pinned=False):
     """Device memory for what a kernel writes: all of its bytes are 0xa5, and those of a margin on either side, which same() and near()
     look at when they are given the memory itself. A value that a kernel leaves out shows, and so does one that it writes elsewhere."""
-    m = Mem(shape, dtype, margin=16384)
+    m = Mem(shape, dtype, pinned, margin=16384)
     for a in (*m.margins, m.np.reshape(-1).view(np.uint8)):
         a[...] = 0xA5
     return m
@@ -282,6 +282,42 @@ def dot(x, w):
     return warp_sum(chain(x, w))
 
 
+def dots(w, x):
+    """[columns][rows]: every row of w times every row of x."""
+    return np.stack([dot(c[None], w) for c in x])
+
+
+# ---- inputs ----
+
+rng = np.random.default_rng(31)
+
+
+def values(*shape, lo=-8, hi=4):
+    """BF16 values of both signs, their magnitudes from 2^lo to 2^hi"""
+    return bf16r((np.exp2(rng.uniform(lo, hi, shape)) * rng.choice((-1, 1), shape)).astype(np.float32))
+
+
+def floats(*shape, lo=-8, hi=4):
+    """The same with all the bits of a float32, so that their products are not exact"""
+    return values(*shape, lo=lo, hi=hi) * rng.uniform(1, 2, shape).astype(np.float32)
+
+
+def take_back(w, minus=np.negative):
+    """The second half of every other row of a matrix becomes the first one with the signs changed. With twice() of the columns each lane
+    then takes away what it added, and only the rounding errors of the additions are left: they show their order, and each fma."""
+    half = w.shape[1] // 64 * 32
+    if half:
+        w[1::2, half : 2 * half] = minus(w[1::2, :half])
+        w[1::2, 2 * half :] = 0
+    return w
+
+
+def twice(x):
+    half = x.shape[1] // 64 * 32
+    x[:, half : 2 * half] = x[:, :half]
+    return x
+
+
 # ---- results ----
 
 _failed = 0
@@ -326,6 +362,22 @@ def near(name, got, want, tol, scale=None):
     err = np.abs(got - want)
     worst = float(np.max(err / (np.maximum(np.max(np.abs(want)), 1e-300) if scale is None else scale))) if got.size else 0.0
     return say(name, bool(worst <= tol), f"the largest error is {worst:.2e}, allowed {tol:.1e}")
+
+
+def product(name, got, w, x, scale=1):
+    """The products of matrix w and the columns x against double: within the roundings of the longest chain of additions, and scale times
+    a result."""
+    w, x = w.astype(np.float64), x.astype(np.float64)
+    want = x @ w.T
+    near(name, got, want, 1, (w.shape[1] / 32 + 6) * 2.0**-24 * (np.abs(x) @ np.abs(w).T) + (scale - 1) * np.abs(want) + 1e-37)
+
+
+def tests(names):
+    """Runs the functions test_* of the module, or those whose names begin with one of the arguments, and ends the program."""
+    for name, f in list(names.items()):
+        if name.startswith("test_") and (len(sys.argv) < 2 or any(name[5:].startswith(a) for a in sys.argv[1:])):
+            f()
+    done()
 
 
 def done():
