@@ -2,7 +2,8 @@
 //
 // A stream is a command queue with at most one open command buffer, and in it at most one open serial compute encoder, where the
 // launches go in order. The GPU starts on them when the command buffer is committed: at a record, a query or a synchronization of the
-// stream. Kernels reach memory by its address, which Metal does not follow, so the encoders of a stream are ordered by a fence.
+// stream, or when it holds kMaxLaunches. Kernels reach memory by its address, which Metal does not follow, so the encoders of a stream are
+// ordered by a fence.
 //
 // Every command buffer ends with a signal of its stream's shared event, whose value is the command buffer's number. So a cudaEvent_t is
 // a stream's shared event and a number, and a record ends the command buffer. That is what lets the host go on in time: it sees
@@ -31,6 +32,11 @@
 #include "metal/stream.h"
 
 namespace {
+
+// The most launches in a command buffer. A prefill makes hundreds between two synchronizations, seconds of work, and what macOS does with a
+// command buffer that long was not tried (docs/metal.md, section 3.8). 64 of a prefill's took 0.12 s on an M2 Max. No step of the decode got
+// slower by it.
+constexpr size_t kMaxLaunches = 64;
 
 // A command buffer that was committed. It keeps what it uses alive, for the command buffers here do not (…WithUnretainedReferences).
 struct Flight {
@@ -249,6 +255,7 @@ cudaError_t encode(CUstream_st &s, const MtlPipeline &p, const unsigned groups[3
         [s.enc setBytes:args length:bytes atIndex:0];
         [s.enc dispatchThreadgroups:MTLSizeMake(groups[0], groups[1], groups[2]) threadsPerThreadgroup:MTLSizeMake(threads[0], threads[1], threads[2])];
         s.kernels.push_back(p.name.c_str());
+        if (s.kernels.size() == kMaxLaunches) commit(s);
     }
     return cudaSuccess;
 }

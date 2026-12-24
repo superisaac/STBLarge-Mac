@@ -1,8 +1,9 @@
-"""NemoChonk on Metal (docs/metal.md, step 3.4): the engine loads a small checkpoint with the model's layers and random weights
-(small_model.py) and decodes text with it.
+"""NemoChonk on Metal (docs/metal.md, steps 3.3 and 3.4): the engine loads a small checkpoint with the model's layers and random
+weights (small_model.py), and prefills and decodes text with it.
 
   reference   the streams after every block, and the logits, against the reference in PyTorch (ref/run_ref_nemochonk.py) on the CPU
   batches     1 to 8 positions at once, rollbacks and a new start, against one position at a time: the same bits
+  prefill     the layer-wise prefill, of other lengths, in other passes and pieces, against the same
   memory      other sizes of the expert cache and of --ctx: the same bits, and the buffers within the limit
 
   python3 stbl/metal/test_model.py [NAME...]    needs numpy, torch and safetensors
@@ -44,8 +45,14 @@ class Engine:
     def step_n(self, tokens):
         """The same with all the positions in one pass"""
         logits, after = np.empty((len(tokens), self.vocab), np.float32), np.empty(len(tokens), np.int32)
-        self._did(lib.stbl_step_n(self.m, np.int32(tokens).ctypes.data, len(tokens), logits.ctypes.data, after.ctypes.data))
+        self._did(lib.stbl_step_n(self.m, (ctypes.c_int * len(tokens))(*tokens), len(tokens), logits.ctypes.data, after.ctypes.data))
         return after.tolist(), logits
+
+    def prefill(self, tokens):
+        """The same through the layer-wise prefill, which from 64 positions on takes them all through a layer before the next one: the
+        greedy token after the last position and its logits"""
+        logits = np.empty(self.vocab, np.float32)
+        return self._did(lib.stbl_prefill(self.m, (ctypes.c_int * len(tokens))(*tokens), len(tokens), logits.ctypes.data)), logits
 
     def close(self):
         lib.stbl_close(self.m)
@@ -139,6 +146,35 @@ def test_batches():
         lib.stbl_rollback(e.m, keep)
         same("  the others taken back, the positions after them", e.step(TOKENS[lib.stbl_pos(e.m) :])[1], logits[16 + keep :])
     e.close()
+
+
+def test_prefill():
+    tokens = [int(t) for t in np.random.default_rng(4).integers(0, 1024, 508)]
+    e = Engine(512, 450)
+    after, logits = e.step(tokens)
+
+    def check(name, n):  # n positions from where the engine is, and 8 after them, which need all that the prefill left
+        at = lib.stbl_pos(e.m) + n
+        token, last = e.prefill(tokens[at - n : at])
+        same(name, np.concatenate([last[None], e.step_n(tokens[at : at + 8])[1]]), logits[at - 1 : at + 8])
+        say("  the greedy token", token == after[at - 1])
+
+    for n in 64, 255, 256, 257, 500:  # (256 positions at a time, and the experts' work in groups of 2,048 positions and ranks)
+        lib.stbl_reset(e.m)
+        check(f"a prefill of {n} positions and 8 after it", n)
+    e.close()
+    e = Engine(512, 400, STBL_PF_SUB="50")
+    for keep in 1, 5, 8:  # the Gated DeltaProduct takes the last positions' records into its state when it is known how many of them stay
+        lib.stbl_reset(e.m)
+        e.step_n(tokens[:8]), e.step_n(tokens[8 : 8 + keep] + [5] * (8 - keep)), lib.stbl_rollback(e.m, keep)
+        check(f"50 positions at a time: after 8 positions and {keep} of another 8, a prefill of 120", 120)
+        check("  and one of 150 after that", 150)
+    e.close()
+    for text, slots, settings in (("100 positions a pass", 400, {"STBL_PREFILL_MAX": "100"}),
+                                  ("a cache of 65 experts, which leaves room for passes of fewer positions", 65, {})):
+        e = Engine(512, slots, **settings)
+        check(f"{text}: a prefill of 500 positions and 8 after it", 500)
+        e.close()
 
 
 def test_memory():

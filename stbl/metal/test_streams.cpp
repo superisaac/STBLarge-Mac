@@ -124,9 +124,18 @@ void test_order() {
             if (cut && k % cut == 0) CK(cudaEventRecord(e, s));
         }
         CK(cudaMemcpyAsync(got.data(), x[launches & 1], n * 4, cudaMemcpyDeviceToHost, s));
-        say(std::to_string(launches) + " launches, each on the last one's output, " + (cut ? "a record after each " + std::to_string(cut) : "in one command buffer"), got == v);
+        say(std::to_string(launches) + " launches, each on the last one's output, " + (cut ? "a record after each " + std::to_string(cut) : "no record between them"), got == v);
         CK(cudaStreamDestroy(s)), CK(cudaEventDestroy(e));
     }
+    cudaStream_t s = new_stream();
+    const volatile uint32_t *seen = (const uint32_t *)mtl_gpu_to_cpu((uint64_t)x[0]);
+    CK(cudaMemset(x[0], 0, 4));
+    for (int k = 0; k < 100; k++) mix(s, x[0], x[0], 1, 1, 1);  // each adds 1
+    for (const double t = now(); *seen < 64 && now() - t < 1;) std::this_thread::yield();
+    const uint32_t early = *seen;
+    CK(cudaStreamSynchronize(s));
+    say("of 100 launches the GPU runs the first 64 while nobody waits for them", early == 64 && *seen == 100, std::to_string(early));
+    CK(cudaStreamDestroy(s));
     CK(cudaFree(x[0])), CK(cudaFree(x[1]));
 }
 

@@ -9,6 +9,9 @@ void pf_alloc(stbl_model *m, PfState &p, int N_, uint8_t *base) {
     const size_t N = N_, S = std::min(p.sub, N_);
     p.ncap = N_;
     p.pairs_cap = (int)std::min<size_t>(8192, N * c.topk);  // >= any expert's pairs (<= N); the grouping of 8192 when it fits
+#ifdef __APPLE__
+    p.pairs_cap = std::min(p.pairs_cap, 2048);  // pf_pass's largest item: 0.3 GiB less, which a small cache can lend to more positions
+#endif
     p.bytes = 0;
     PfAlloc a{p, base};
     p.eo = a.dev16(N * c.topk * c.xw);
@@ -37,6 +40,22 @@ void pf_alloc(stbl_model *m, PfState &p, int N_, uint8_t *base) {
     m->recipe->pf_alloc(m, p, a);
     if (base) CK(cudaMemsetAsync(base, 0, p.bytes, m->st));  // zeroed, as cudaMalloc + memset gave them
 }
+
+#ifdef __APPLE__
+// Lowers the positions of a pass to as many as have their buffers in the quarter of the expert cache that pf_borrow takes at most: a Mac's
+// cache can be too small for STBL_PREFILL_MAX of them. How a prompt is cut into passes changes no output.
+void pf_fit(stbl_model *m, PfState &p) {
+    int fits = 1, cap = p.cap;
+    while (fits < cap) {
+        const int n = (fits + cap + 1) / 2;
+        pf_alloc(m, p, n, nullptr);
+        if (p.bytes <= (size_t)(m->ec.slots / 4) * m->ec.slot_bytes) fits = n;
+        else cap = n - 1;
+    }
+    if (fits < p.cap) fprintf(stderr, "stbl: layer-wise prefill: %d positions per pass, for its buffers get a quarter of the expert cache\n", fits);
+    pf_alloc(m, p, p.cap = fits, nullptr);
+}
+#endif
 
 // Prefetches of the decode path still queued are cancelled (their slots freed) and the ones being read are waited for, so
 // every expert in the cache has landed and no read lands in a slot the prefill takes; abandoned prefetches' slots whose

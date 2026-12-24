@@ -266,6 +266,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         m->mg = nullptr;
     }
     if (m->lwp) m->lwp->pool_n = std::max(0, std::min(m->lwp->pool_n, (m->sp ? m->sp->p[m->sp->big].n : slots) / 4));  // (pools: the largest slots)
+#ifdef __APPLE__
+    if (m->lwp) pf_fit(m, *m->lwp);
+#endif
     const char *rt = getenv("STBL_READ_THREADS");
     const int readers = std::max(1, std::min(rt && rt[0] ? atoi(rt) : 4, 16));
     m->rstage.resize(readers);
