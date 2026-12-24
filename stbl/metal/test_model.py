@@ -4,6 +4,7 @@ weights (small_model.py), and prefills and decodes text with it.
   reference   the streams after every block, and the logits, against the reference in PyTorch (ref/run_ref_nemochonk.py) on the CPU
   batches     1 to 8 positions at once, rollbacks and a new start, against one position at a time: the same bits
   prefill     the layer-wise prefill, of other lengths, in other passes and pieces, against the same
+  mixed       random programs of all of these, on engines with other settings: every logit has the same bits (step E3a)
   memory      other sizes of the expert cache and of --ctx: the same bits, and the buffers within the limit
 
   python3 stbl/metal/test_model.py [NAME...]    needs numpy, torch and safetensors
@@ -175,6 +176,42 @@ def test_prefill():
         e = Engine(512, slots, **settings)
         check(f"{text}: a prefill of 500 positions and 8 after it", 500)
         e.close()
+
+
+def test_mixed(programs=12, seed=6):
+    g = np.random.default_rng(seed)
+    tokens = [int(t) for t in g.integers(0, 1024, 600)]
+    e = Engine(len(tokens))
+    logits = e.step(tokens)[1]
+    e.close()
+    for k in range(programs):
+        slots = int(g.integers(65, 450))
+        settings = {"STBL_PF_SUB": str(g.integers(8, 257)), "STBL_PREFILL_MAX": str(g.integers(30, 600))}
+        e = Engine(len(tokens), slots, **settings)
+        calls, wrong, starts = {"steps": 0, "at once": 0, "taken back": 0, "prefills": 0}, 0, int(g.integers(1, 3))
+        for start in range(starts):
+            lib.stbl_reset(e.m)
+            stop = len(tokens) if start == starts - 1 else int(g.integers(20, 400))
+            while (at := lib.stbl_pos(e.m)) < stop:
+                left, kind = len(tokens) - at, g.integers(4)
+                if kind == 0:  # one position after the other
+                    n = min(left, int(g.integers(1, 6)))
+                    got, calls["steps"] = e.step(tokens[at : at + n])[1], calls["steps"] + n
+                elif kind == 1 and left >= 64:
+                    n = int(g.integers(64, min(left, 300) + 1))
+                    got, calls["prefills"] = e.prefill(tokens[at : at + n])[1][None], calls["prefills"] + 1
+                else:  # several at once, as a draft is verified: the last ones may be others, which are taken back
+                    n = min(left, int(g.integers(1, 9)))
+                    more = int(g.integers(0, 9 - n)) if at + 8 <= len(tokens) else 0
+                    got = e.step_n(tokens[at : at + n] + [int(t) for t in g.integers(0, 1024, more)])[1][:n]
+                    calls["at once"] += 1
+                    if more:
+                        lib.stbl_rollback(e.m, n)
+                        calls["taken back"] += 1
+                wrong += (got.view(np.uint32) != logits[at + n - len(got) : at + n].view(np.uint32)).any(1).sum()
+        e.close()
+        say(f"program {k}: {slots} slots, " + ", ".join(f"{a[5:]} {b}" for a, b in settings.items()), wrong == 0,
+            f"{wrong} positions have other logits; " + ", ".join(f"{b} {a}" for a, b in calls.items()))
 
 
 def test_memory():
