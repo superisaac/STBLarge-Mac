@@ -7,7 +7,7 @@ STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Met
 
 | 阶段 | 内容 | 规模 | 状态 |
 |---|---|---|---|
-| 0 | 用测量把待决的问题定下来 | M | 0.1 已有答案，只差“缓存大于这台 Mac 的工作集”这一种情形；0.2 和 0.3 已有答案；0.10 有了部分答案；其他预研还没做 |
+| 0 | 用测量把待决的问题定下来 | M | 0.1 已有答案，只差“缓存大于这台 Mac 的工作集”这一种情形；0.2、0.3 和 0.7 已有答案；0.10 有了部分答案；其他预研还没做 |
 | 1 | 不带 GPU 的 Mac 主机端：构建、`doctor`、读盘模块、内存估算 | M | 步骤 1.1 到 1.7 已完成。退出标准 E1 还差 `scripts/cmp_build.sh`，它要有 CUDA 工具链 |
 | 2 | Metal 上的 CUDA runtime（shim） | M | 已完成 |
 | 3 | NemoChonk 的解码与预填，结果正确 | L | 步骤 3.1a 到 3.1c 和 3.2 的 CPU 一侧已完成；其他步骤还没做 |
@@ -69,7 +69,7 @@ xcrun --find metal
 xcrun metal --version
 ```
 
-**没有跑过任何模型。** 这些是编译检查和微基准。探测程序都是用完即弃的，不在仓库里。每一行都写明数字是怎么测的，以便重测；阶段 0 会把设计所依赖的那几项变成留在仓库里的测试。
+**没有跑过任何模型。** 这些是编译检查和微基准。探测程序都是用完即弃的，不在仓库里。每一行都写明数字是怎么测的，以便重测；阶段 0 会把设计所依赖的那几项变成留在仓库里的测试。这台 Mac 后来升级到 macOS 27.3.1，Xcode 不变：在新版本上测的数字都会注明，`stbl/metal` 的测试在两个版本上都通过。
 
 ### 3.1 这台 Mac 与 DGX Spark
 
@@ -171,6 +171,24 @@ xcrun metal --version
 | Python | `/usr/bin/python3` 是 3.9.6。`pyproject.toml` 要求 3.12 或更新，所以 macOS 上安装需要另一个 Python（这里测的那个来自 Homebrew）。 |
 | 用一个约 60 行的头文件声明 CUDA 类型后的主机端代码：`model.cu` 及其包含的文件，经 `clang++ -std=c++17 -fsyntax-only -x c++` | 194 个错误。93 个在 `core/pf_fast.cu`（cuBLAS，不在第一版移植里），28 个在 io_uring 读盘模块，26 个在派生存储（`ent_store.cu`、`gdec_store.cu`），8 个在 `models/mistral_large5/prefill.cu`，其余在 `row_table.cu`、`optlib.cu`、`moe_sched.cu`（`cudaEventRecordExternal`）、`calib.cu`、`engine_load.cu` 和另外几个。**只是语法检查：什么都没有构建或运行。** |
 | 这类主机端文件的情况 | 130 个不是核函数文件的 `.cu` 文件里，112 个完全不含设备代码。 |
+
+### 3.8 会被 macOS 停掉的 GPU 工作
+
+显示器与它共用 GPU，macOS 会把妨碍显示的 command buffer 停掉：它以错误 `Impacting Interactivity`（`kIOGPUCommandBufferCallbackErrorImpactingInteractivity`）结束。这里的核函数只做计算，每个 threadgroup 256 个线程。旁边有第二个进程，每 4 ms 提交一个很小的 command buffer，就像一个要画图的程序。每一格先写停掉了几个 command buffer，再写第二个进程等自己的 command buffer 最久等了多久。
+
+| 一个 command buffer 的内容 | macOS 26.6.2 | macOS 27.3.1 |
+|---|---|---|
+| 一次 0.3 s 的启动，每个 threadgroup 1 ms | 4 个停了 0 个；2.8 ms | 3 个停了 0 个；4.2 ms |
+| 50 次 10 ms 的启动，每个 threadgroup 1 ms | 3 个停了 0 个；3.5 ms | 2 个停了 0 个；5.1 ms |
+| 一次 0.08 s 的启动，每个 threadgroup 3 ms | 8 个停了 0 个；7.0 ms | 30 个停了 0 个；12.1 ms |
+| 一次 0.08 s 的启动，每个 threadgroup 10 ms | 8 个停了 0 个；15.0 ms | 30 个停了 0 个；19.0 ms |
+| 一次 0.1 s 的启动，400 个 threadgroup，每个 30 ms | 6 个停了 0 个；34.0 ms | 5 个停了 1 个；25.0 ms |
+| 一次 0.3 s 的启动，400 个 threadgroup，每个 100 ms | 2 个停了 2 个；42.0 ms | 2 个停了 0 个；91.5 ms |
+| 一次 0.1 s 的启动，120 个 threadgroup，每个 100 ms，全部同时跑 | 3 个停了 0 个；2.0 ms | 2 个停了 0 个；2.3 ms |
+
+一个 threadgroup 跑得越久，第二个进程等得越久。所以看来 GPU 只在 threadgroup 之间接手别的程序的工作，而 macOS 看的是这个等待，不是一次启动或一个 command buffer 有多长。同时跑的那 120 个 threadgroup 给另一个进程留了位置，没有被停。哪一次会被停，有一部分是偶然。
+
+这次移植里 GPU 的第一次失败是另一种情形。在 26.6.2 上，一个乘积的 4 次启动把 2.8 MB 写到了输出 buffer 的末尾之后，15 个 command buffer 全部被停，最久的在 GPU 上跑了 0.9 s；写在 buffer 之内时一个都没有被停，用时 39 ms。在 27.3.1 上，同样的越界写没有任何影响：15 个都正常结束。
 
 ## 4. 引擎与 CUDA、与 Linux 的耦合
 
@@ -279,7 +297,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
    - queue 上的一个 residency set 放下了 64,000 块 16 KiB 的 buffer，一个核函数通过地址表从每一块里读了一个字。往集合里再加一块约 2 µs。一个小 command buffer 的往返时间与集合大小无关。
    - buffer 在用到之前不占内存，而第一个 command buffer 会用到集合里的全部 buffer：写过的 4 GiB 用 0.08 到 0.13 s 变为驻留（三次），从没写过的 4 GiB 用 0.17 到 0.71 s（四次）。所以缓存会一次占满它的大小，与 CUDA 上的 `cudaMalloc` 一样。
    - 最后一次工作之后 2 到 5 秒之间，macOS 会解除这些内存的驻留。下一个 command buffer 为 4 GiB 用了 0.08 到 0.10 s。一次停顿只付一次这个代价，不做处理。
-   - **地址错了不会报错。** 核函数读或写一个没有 buffer 的地址，照样完成而没有错误：读到 0，写被丢弃。Metal 的着色器验证（`MTL_SHADER_VALIDATION=1`）报告了地址 16，但没有报告一段未使用范围里的地址。所以每次启动都检查每个指针。
+   - **地址错了不会报错。** 核函数读或写一个没有 buffer 的地址，照样完成而没有错误：读到 0，写被丢弃。Metal 的着色器验证（`MTL_SHADER_VALIDATION=1`）报告了地址 16，但没有报告一段未使用范围里的地址。所以每次启动都检查每个指针。（见过一次例外，只在 macOS 26.6.2 上：3.8 节。）这项检查看不出核函数从那里出发会走多远；测试的输出内存两侧各留一段空白，越界会在那里显出来。
    - 16 KiB 及以上的 buffer 独占自己的页；更小的会共用一页，所以 shim 不做更小的。GPU 读进程自己的内存（`bytesNoCopy`）与读 Metal 自己的一样快，343 到 347 GiB/s。
 
    测试是 `metal/test_memory.cpp`：两种内存的随机分配，最多同时 310 块，每一步都从两侧互相查找，并由 8 个线程同时使用。
@@ -288,7 +306,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 4. **Metal 在哪些地方给出与 CUDA 相同的比特。** M1 的核函数把每个求和的顺序按 lane 逐个固定下来。`kernels_ml5_mx.cu` 里的注释说：一个 warp 的第 l 个 lane，沿 i = l、l + 32、… 做 FMA 链，然后 warp 做 xor 蝶形归约，步长 16、8、4、2、1。这块 GPU 上的 SIMD-group 同样是 32 个 lane 宽，而且 `simd_shuffle_xor` 编译通过了，所以同样的顺序可以用 Metal 写出来。只用 IEEE 运算（加、乘、`fma`、正确舍入的除法与平方根、类型转换）的核函数，就可以给出与它的 CUDA 对应版本相同的比特。不要求两边一致的，是库函数：M1 的核函数文件里 `expf` 调了 10 次，`rsqrtf` 7 次，`exp2f` 3 次，`tanhf` 2 次，`log1pf` 1 次，而这次构建用到的共享 ops 里 `expf` 29 次，`rsqrtf` 6 次，`exp2f` 4 次（源码里的调用处数）。Makefile 没有用 fast math，所以 CUDA 这边用的是精确版的库。CUDA 核函数里写了乘和加而没用显式内建函数的地方，编译器可能把它们融合了；DGX Spark 构建的 SASS 能说明它有没有融合（`scripts/cmp_build.sh` 已经会读 SASS）。把每个这样的函数，用同样的输入在 DGX Spark 和 Mac 上各跑一遍（在能把函数单独拿出来的地方，对 2^32 个 float 全部跑），然后比较。*完成标志：* 下面两种结果之一，都写在这里。对 M1 调的每个函数，比特都一致：移植就以 DGX Spark 上 `main` 的 token 为目标，直接检查“Same output”。不一致：Mac 版本有自己的输出，对照官方实现检查（第 7 节），并把有差异的函数列在这里。**目前：** 两边的库函数是不同的函数。CUDA 的文档（[Mathematical Functions](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/mathematical-functions.html)）允许 `expf`、`tanhf` 和 `rsqrtf` 有 2 个末位单位的误差，`log1pf` 有 1 个，所以它们不一定给出最近的值，给出的是哪一个只有 DGX Spark 能说明。Metal 的规范允许 `exp` 差 4 个单位、`tanh` 差 5 个。所以 Metal 核函数用自己的函数，只由 IEEE 运算组成（`metal/ops/math.h`）：它们的比特不随 Mac 而变，CPU 也能算出同样的比特。IEEE 运算在测过的这台 Mac 上确实给出最近的值（`metal/test_math.cpp`：平方根、`rsqrt`、`1 / x` 和 `x / 448` 对全部 2^32 个 float；`+ - * /` 和 `fma` 各对 1 亿个数）。其中还剩一处差别：这块 GPU 把小于 2^-126 的数当作 0，而 CUDA 默认保留它们。同一份文档还说，`nvcc` 默认会把乘和加融合，所以 CUDA 核函数依赖这一点的地方，Metal 核函数写成 `fma`。
 5. **4 位解码核函数。** 见第 3.6 节。可以试的：在结果仍然精确的地方用打包的算术（一个 E2M1 值与一个 E4M3 值的乘积最多 6 位有效数字，所以在 `half` 里是精确的）、每个值更少的指令、在一步的各个位置上用 `simdgroup_matrix`（`kMaxPos` 是 8）、每个 threadgroup 处理更多行，以及 Xcode 里的 GPU 计数器。*完成标志：* 一个达到只读核函数 70% 或更高的核函数（这是建议的门槛），或者能解释这个上限的计数器数据。
 6. **版本。** 最低的 macOS、Xcode 和 Metal 语言版本，以及最低的 Apple GPU family（这台 Mac 有 apple7 和 apple8）。在只装了 Command Line Tools 的 Mac 上，`makeLibrary(source:)` 能不能用？如果能，构建里就可以不要 Xcode（第 9 节问题 4）。*完成标志：* 写明的最低版本，以及在这个版本上跑过的测试。
-7. **GPU 时间上限。** 一个 command buffer 最长能跑多久，macOS 才会把它停掉；显示器与它共用 GPU。它决定预填怎么切分。*完成标志：* 实测的最长安全时长，以及切分的规则。
+7. **GPU 时间上限。** 一个 command buffer 最长能跑多久，macOS 才会把它停掉；显示器与它共用 GPU。它决定预填怎么切分。*完成标志：* 实测的最长安全时长，以及切分的规则。**已有答案**（3.8 节）：command buffer 的长短没有影响，最长试到 0.5 s。要紧的是一个 threadgroup 跑多久：10 ms 以内，88 个 command buffer 一个都没有被停；400 个 threadgroup、每个 30 或 100 ms 时，15 个停了 3 个。规则：一个 threadgroup 最多跑 3 ms，这样显示器等得也短。所以，如果一个核函数的线程要逐个走过预填的各个位置（Gated DeltaProduct 的核函数就是这样），一次启动里的位置数就不能超过这段时间能走完的数目。预填本来就按每块 256 个位置工作（`STBL_PF_SUB`）；这样是否合乎规则，等那些核函数写好时测（步骤 3.1d 和 3.1g）。
 8. **Threadgroup 内存。** 把 M1 路径上的核函数请求的动态共享内存列出来（`ops/prefill_xsum.cu`、`ops/expert_cols.cu`、`kernels_ml5.cu`、`kernels_ml5_pf.cu`、`kernels_vision.cu` 等里的 `cudaFuncSetAttribute` 调用处），与 32 KiB 对照。*完成标志：* 需要换一种布局的那些核函数。
 9. **参考数据与速度协议。** M1 的官方实现要在一台装得下这个模型的机器上跑。有 DGX Spark 的人，对每个 prompt 把它跑两次（官方跑一次，官方再跑一次，如技术报告第 5.6 节所要求），并用同样的 prompt 跑 `main`。macOS 上速度检查的冷启动协议需要开一个 issue（CONTRIBUTING，“Same measurement”）。*完成标志：* 参考文件，以及这个 issue。
 10. **内存限制。** (a) 一个进程的 Metal 分配超过 `recommendedMaxWorkingSetSize` 时会怎样：报错、变慢，还是被换页？要测超过 24.96 GiB，得用内存更多的 Mac（第 3 节用的那台必须保持在它以下，如第 1 项所说）。(b) `MTLDevice.currentAllocatedSize` 是否跟着 shim 的分配走，从而让 shim 能守住预算？(c) macOS 的哪些计数器（`vm_statistics64` 里的空闲、inactive、speculative 和 purgeable 页数，压缩器，`memory_pressure`），能说明在读过分片的载入之后，能拿多少而不引起 swap？(d) M1 的固定部分：常驻权重、stage buffer，以及 `--ctx` 下的 KV 与状态 buffer。(e) `--cache-max-gib`、`--reserve`、`--headroom` 和 `--ctx` 是否只改变速度？*完成标志：* 预算的公式，以及它对 `run` 和 `serve` 的默认值，M1 能跑的最小内存，以及守住这些的测试。**目前已知：** (b) 它与分配完全一致。(c) 空闲页、文件页和 purgeable 页都可以拿来用而不引起 swap：三者共 13.45 GiB 时，一个逐步占用内存的程序在空闲页用完后，让 macOS 开始压缩其他程序的页；占到 10 GiB 时，系统的内存压力从正常变成警告；没有任何页被换出，程序结束 5 秒后压力恢复正常。(a)、(d)、(e) 还没有答案。
@@ -312,7 +330,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 ### 阶段 2：Metal 上的 CUDA runtime（M）
 
-1. shim 的核心，全都按第 5.3 节所说，分成互不等待的两部分。(a) 内存：分配、CPU 指针与 GPU 地址之间的对应表、锁页主机内存、`cudaMemcpy` 和 `cudaMemset`。它遵循阶段 0 第 1 项得出的指针模型。**已完成：** `metal/mem_runtime.mm`，包括 `cuMemAlloc` 和 `cuMemFree`；拷贝或填充的设备一侧如果不在同一次分配之内，会以错误拒绝。(b) stream、event、错误（带 `CK()` 打印的名字）和引擎做的设备查询。它遵循阶段 0 第 2 项得出的 event 规则。**已完成：** `metal/stream.mm` 和 `metal/cuda_shim.cpp`。`metal/test_streams.cpp` 运行由启动、拷贝、填充、record 和同步随机组成的程序，先在一个 stream 上，再在六个 stream 上同时跑，每个都与 CPU 上的同一个程序对照；6,000 次启动，每次都读上一次的输出；两个 stream 轮流工作，各自等对方的 event；event 的时间；以及各种拒绝。故意在代码里放进 12 个错误，它能发现 11 个；第 12 个去掉的是一个等待，这里没有测试能证明它是必需的。没有见过 GPU 真正失败，因为错误的地址不会让它失败，所以测试是请 shim 装作失败一次。
+1. shim 的核心，全都按第 5.3 节所说，分成互不等待的两部分。(a) 内存：分配、CPU 指针与 GPU 地址之间的对应表、锁页主机内存、`cudaMemcpy` 和 `cudaMemset`。它遵循阶段 0 第 1 项得出的指针模型。**已完成：** `metal/mem_runtime.mm`，包括 `cuMemAlloc` 和 `cuMemFree`；拷贝或填充的设备一侧如果不在同一次分配之内，会以错误拒绝。(b) stream、event、错误（带 `CK()` 打印的名字）和引擎做的设备查询。它遵循阶段 0 第 2 项得出的 event 规则。**已完成：** `metal/stream.mm` 和 `metal/cuda_shim.cpp`。`metal/test_streams.cpp` 运行由启动、拷贝、填充、record 和同步随机组成的程序，先在一个 stream 上，再在六个 stream 上同时跑，每个都与 CPU 上的同一个程序对照；6,000 次启动，每次都读上一次的输出；两个 stream 轮流工作，各自等对方的 event；event 的时间；以及各种拒绝。故意在代码里放进 12 个错误，它能发现 11 个；第 12 个去掉的是一个等待，这里没有测试能证明它是必需的。GPU 的失败没法随意制造，所以测试是请 shim 装作失败一次；后来第一次真正的失败（3.8 节）按预想报告了出来，带有核函数的名字。
 2. launch 辅助函数：找到 pipeline、转换指针、设置参数并 dispatch。它需要第 4 项的库。**已完成：** `metal/launch.h` 和 `metal/launch.cpp`。启动如果与核函数或 GPU 不符，会抛出错误，写明核函数的名字、启动的形状和原因：参数类型不同、指针指向核函数访问不到的内存、一个 threadgroup 的线程太多、threadgroup 内存太大。两个参数的启动占 0.1 µs 的 CPU 时间。`metal/test_launch.cpp` 检查了这一切，故意放进代码的 13 个错误它都能发现。在此之前它还发现了一个并非故意的：对指针数组，Metal 的反射给出的步长是 0。
 3. **已完成。** Mac 上写测试用的 `metal/harness.py`。`stbl/test_kernels.py` 用的是 torch 的 CUDA 张量，Mac 上的测试用 numpy 和 `ctypes`。库不需要为它们增加 C 入口，因为 shim 的 `cuda*` 函数是 C 链接。测试按头文件声明的参数类型调用 `kernels.h` 的入口，把 GPU 的内存当作数组来看，并有 BF16、E4M3、E8M0 和 E2M1 的转换。`metal/test_shim.py` 测试这些，以及上面三个程序没有调用的 shim 函数。
 4. **已完成。** Metal 库：离线构建 `.metal` 文件，引擎载入时读入这个库，以及第 7 节的 canary 核函数。编译参数是 `-fno-fast-math -ffp-contract=off`：只用前一个时，同一条语句里的乘和加仍会融合（Metal Shading Language Specification 第 1.6.3 节）。`metal/test_canary.py` 用 Makefile 的参数和不带参数各构建一次 canary；canary 不对的库，引擎会拒绝。
@@ -629,7 +647,7 @@ flowchart LR
 | CPU 能看到什么，什么时候看到 | 只有放在 command buffer 末尾的信号，才会在后面的工作还在跑时就到（第 3.5 节）。 | 阶段 0 第 2 项：record 结束 command buffer |
 | 舍入 | Metal 不特别指定就按 fast math 编译。库函数在末位上可能与 CUDA 的不一致。 | 编译参数和 canary（第 5.3 节）；阶段 0 第 4 项 |
 | 32 KiB 的 threadgroup 内存 | CUDA 核函数在 39 处申请了更多。 | 阶段 0 第 8 项 |
-| command buffer 跑得太久 | 没有测 | 阶段 0 第 7 项 |
+| 会被 macOS 停掉的 GPU 工作 | threadgroup 跑 30 ms 或更久的启动，有一些被停掉了。由短 threadgroup 组成的长 command buffer，试到 0.5 s 都没有被停（3.8 节）。 | 阶段 0 第 7 项：threadgroup 最多 3 ms |
 | 工具链 | 测的这台 Mac 有 Xcode 27.2 及其 Metal 工具链。系统自带的 Python 是 3.9.6，而项目要求 3.12。 | 阶段 0 第 6 项；`doctor` 指出缺的是哪一块 |
 | 只有一台机器 | 只测了一台 32 GiB 的 M2 Max 和一块 SSD。其他芯片、内存大小和 SSD 都没有测。 | 最低要求在阶段 0 第 6 项里定，每个调过的常数都写明是哪台 Mac。 |
 | 还没有跑过模型 | 第 3 节是编译检查和微基准。 | 阶段 3 |
