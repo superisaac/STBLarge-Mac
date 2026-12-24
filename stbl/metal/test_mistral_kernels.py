@@ -167,6 +167,196 @@ def test_act():
     same("act, to the last bit", out, bf16r(t * t))
 
 
+# ---- Gated DeltaProduct ----
+
+H, K, V, C = 24, 128, 64, 16896  # heads, the width of a key and of a value; the convolution's channels (q | k | v)
+VALS, DECAY, REC = 3 * K, 3 * (K + V), 3 * (K + V) + 4  # a head's record: 3 keys, 3 values, the decay, 3 betas
+
+
+def silu(x):
+    return flush(x / (1 + expf(-x)))
+
+
+def silu_inverse(y):
+    """x with silu(x) = y >= 1, in double"""
+    x = y
+    for _ in range(80):
+        x = y * (1 + np.exp(-x))
+    return x
+
+
+def words(*v):
+    return dev(np.array(v, np.int32))
+
+
+def test_gdp_conv():
+    ldg = C + 32
+    g, w = values(80, ldg, lo=-4, hi=2), values(C, 4, lo=-3, hi=1)
+    dw, ring = dev(w), room((16, C))
+    ring.np[...] = 1e3  # (so that a read of a row that nobody wrote shows)
+
+    def x(q):
+        return g[q, :C] if q >= 0 else np.zeros(C, np.float32)
+
+    def conv(p, taps=4):
+        a = flush(x(p - 3) * w[:, 0])
+        for t in range(1, taps):
+            a = flush(a + flush(x(p - 3 + t) * w[:, t]))
+        return a
+
+    p = 0
+    for n in (1, 1, 2, 3, 8, 1, 40, 4, 1):
+        out = room((n, C))
+        lib.stbl_ml5_gdp_conv(out, ring, dev(g[p : p + n]), ldg, dw, words(p, 9, 9), C, 16, n, None)
+        sync()
+        same(f"gdp_conv, positions {p} to {p + n - 1}", out, np.stack([bf16r(silu(conv(q))) for q in range(p, p + n)]))
+        terms = np.stack([np.stack([x(q - 3 + t).astype(np.float64) * w[:, t] for t in range(4)]) for q in range(p, p + n)])
+        a = terms.sum(1)
+        want = a / (1 + np.exp(-a))
+        near("  in double", out, want, 1, HALF * np.abs(want) + 2.0**-20 * np.abs(terms).sum(1) + 1e-37)
+        p += n
+    last = np.zeros((16, C), np.float32)
+    for q in range(p - 16, p):
+        last[q % 16] = g[q, :C]
+    same("  the ring holds the last 16 positions", ring, last)
+    g[p, :C] = (silu_inverse(middles(C)) - conv(p, 3)) / w[:, 3]
+    out = room((1, C))
+    lib.stbl_ml5_gdp_conv(out, ring, dev(g[p : p + 1]), ldg, dw, words(p, 0, 0), C, 16, 1, None)
+    sync()
+    same("gdp_conv, to the last bit", out, bf16r(silu(conv(p)))[None])
+
+
+def unit(x):
+    return flush(x / np.sqrt(block_sum(flush(x * x)) + np.float32(1e-6))[..., None])
+
+
+def records(conv, ab, A_log, dt_bias):
+    """The records [n][H][REC] and the scaled queries [n][H][K] of n positions"""
+    n = len(conv)
+    q, k, v = conv[:, : H * K].reshape(n, H, K), conv[:, H * K : 4 * H * K].reshape(n, H, 3, K), conv[:, 4 * H * K :].reshape(n, H, 3 * V)
+    x = ab[:, :H] + dt_bias
+    decay = expf(-expf(A_log) * np.where(x > 20, x, log1pf(expf(np.minimum(x, 20)))))
+    betas = flush(1 / (1 + expf(-ab[:, H : 4 * H].reshape(n, H, 3))))
+    return np.concatenate([unit(k).reshape(n, H, 3 * K), v, decay[..., None], betas], 2), flush(unit(q) * np.float32(0.08838834764831845))
+
+
+def some_records(n):
+    return records(values(n, C, lo=-6, hi=2), values(n, 4 * H, lo=-3, hi=2), *rng.uniform((-1, -4), (0, 1), (H, 2)).astype(np.float32).T)
+
+
+def test_gdp_prep():
+    n, ldg = 5, 4 * H + 32
+    conv = np.concatenate([rows(n * 4 * H, K).reshape(n, -1), values(n, 3 * H * V)], 1)
+    ab, A_log, dt_bias = values(n, ldg, lo=-4, hi=4), rng.uniform(-1, 2, H).astype(np.float32), rng.uniform(-5, 5, H).astype(np.float32)
+    ab[0, :H] = np.linspace(-120, 60, H)
+    ab[1, H : 4 * H] = np.linspace(-120, 120, 3 * H)
+    want, want_q = records(conv, ab, A_log, dt_bias)
+    for par in (0, 1):
+        rec, qn = (room((n, H, REC)), room((n, H, REC))), room((n, H, K))
+        rest = rec[par].np.copy()
+        lib.stbl_ml5_gdp_prep(rec[0], rec[1], qn, dev(conv), dev(ab), ldg, dev(A_log), dev(dt_bias), words(7, 7, par), n, None)
+        sync()
+        same(f"gdp_prep, the records behind parity {par}", rec[1 - par], want)
+        same("  the other ones are as they were", rec[par], rest)
+        same("  the queries", qn, want_q)
+    k = conv[:, H * K : 4 * H * K].reshape(n, H, 3, K).astype(np.float64)
+    k /= np.sqrt((k * k).sum(-1, keepdims=True) + 1e-6)
+    near("  in double: the keys", rec[0].np[..., :VALS], k.reshape(n, H, -1), 2.0**-21, np.maximum(np.abs(k.reshape(n, H, -1)), 1e-30))
+    e = np.exp(A_log.astype(np.float64)) * np.logaddexp(0, ab[:, :H].astype(np.float64) + dt_bias)
+    near("  the decays", rec[0].np[..., DECAY], np.exp(-e), 2.0**-21, (1 + e) * np.exp(-e) + 1e-32)
+    b = 1 / (1 + np.exp(-ab[:, H : 4 * H].astype(np.float64)))
+    near("  the betas", rec[0].np[..., DECAY + 1 :], b.reshape(n, H, 3), 2.0**-21, np.maximum(b.reshape(n, H, 3), 1e-32))
+
+
+def gdp_step(s, r):
+    """The state [H][V][K] after one more record of each head [H][REC]"""
+    s = flush(s * r[:, DECAY, None, None])
+    for i in range(3):
+        k = r[:, None, i * K : (i + 1) * K]
+        u = flush(r[:, DECAY + 1 + i, None] * flush(r[:, VALS + i * V : VALS + (i + 1) * V] - dot(s, k)))
+        s = flush(s + flush(u[..., None] * k))
+    return s
+
+
+def gdp_step64(s, r):
+    r = r.astype(np.float64)
+    s = s * r[:, DECAY, None, None]
+    for i in range(3):
+        k = r[:, None, i * K : (i + 1) * K]
+        s = s + r[:, DECAY + 1 + i, None, None] * (r[:, VALS + i * V : VALS + (i + 1) * V, None] - (s * k).sum(-1, keepdims=True)) * k
+    return s
+
+
+def test_gdp_rec():
+    def run(S, old, new, qn, o, par, pf):
+        mem, n, other = room(S.shape), len(new), np.full((1, H, REC), 1e3, np.float32)  # (so that a read of the wrong records shows)
+        mem.np[...] = S
+        rec = [dev(old if len(old) else other), dev(other if pf or not n else new)]
+        head, tail = (mem, *(rec[::-1] if par else rec)), (dev(qn), o, words(5, len(old), par), n, None)
+        if pf:
+            lib.stbl_ml5_gdp_rec_pf(*head, dev(new), *tail)
+        else:
+            lib.stbl_ml5_gdp_rec(*head, *tail)
+        sync()
+        return mem
+
+    for fold, par, n, pf in ((0, 0, 1, 0), (1, 0, 1, 0), (1, 1, 1, 0), (3, 0, 5, 0), (8, 1, 8, 0), (2, 1, 0, 0), (0, 0, 3, 1), (2, 1, 37, 1)):
+        S, old, (new, qn) = floats(H, V, K, lo=-10, hi=-2), some_records(8)[0][:fold], (a[:n] for a in some_records(40))
+        o = room((n + 1, H, V))
+        want, s, s64 = o.np.copy(), S, S.astype(np.float64)
+        for r in old:
+            s, s64 = gdp_step(s, r), gdp_step64(s64, r)
+        kept, kept64, terms = s, s64, []
+        for j in range(n):
+            s, s64 = gdp_step(s, new[j]), gdp_step64(s64, new[j])
+            want[j] = bf16r(dot(s, qn[j][:, None]))
+            terms.append(s64 * qn[j][:, None])
+        if pf:
+            kept, kept64 = s, s64
+        mem = run(S, old, new, qn, o, par, pf)
+        same(f"gdp_rec{'_pf' if pf else ''}, {fold} records of parity {par}, then {n} positions", o, want)
+        same("  the state", mem, kept)
+        near("  in double: the state", mem, kept64, 2.0**-19)
+        if n:
+            terms = np.stack(terms)
+            near("  what it reads from it", o.np[:n], terms.sum(-1), 1, HALF * np.abs(terms.sum(-1)) + 2.0**-18 * np.abs(terms).sum(-1))
+    # with a value row of each head whose result comes beside the middle of two BF16 values
+    S, (new, qn), o, want = floats(H, V, K, lo=-10, hi=-2), some_records(8), room((8, H, V)), []
+    s = S
+    for j in range(8):
+        s = gdp_step(s, new[j])
+        v = dot(s, qn[j][:, None])
+        qn[j] *= (middles(H) / np.abs(v).max(1))[:, None]
+        want.append(bf16r(dot(s, qn[j][:, None])))
+    run(S, new[:0], new, qn, o, 0, 0)
+    same("gdp_rec, to the last bit", o, np.stack(want))
+
+
+def test_gdp_out():
+    def gated(o, z):
+        x = flush(o * silu(z)).reshape(-1, H, V)
+        return flush(x * rsqrtf(block_sum(flush(x * x)) / np.float32(V) + np.float32(1e-5))[..., None]).reshape(-1, H * V)
+
+    ldz = H * V + 64
+    for n in (1, 8):
+        o, z, w, y = rows(n * H, V).reshape(n, -1), values(n, ldz, lo=-4, hi=4), values(H * V, lo=-2, hi=2), room((n, H * V))
+        lib.stbl_ml5_gdp_out(y, dev(o), dev(z), ldz, dev(w), 1e-5, n, None)
+        sync()
+        same(f"gdp_out, {n} positions", y, bf16r(flush(gated(o, z[:, : H * V]) * w)))
+        z = z[:, : H * V].astype(np.float64)
+        relative("  in double", y, norm64((o * (z / (1 + np.exp(-z)))).reshape(n, H, V), 1, np.float32(1e-5)).reshape(n, -1) * w)
+    got, want = [], []
+    for _ in range(12):
+        o, z = values(1, H * V), values(1, H * V, lo=-4, hi=3)
+        x = gated(o, z)
+        w = (middles(H * V) / x[0].astype(np.float64)).astype(np.float32)
+        got.append(room((1, H * V)))
+        want.append(bf16r(x * w))
+        lib.stbl_ml5_gdp_out(got[-1], dev(o), dev(z), H * V, dev(w), 1e-5, 1, None)
+    sync()
+    same("gdp_out, to the last bit", np.stack([g.np for g in got]), np.stack(want))
+
+
 # ---- the residual and the norms ----
 
 
