@@ -357,6 +357,174 @@ def test_gdp_out():
     same("gdp_out, to the last bit", np.stack([g.np for g in got]), np.stack(want))
 
 
+# ---- the sparse MQA and its indexer ----
+
+AH, AD, IH, ID, IROW = 16, 256, 4, 128, 132  # heads and their width, the indexer's, and a key's row there (codes, scale, padding)
+
+
+def pow2_up(amax):
+    """amax / 448 rounded up to a power of two by its bits"""
+    return ((flush(amax / np.float32(448)).view(np.uint32) + 0x7FFFFF) & 0x7F800000).view(np.float32)
+
+
+def fp8_code(v, sc):
+    """The E4M3 value nearest to v / sc, a power of two (0: 0)"""
+    return E4M3[e4m3(flush(v * np.where(sc == 0, np.float32(0), 1 / np.where(sc == 0, np.float32(1), sc))))]
+
+
+def fp8(b):
+    """The codes of blocks b (the last axis) and their scales"""
+    sc = pow2_up(np.abs(b).max(-1, keepdims=True))
+    return fp8_code(b, sc), sc
+
+
+def test_kv_write():
+    n, ldq = 6, AH * AD + 2 * AD + 32
+    qkv, b = values(n, ldq), rows(n * 4, 128)
+    qkv[:, AH * AD : AH * AD + 2 * AD] = b.reshape(n, 2 * AD)
+    kv = room((20, 2 * AD), np.uint16)
+    want = kv.np.copy()
+    lib.stbl_ml5_kv_write(kv, dev(qkv), ldq, words(11, 9, 9), n, None)
+    sync()
+    code, sc = fp8(b)
+    want[11 : 11 + n] = bf16(flush(code * sc)).reshape(n, 2 * AD)
+    same("kv_write", kv, want)
+    near("  within half a step of E4M3 at the block's scale", f32(kv.np[11 : 11 + n]).reshape(-1, 128), b, 16.001, np.maximum(sc, 2.0**-100))
+
+
+def index_key(x, w, b):
+    """The LayerNorm of a key, before it is rounded"""
+    c = x - (block_sum(x) / np.float32(ID))[..., None]
+    r = rsqrtf(block_sum(flush(c * c)) / np.float32(ID) + np.float32(1e-6))
+    return flush(flush(flush(c * r[..., None]) * w) + b)
+
+
+def test_idx_post():
+    n = 10
+    k, weights, x, w, b = rows(n, ID), values(n, IH), rows(n * IH, ID), values(ID, lo=-2, hi=2), values(ID, lo=-4, hi=0)
+    ik, iqq, wq = room((20, IROW)), room((n, IH, ID)), room((n, IH))
+    want = ik.np.copy()
+    lib.stbl_ml5_idx_post(ik, iqq, wq, dev(x), dev(np.concatenate([k, weights], 1)), dev(w), dev(b), words(3, 9, 9), n, None)
+    sync()
+    want[3 : 3 + n, : ID + 1] = np.concatenate(fp8(bf16r(index_key(k, w, b))), 1)
+    code, sc = fp8(x)
+    same("idx_post, the keys and their scales", ik, want)
+    same("  the queries", iqq, code.reshape(n, IH, ID))
+    same("  the heads' weights", wq, flush(flush(weights * sc.reshape(n, IH)) * np.float32(0.044194173824159216)))
+    y = k.astype(np.float64) - k.astype(np.float64).mean(-1, keepdims=True)
+    y = y / np.sqrt((y * y).mean(-1, keepdims=True) + 1e-6) * w + b
+    near("  in double: within a step of E4M3", ik.np[3 : 3 + n, :ID] * ik.np[3 : 3 + n, ID:][:, :1], y, 17, ik.np[3 : 3 + n, ID:][:, :1])
+    # keys of scale 1 beside the middle of two BF16 values of which the lower one is the middle of two E4M3 values and is rounded down
+    ik = room((40, IROW))
+    want = ik.np.copy()
+    for p in range(40):
+        k, w = values(1, ID), values(ID, lo=-2, hi=1)
+        t = np.ldexp(8.5 + 2 * rng.integers(0, 4, ID) + 1 / 32, rng.integers(-4, 5, ID)) * rng.choice((-1, 1), ID)
+        t[0] = 400
+        b = (t - index_key(k, w, np.float32(0))[0]).astype(np.float32)
+        want[p, : ID + 1] = np.concatenate(fp8(bf16r(index_key(k, w, b))), 1)[0]
+        lib.stbl_ml5_idx_post(ik, iqq, wq, dev(x), dev(np.concatenate([k, weights[:1]], 1)), dev(w), dev(b), words(p, 9, 9), 1, None)
+    sync()
+    same("idx_post, to the last bit", ik, want)
+    say("  (all of scale 1)", (want[:, ID] == 1).all())
+
+
+def index_scores(ik, iqq, wq):
+    """The scores [n][keys] of all keys for the queries of n positions"""
+    d, tot = np.zeros((len(iqq), IH, len(ik)), np.float32), np.float32(0)
+    for i in range(ID):
+        d = fma(iqq[:, :, None, i], ik[None, None, :, i], d)
+    for h in range(IH):
+        tot = flush(tot + flush(wq[:, h, None] * np.maximum(d[:, h], 0)))
+    return flush(ik[:, ID] * tot)
+
+
+def index(ctx, n):
+    """Index keys, and the queries of n positions. Of the keys some are there twice, and some give the score 0."""
+    codes = np.delete(np.arange(256), (127, 255))
+    ik, iqq = np.zeros((ctx, IROW), np.float32), E4M3[rng.choice(codes, (n, IH, ID))]
+    ik[:, :ID] = E4M3[rng.choice(codes, (ctx, ID))]
+    ik[:, ID] = np.exp2(rng.integers(-12, -4, ctx))
+    ik[ctx // 5 :: 7] = ik[: len(ik[ctx // 5 :: 7])]
+    ik[3::11, :ID] = 0
+    return ik, iqq, values(n, IH, lo=-12, hi=-4)
+
+
+def test_idx_select():
+    ctx = 5000
+    for topk, p, j0, n in ((2048, 2045, 0, 6), (2048, 4990, 3, 7), (64, 60, 0, 31), (1, 0, 1, 3), (1000, 4999, 0, 1), (4999, 4998, 0, 2)):
+        ik, iqq, wq = index(ctx, n)
+        sc, sel = room((n, ctx)), room((n, topk), np.int32)
+        want, keys = sc.np.copy(), sel.np.copy()
+        if j0:
+            lib.stbl_ml5_idx_select_at(sel, sc, dev(ik), dev(iqq), dev(wq), words(p, 9, 9), j0, topk, ctx, n, None)
+        else:
+            lib.stbl_ml5_idx_select(sel, sc, dev(ik), dev(iqq), dev(wq), words(p, 9, 9), topk, ctx, n, None)
+        sync()
+        s = index_scores(ik, iqq, wq)
+        ties = 0
+        for j in range(n):
+            m = p + j0 + j + 1  # the position's keys
+            if m > topk:
+                want[j, :m] = s[j, :m]
+                order = np.argsort(-s[j, :m], kind="stable")  # (of equal scores the lower keys first)
+                keys[j] = np.sort(order[:topk])
+                ties += s[j, order[topk - 1]] == s[j, order[topk]]
+        same(f"idx_select, the best {topk} keys for {n} positions from {p + j0}: the scores", sc, want)
+        same(f"  the keys ({ties} times equal scores on both sides of the limit)", sel, keys)
+    d = np.maximum(np.einsum("nhi,ki->nhk", iqq.astype(np.float64), ik[:, :ID].astype(np.float64)), 0)
+    size = np.einsum("nhi,ki->nhk", np.abs(iqq).astype(np.float64), np.abs(ik[:, :ID]).astype(np.float64))
+    near("  in double: the scores", s, np.einsum("nh,nhk->nk", wq.astype(np.float64), d) * ik[:, ID], 2.0**-19,
+         np.einsum("nh,nhk->nk", np.abs(wq).astype(np.float64), size) * ik[:, ID] + 1e-30)
+
+
+def attention(q, k, v):
+    """The 16 heads [16][256] of a query on nk keys and values [nk][256], before they are rounded"""
+    d = np.zeros((AH, len(k), 32), np.float32)
+    for e in range(8):
+        d = fma(q[:, None, e::8], k[None, :, e::8], d)
+    lg = flush(warp_sum(d) * np.float32(0.0625))
+    e, s, acc = expf(lg - lg.max(-1, keepdims=True)), np.float32(0), np.zeros((AH, AD), np.float32)
+    for part in np.moveaxis(threads(e).reshape(AH, -1, 256), 1, 0):
+        s = s + part
+    pr = flush(e / block_sum(s)[:, None])
+    for i in range(len(k)):
+        acc = fma(pr[:, i, None], v[i], acc)
+    return acc
+
+
+def attention64(q, k, v):
+    q, k, v = (x.astype(np.float64) for x in (q, k, v))
+    lg = q @ k.T / 16
+    pr = np.exp(lg - lg.max(-1, keepdims=True))
+    pr /= pr.sum(-1, keepdims=True)
+    return pr @ v, pr @ np.abs(v)
+
+
+def cache(ctx, rows):
+    """A key and value cache. The second half of the given rows has the keys of the first, and their values with the signs changed in every
+    other dim: the rounding errors of the additions are all that is left of it there."""
+    kv, m = bf16(values(ctx, 2 * AD, lo=-6, hi=2)), len(rows) // 2
+    kv[rows[m : 2 * m], :AD] = kv[rows[:m], :AD]
+    kv[rows[m : 2 * m], AD + 1 :: 2] = kv[rows[:m], AD + 1 :: 2] ^ 0x8000
+    return kv
+
+
+def test_attn():
+    ctx, ldq = 5000, AH * AD + 2 * AD
+    for topk, p, n in ((2048, 0, 6), (2048, 255, 3), (2048, 2046, 4), (2048, 4990, 2), (64, 62, 9), (43, 3000, 31)):
+        sel = np.sort(np.stack([rng.permutation(min(p + j + 1, ctx))[:topk] if p + j >= topk else np.zeros(topk, np.int64) for j in range(n)]), 1)
+        rows = [sel[j] if p + j >= topk else np.arange(p + j + 1) for j in range(n)]
+        kv, q, out = cache(ctx, rows[-1]), values(n, ldq, lo=-6, hi=2), room((n, AH, AD))
+        q[::2] *= np.float32(1.1)  # (not BF16: the products are not exact)
+        lib.stbl_ml5_attn(out, dev(q), ldq, dev(kv), dev(sel.astype(np.int32)), words(p, 9, 9), topk, n, None)
+        sync()
+        part = [(q[j, : AH * AD].reshape(AH, AD), f32(kv[rows[j], :AD]), f32(kv[rows[j], AD:])) for j in range(n)]
+        same(f"attn, {n} positions from {p}, at most {topk} keys", out, np.stack([bf16r(attention(*x)) for x in part]))
+        want, size = (np.stack(x) for x in zip(*(attention64(*x) for x in part)))
+        near("  in double", out, want, 1, HALF * np.abs(want) + 2.0**-17 * size)
+
+
 # ---- the residual and the norms ----
 
 

@@ -21,7 +21,9 @@ inline float rsqrtf(float x) { return rsqrt(x); }  // correctly rounded (Metal S
 inline float bf16r(float x) { return float(bfloat(x)); }
 
 // The sum over the warp, the lanes 16 apart added first, then those 8, 4, 2 and 1 apart. (simd_sum has no order that can be relied on.)
-inline float warp_sum(float v) {
+// T: float, or a vector for several sums at once.
+template <class T>
+inline T warp_sum(T v) {
     v += simd_shuffle_xor(v, 16);
     v += simd_shuffle_xor(v, 8);
     v += simd_shuffle_xor(v, 4);

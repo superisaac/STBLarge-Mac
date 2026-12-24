@@ -5,8 +5,9 @@
 namespace {
 constexpr MtlKernel k_mx_weight{"ml5_mx_weight"}, k_read{"ml5_read"}, k_write{"ml5_write"}, k_qdq{"ml5_qdq"}, k_act{"ml5_act"}, k_layernorm{"ml5_layernorm"},
     k_add{"ml5_add"}, k_gdp_conv{"ml5_gdp_conv"}, k_gdp_prep{"ml5_gdp_prep"}, k_gdp_rec{"ml5_gdp_rec"}, k_gdp_rec_pf{"ml5_gdp_rec_pf"},
-    k_gdp_out{"ml5_gdp_out"};
-constexpr int kH = 24, kK = 128, kV = 64, kC = 16896;  // as in kernels_ml5.metal
+    k_gdp_out{"ml5_gdp_out"}, k_kv_write{"ml5_kv_write"}, k_idx_post{"ml5_idx_post"}, k_idx_score{"ml5_idx_score"}, k_idx_topk{"ml5_idx_topk"},
+    k_attn{"ml5_attn"};
+constexpr int kH = 24, kK = 128, kV = 64, kC = 16896, kAH = 16, kAD = 256, kID = 128;  // as in kernels_ml5.metal
 }  // namespace
 
 extern "C" {
@@ -51,6 +52,30 @@ void stbl_ml5_gdp_out(float *y, const float *o, const float *z, int ldz, const f
 }
 void stbl_ml5_layernorm(float *out, const float *x, const float *w, const float *b, float eps, int D, int n, cudaStream_t st) {
     launch(k_layernorm, n, 256, 0, st, out, x, w, b, eps, D);
+}
+void stbl_ml5_kv_write(uint16_t *kv, const float *qkv, int ldq, const int *dv, int n, cudaStream_t st) {
+    launch(k_kv_write, n, kAD, 0, st, kv, qkv, ldq, dv);
+}
+void stbl_ml5_idx_post(float *ik, float *iqq, float *wq, const float *iq, const float *ikw, const float *knw, const float *knb,
+                       const int *dv, int n, cudaStream_t st) {
+    launch(k_idx_post, n, kID, 0, st, ik, iqq, wq, iq, ikw, knw, knb, dv);
+}
+void stbl_ml5_idx_select(int *sel, float *sc, const float *ik, const float *iqq, const float *wq, const int *dv, int topk, int ctx,
+                         int n, cudaStream_t st) {
+    stbl_ml5_idx_select_at(sel, sc, ik, iqq, wq, dv, 0, topk, ctx, n, st);
+}
+void stbl_ml5_idx_select_at(int *sel, float *sc, const float *ik, const float *iqq, const float *wq, const int *dv, int j0, int topk,
+                            int ctx, int n, cudaStream_t st) {
+    if (ctx <= topk) return;  // never more keys than topk
+    if (n >= 32) stbl_ml5_idx_score_t(sc, ik, iqq, wq, dv, j0, topk, ctx, n, st);  // the same scores (kernels_ml5_pf.cu)
+    else launch(k_idx_score, dim3(GRID(ctx, 128), n), 128, 0, st, sc, ik, iqq, wq, dv, j0, topk, ctx);
+    launch(k_idx_topk, n, 1024, 0, st, sel, sc, dv, j0, topk, ctx);
+}
+void stbl_ml5_attn(float *out, const float *q, int ldq, const uint16_t *kv, const int *sel, const int *dv, int topk, int n,
+                   cudaStream_t st) {
+    if (topk > 2048) throw std::runtime_error("stbl_ml5_attn: top k above 2048");
+    if (n >= 32) return stbl_ml5_attn_mh(out, q, ldq, kv, sel, dv, topk, n, st);  // the same outputs (kernels_ml5_pf.cu)
+    launch(k_attn, dim3(kAH, n), 256, 0, st, out, q, ldq, kv, sel, dv, topk);
 }
 void stbl_ml5_add(float *out, const float *a, const float *b, int count, cudaStream_t st) {
     launch(k_add, GRID(count, 256), 256, 0, st, out, a, b, count);

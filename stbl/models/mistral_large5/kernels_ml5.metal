@@ -9,6 +9,8 @@ struct Ml5F3 {  // as in kernels.h
 constexpr constant int kH = 24, kK = 128, kV = 64, kN = 3;        // GDP heads, key dim, value dim, Householder steps
 constexpr constant int kRec = kN * kK + kN * kV + 1 + kN;          // a head's record: keys [3][128], values [3][64], decay, betas [3]
 constexpr constant int kC = kH * kK + kH * kN * kK + kH * kN * kV;  // the convolution's channels (q | k | v): 16896
+constexpr constant int kAH = 16, kAD = 256;                        // attention heads, head dim
+constexpr constant int kIH = 4, kID = 128, kIRow = 132;            // indexer heads, dim; an index key row (codes, scale, padding)
 
 inline float sigmoid_t(float x) { return 1.f / (1.f + expf(-x)); }  // torch's sigmoid
 inline float silu_t(float x) { return x / (1.f + expf(-x)); }        // torch's silu
@@ -21,6 +23,12 @@ inline int mx_exp(float amax) {
 }
 // One value of an MXFP8 block of exponent e, quantized and dequantized (exact in fp32).
 inline float mx_qdq(float v, int e) { return e4m3_round(clamp(v * e8m0(254 - e), -448.f, 448.f)) * e8m0(e); }
+// The fp8 cache's and the indexer's power-of-two scale: amax / 448 rounded up by its bits, (bits + 0x7FFFFF) & 0x7F800000.
+inline float pow2_up(float amax) { return as_type<float>((as_type<uint>(amax / 448.f) + 0x7fffffu) & 0x7f800000u); }
+inline float fp8_code(float v, float sc) {  // e4m3(clamp(v / sc)) as fp32 (sc 0: 0)
+    const float inv = sc == 0.f ? 0.f : 1.f / sc;
+    return e4m3_round(clamp(v * inv, -448.f, 448.f));
+}
 
 struct MxWeightArgs {
     device ushort *w;
@@ -252,6 +260,235 @@ kernel void ml5_layernorm(constant LayernormArgs &a [[buffer(0)]]) {
     }
     const float r = rsqrtf(block_sum(v, sh) / (float)a.D + a.eps);
     for (int d = threadIdx_x(); d < a.D; d += blockDim.x) o[d] = bf16r((xr[d] - mean) * r * a.w[d] + a.b[d]);
+}
+
+// block j, 256 threads: k[t] and v[t]
+struct KvWriteArgs {
+    device ushort *kv;
+    device const float *qkv;
+    int ldq;
+    device const int *dv;
+};
+kernel void ml5_kv_write(constant KvWriteArgs &a [[buffer(0)]]) {
+    threadgroup float sh[8];
+    const int j = blockIdx.x, t = threadIdx_x();
+    device ushort *row = a.kv + (size_t)(a.dv[0] + j) * 2 * kAD;
+    for (int m = 0; m < 2; m++) {
+        const float x = a.qkv[(size_t)j * a.ldq + kAH * kAD + m * kAD + t];
+        const float v = warp_max(fabs(x));
+        syncthreads();
+        if (laneIdx == 0) sh[warpIdx] = v;
+        syncthreads();
+        const int g = t / 128 * 4;  // the 4 warps of this half
+        const float sc = pow2_up(max(max(sh[g], sh[g + 1]), max(sh[g + 2], sh[g + 3])));
+        row[m * kAD + t] = as_type<ushort>(bfloat(fp8_code(x, sc) * sc));
+    }
+}
+
+// block j, 128 threads
+struct IdxPostArgs {
+    device float *ik, *iqq, *wq;
+    device const float *iq, *ikw, *knw, *knb;
+    device const int *dv;
+};
+kernel void ml5_idx_post(constant IdxPostArgs &a [[buffer(0)]]) {
+    threadgroup float sh[32];
+    const int j = blockIdx.x, t = threadIdx_x();
+    device const float *kw = a.ikw + (size_t)j * (kID + kIH);
+    {  // the key: LayerNorm (eps 1e-6), BF16, fp8 with one scale
+        const float x = kw[t];
+        const float c = x - block_sum(x, sh) / (float)kID;
+        const float r = rsqrtf(block_sum(c * c, sh) / (float)kID + 1e-6f);
+        const float k = bf16r(c * r * a.knw[t] + a.knb[t]);
+        const float sc = pow2_up(block_max(fabs(k), sh));
+        device float *row = a.ik + (size_t)(a.dv[0] + j) * kIRow;
+        row[t] = fp8_code(k, sc);
+        if (t == 0) row[kID] = sc;
+    }
+    for (int h = 0; h < kIH; h++) {
+        const float x = a.iq[(size_t)j * kIH * kID + h * kID + t];
+        const float sc = pow2_up(block_max(fabs(x), sh));
+        a.iqq[((size_t)j * kIH + h) * kID + t] = fp8_code(x, sc);
+        if (t == 0) a.wq[j * kIH + h] = kw[kID + h] * sc * 0.044194173824159216f;
+    }
+}
+
+// grid (key blocks, position), a thread a key: the index scores of keys 0 .. p, positions with more than topk keys only. A thread makes
+// the FMA chains of the 4 heads side by side, so that it reads its row once.
+struct IdxScoreArgs {
+    device float *sc;
+    device const float *ik, *iqq, *wq;
+    device const int *dv;
+    int j0, topk, ctx;
+};
+kernel void ml5_idx_score(constant IdxScoreArgs &a [[buffer(0)]]) {
+    threadgroup float4 q[kID];  // the queries' codes, those of the 4 heads together
+    const int j = blockIdx.y, p = a.dv[0] + a.j0 + j, t = threadIdx_x(), s = blockIdx.x * blockDim.x + t;
+    if (p + 1 <= a.topk || s - t > p) return;  // (all of a block's threads, or none)
+    device const float *qj = a.iqq + (size_t)j * kIH * kID, *wq = a.wq + (size_t)j * kIH;
+    q[t] = float4(qj[t], qj[kID + t], qj[2 * kID + t], qj[3 * kID + t]);
+    syncthreads();
+    if (s > p) return;
+    device const float *row = a.ik + (size_t)s * kIRow;
+    float4 d = 0.f;
+    for (int i = 0; i < kID; i += 16) {
+        float4 k[4];
+        for (int u = 0; u < 4; u++) k[u] = *(device const packed_float4 *)(row + i + 4 * u);  // (the loads go out together)
+        for (int u = 0; u < 16; u++) d = fma(q[i + u], float4(k[u / 4][u % 4]), d);
+    }
+    float tot = 0.f;
+    for (int h = 0; h < kIH; h++) tot += wq[h] * max(d[h], 0.f);
+    a.sc[(size_t)j * a.ctx + s] = row[kID] * tot;
+}
+
+// The keys of the scores of bits s[i] to s[i + 3], in the order of the floats; 0, the lowest, for those from s[N] on
+inline uint4 ord_keys(device const uint *s, int i, int N) {
+    uint4 u = 0xffffffffu;
+    if (i + 3 < N) u = *(device const packed_uint4 *)(s + i);
+    else
+        for (int e = 0; e < 4; e++)
+            if (i + e < N) u[e] = s[i + e];
+    return select(u | 0x80000000u, ~u, (u & 0x80000000u) != 0);
+}
+// The sum of m over a block, and over its threads before this one (integers, so in any order). sh: an int for each warp.
+struct Count {
+    int before, all;
+};
+inline Count block_count(int m, threadgroup int *sh) {
+    Count c = {simd_prefix_exclusive_sum(m), 0};
+    m = simd_sum(m);
+    syncthreads();
+    if (laneIdx == 0) sh[warpIdx] = m;
+    syncthreads();
+    for (uint i = 0; i < blockDim.x / 32; i++) {
+        if (i == warpIdx) c.before += c.all;
+        c.all += sh[i];
+    }
+    return c;
+}
+
+// block j, 1024 threads: the topk largest scores' keys in ascending order (ties at the boundary: the lower keys)
+struct IdxTopkArgs {
+    device int *sel;
+    device const float *sc;
+    device const int *dv;
+    int j0, topk, ctx;
+};
+kernel void ml5_idx_topk(constant IdxTopkArgs &a [[buffer(0)]]) {
+    threadgroup int sh[32];
+    threadgroup int4 sh4[32][4];
+    threadgroup uint next;
+    const int j = blockIdx.x, N = a.dv[0] + a.j0 + j + 1, t = threadIdx_x();
+    if (N <= a.topk) return;
+    device const uint *s = (device const uint *)(a.sc + (size_t)j * a.ctx);
+    // The largest thr with at least topk keys >= thr: the topk-th largest. Four of its bits at a time, for each reads all the scores.
+    uint thr = 0;
+    for (int b = 28; b >= 0; b -= 4) {
+        int4 m[4] = {};  // of digit d the keys >= thr + (d << b)
+        for (int i = t * 4; i < N; i += 4096) {
+            const uint4 k = ord_keys(s, i, N);
+            for (int d = 0; d < 4; d++) {
+                const uint4 c = thr + ((uint4(0, 1, 2, 3) + 4 * d) << b);
+                m[d] += int4(k.x >= c) + int4(k.y >= c) + int4(k.z >= c) + int4(k.w >= c);
+            }
+        }
+        for (int d = 0; d < 4; d++) m[d] = simd_sum(m[d]);
+        syncthreads();
+        if (laneIdx < 4) sh4[warpIdx][laneIdx] = m[laneIdx];
+        syncthreads();
+        if (warpIdx == 0) {
+            int digits = 0;
+            for (int d = 0; d < 4; d++) {
+                const int4 enough = int4(simd_sum(sh4[laneIdx][d]) >= a.topk);
+                digits += enough.x + enough.y + enough.z + enough.w;
+            }
+            if (laneIdx == 0) next = thr + ((uint)(digits - 1) << b);
+        }
+        syncthreads();
+        thr = next;
+    }
+    // each thread a contiguous chunk: counts of keys above thr and equal to it, scanned, then written in key order
+    const int per = (N + 4095) / 4096 * 4, lo = t * per, hi = min(N, lo + per);
+    int gt = 0, eq = 0;
+    for (int i = lo; i < hi; i += 4) {
+        const uint4 k = ord_keys(s, i, N);
+        const int4 g = int4(k > thr), e = int4(k == thr);
+        gt += g.x + g.y + g.z + g.w, eq += e.x + e.y + e.z + e.w;
+    }
+    const Count g = block_count(gt, sh), e = block_count(eq, sh);
+    const int need = a.topk - g.all;
+    int g0 = g.before, e0 = e.before;
+    // the output's order: ascending key; slot of key i = (keys above thr before i) + (ties taken before i)
+    device int *sel = a.sel + (size_t)j * a.topk;
+    for (int i = lo; i < hi; i += 4) {
+        const uint4 k = ord_keys(s, i, N);
+        for (int u = 0; u < 4 && i + u < N; u++) {
+            if (k[u] > thr) {
+                sel[g0 + min(e0, need)] = i + u;
+                g0++;
+            } else if (k[u] == thr) {
+                if (e0 < need) sel[g0 + e0] = i + u;
+                e0++;
+            }
+        }
+    }
+}
+
+// block (head, position), 256 threads
+struct AttnArgs {
+    device float *out;
+    device const float *q;
+    int ldq;
+    device const ushort *kv;
+    device const int *sel, *dv;
+    int topk;
+};
+kernel void ml5_attn(constant AttnArgs &a [[buffer(0)]]) {
+    threadgroup float qs[kAD], lg[2048], sh[32];
+    threadgroup int ss[2048];  // the keys' rows
+    const int h = blockIdx.x, j = blockIdx.y, t = threadIdx_x();
+    const int p = a.dv[0] + j, all = p + 1 <= a.topk, nk = all ? p + 1 : a.topk;
+    device const int *sj = a.sel + (size_t)j * a.topk;
+    qs[t] = a.q[(size_t)j * a.ldq + h * kAD + t];
+    for (int i = t; i < nk; i += 256) ss[i] = all ? i : sj[i];
+    syncthreads();
+    // The logits: a warp takes 4 keys at a time, whose loads go out together; lane l makes the FMA chains over dims 8 l .. 8 l + 7.
+    threadgroup const float *ql = qs + laneIdx * 8;
+    for (int i = warpIdx * 4; i < nk; i += 32) {
+        bfloat4 k[4][2];
+        for (int u = 0; u < 4; u++) {
+            device const packed_bfloat4 *kr = (device const packed_bfloat4 *)(a.kv + (size_t)ss[min(i + u, nk - 1)] * 2 * kAD + laneIdx * 8);
+            k[u][0] = kr[0], k[u][1] = kr[1];
+        }
+        float4 d = 0.f;
+        for (int e = 0; e < 8; e++) d = fma(float4(ql[e]), float4(k[0][e / 4][e % 4], k[1][e / 4][e % 4], k[2][e / 4][e % 4], k[3][e / 4][e % 4]), d);
+        d = warp_sum(d);
+        if (laneIdx < 4 && i + (int)laneIdx < nk) lg[i + laneIdx] = d[laneIdx] * 0.0625f;
+    }
+    syncthreads();
+    float mx = -INFINITY;
+    for (int i = t; i < nk; i += 256) mx = max(mx, lg[i]);
+    mx = block_max(mx, sh);
+    float sum = 0.f;
+    for (int i = t; i < nk; i += 256) {
+        const float e = expf(lg[i] - mx);
+        lg[i] = e;
+        sum += e;
+    }
+    sum = block_sum(sum, sh);
+    for (int i = t; i < nk; i += 256) lg[i] = lg[i] / sum;
+    syncthreads();
+    // dim t of the values, the keys in their order, 16 loads at a time
+    device const ushort *vt = a.kv + kAD + t;
+    float acc = 0.f;
+    int i = 0;
+    for (; i + 16 <= nk; i += 16) {
+        ushort v[16];
+        for (int u = 0; u < 16; u++) v[u] = vt[(size_t)ss[i + u] * 2 * kAD];
+        for (int u = 0; u < 16; u++) acc = fma(lg[i + u], float(as_type<bfloat>(v[u])), acc);
+    }
+    for (; i < nk; i++) acc = fma(lg[i], float(as_type<bfloat>(vt[(size_t)ss[i] * 2 * kAD])), acc);
+    a.out[(size_t)j * kAH * kAD + h * kAD + t] = bf16r(acc);
 }
 
 struct AddArgs {
