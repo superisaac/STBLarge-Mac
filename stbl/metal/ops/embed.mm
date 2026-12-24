@@ -1,11 +1,18 @@
-// An entry point of ops/embed.cu on macOS (metal/launch.h).
+// The embedding's entry points, of ops/embed.cu and ops/prefill_attn.cu, on macOS (metal/launch.h).
 #include "kernels.h"
 #include "metal/launch.h"
 
 namespace {
-constexpr MtlKernel k_embed{"embed"};
+constexpr MtlKernel k_embed{"embed"}, k_pf_embed{"pf_embed"};
 }  // namespace
 
-extern "C" void stbl_embed(float *h, const void *table, int token, int dim, int hc, cudaStream_t st) {
+extern "C" {
+
+void stbl_embed(float *h, const void *table, int token, int dim, int hc, cudaStream_t st) {
     launch(k_embed, GRID(dim, 256), 256, 0, st, h, (const __nv_bfloat16 *)table, token, dim, hc);
 }
+void stbl_pf_embed(float *h, const void *table, const int *tokens, int dim, int hc, int n, cudaStream_t st) {
+    launch(k_pf_embed, dim3(GRID(dim, 256), n), 256, 0, st, h, (const __nv_bfloat16 *)table, tokens, dim, hc);
+}
+
+}  // extern "C"

@@ -2,7 +2,7 @@
 // and its order of additions (metal/ops/common.h says what differs between the two). kernels_ml5.mm launches them.
 #include "metal/ops/common.h"
 
-struct Ml5F3 {  // these three as in kernels.h
+struct Ml5F3 {  // these four as in kernels.h
     float v[3];
 };
 struct Ml5XArgs {
@@ -13,6 +13,15 @@ struct Ml5XArgs {
 };
 struct Ml5SumW {
     float w[8 * 16];
+};
+struct Ml5XpfArgs {
+    device const uchar *w[64], *s[64];
+    int q0[64], cnt[64];
+    device const float *x;
+    device const int *xrow;
+    int ldx;
+    device float *y;
+    int ldy;
 };
 
 constexpr constant int kH = 24, kK = 128, kV = 64, kN = 3;        // GDP heads, key dim, value dim, Householder steps
@@ -500,35 +509,22 @@ kernel void ml5_attn(constant AttnArgs &a [[buffer(0)]]) {
     a.out[(size_t)j * kAH * kAD + h * kAD + t] = bf16r(acc);
 }
 
-// grid (row blocks, columns), 64 threads: NC columns of a matrix at once, 1 or 2, and as many rows, which share the reads of the columns.
-// The rows have 8 threads, and thread t of them the 32-value blocks b = t, t + 8, ..: what the lanes t, t + 8, t + 16 and t + 24 of a CUDA
-// warp have.
-struct XgemvArgs {
-    Ml5XArgs m;
-    int rows, k;
-};
+// NC columns of a matrix at once, 1 or 2, and as many rows, from row r on, which share the reads of the columns. w and s are the matrix's
+// codes and scales, x[c] a column and y[c] its product. The rows have 8 threads, and thread t of them the 32-value blocks b = t, t + 8, ..:
+// what the lanes t, t + 8, t + 16 and t + 24 of a CUDA warp have.
 template <int NC>
-kernel void ml5_xgemv(constant XgemvArgs &a [[buffer(0)]]) {
-    const int r = (blockIdx.x * (blockDim.x / 8) + threadIdx_x() / 8) * NC, lane = laneIdx % 8, nb = a.k / 32;
-    if (r >= a.rows) return;
-    int mj = 0, g = blockIdx.y;  // of the matrices' pairs of columns the g-th (NC 2), or of the last columns of an odd number (NC 1)
-    for (; mj < 15; mj++) {
-        const int n = NC == 2 ? a.m.nc[mj] / 2 : a.m.nc[mj] % 2;
-        if (g < n) break;
-        g -= n;
-    }
-    const int c0 = mj * 8 + (NC == 2 ? 2 * g : a.m.nc[mj] - 1);
-    device const packed_float4 *x[NC];
-    for (int c = 0; c < NC; c++) x[c] = (device const packed_float4 *)a.m.x[c0 + c];
-    const int next = r + 1 < a.rows;  // (0: the last row has no other one beside it, and is computed twice)
-    device const uchar *wr = a.m.w[mj] + (size_t)r * (a.k / 2), *sr = a.m.s[mj] + (size_t)r * nb;
+inline void xgemv(device const uchar *w, device const uchar *s, int r, int rows, int k, thread device const packed_float4 *const *x,
+                  thread device float *const *y) {
+    const int lane = laneIdx % 8, nb = k / 32;
+    const int next = r + 1 < rows;  // (0: the last row has no other one beside it, and is computed twice)
+    device const uchar *wr = w + (size_t)r * (k / 2), *sr = s + (size_t)r * nb;
     float4 acc[NC][NC];  // [column][row]
     for (int c = 0; c < NC; c++)
         for (int i = 0; i < NC; i++) acc[c][i] = 0.f;
     for (int b = lane; b < nb; b += 8) {
         uint4 code[NC];
         uint sc[NC];
-        for (int i = 0; i < NC; i++) code[i] = *(device const packed_uint4 *)(wr + i * next * (a.k / 2) + b * 16);
+        for (int i = 0; i < NC; i++) code[i] = *(device const packed_uint4 *)(wr + i * next * (k / 2) + b * 16);
         for (int i = 0; i < NC; i++) sc[i] = sr[i * next * nb + b];
         float d[NC][NC];
         for (int c = 0; c < NC; c++)
@@ -552,11 +548,52 @@ kernel void ml5_xgemv(constant XgemvArgs &a [[buffer(0)]]) {
             v += simd_shuffle_xor(v, 4);
             v += simd_shuffle_xor(v, 2);
             v += simd_shuffle_xor(v, 1);
-            if (lane == 0 && r + i < a.rows) a.m.y[c0 + c][r + i] = v;
+            if (lane == 0) y[c][r + i * next] = v;
         }
+}
+
+// grid (row blocks, columns or pairs of them), 64 threads
+struct XgemvArgs {
+    Ml5XArgs m;
+    int rows, k;
+};
+template <int NC>
+kernel void ml5_xgemv(constant XgemvArgs &a [[buffer(0)]]) {
+    const int r = (blockIdx.x * (blockDim.x / 8) + threadIdx_x() / 8) * NC;
+    if (r >= a.rows) return;
+    int mj = 0, g = blockIdx.y;  // of the matrices' pairs of columns the g-th (NC 2), or of the last columns of an odd number (NC 1)
+    for (; mj < 15; mj++) {
+        const int n = NC == 2 ? a.m.nc[mj] / 2 : a.m.nc[mj] % 2;
+        if (g < n) break;
+        g -= n;
+    }
+    const int c0 = mj * 8 + (NC == 2 ? 2 * g : a.m.nc[mj] - 1);
+    device const packed_float4 *x[NC];
+    device float *y[NC];
+    for (int c = 0; c < NC; c++) x[c] = (device const packed_float4 *)a.m.x[c0 + c], y[c] = a.m.y[c0 + c];
+    xgemv<NC>(a.m.w[mj], a.m.s[mj], r, a.rows, a.k, x, y);
 }
 template [[host_name("ml5_xgemv_1")]] kernel void ml5_xgemv<1>(constant XgemvArgs &a [[buffer(0)]]);
 template [[host_name("ml5_xgemv_2")]] kernel void ml5_xgemv<2>(constant XgemvArgs &a [[buffer(0)]]);
+
+// The layer-wise prefill's form: grid (row blocks, pairs of columns, expert), 64 threads. An expert with fewer columns than the widest one
+// has blocks without work. Of an odd number of columns the last one is computed twice.
+struct XpfArgs {
+    Ml5XpfArgs m;
+    int rows, k;
+};
+kernel void ml5_xpf(constant XpfArgs &a [[buffer(0)]]) {
+    const int r = (blockIdx.x * (blockDim.x / 8) + threadIdx_x() / 8) * 2, c0 = blockIdx.y * 2, g = blockIdx.z, cnt = a.m.cnt[g];
+    if (r >= a.rows || c0 >= cnt) return;
+    device const packed_float4 *x[2];
+    device float *y[2];
+    for (int c = 0; c < 2; c++) {
+        const int q = a.m.q0[g] + min(c0 + c, cnt - 1);
+        x[c] = (device const packed_float4 *)(a.m.x + (size_t)(a.m.xrow ? a.m.xrow[q] : q) * a.m.ldx);
+        y[c] = a.m.y + (size_t)q * a.m.ldy;
+    }
+    xgemv<2>(a.m.w[g], a.m.s[g], r, a.rows, a.k, x, y);
+}
 
 struct XsumArgs {
     device float *out;
@@ -570,6 +607,36 @@ kernel void ml5_xsum(constant XsumArgs &a [[buffer(0)]]) {
     const int j = i / a.dim, d = i % a.dim;
     float acc = 0.f;
     for (int r = 0; r < a.K; r++) acc = acc + a.w.w[j * a.K + r] * a.eo[((size_t)j * a.K + r) * a.dim + d];
+    a.out[i] = acc;
+}
+
+// the layer-wise prefill: pair q's output y [q][dim] times its routing weight into row yi[q] of eo [.][dim] (ml5_xsum's products)
+struct PfScatterArgs {
+    device float *eo;
+    device const float *y;
+    device const int *yi;
+    device const float *wts;
+    int q, dim;
+};
+kernel void ml5_pf_scatter(constant PfScatterArgs &a [[buffer(0)]]) {
+    const int i = blockIdx.x * blockDim.x + threadIdx_x();
+    if (i >= a.q * a.dim) return;
+    const int c = i / a.dim, d = i % a.dim;
+    a.eo[(size_t)a.yi[c] * a.dim + d] = a.wts[c] * a.y[i];
+}
+
+// ml5_xsum on the products that ml5_pf_scatter left
+struct XsumPreArgs {
+    device float *out;
+    device const float *eo;
+    int n, K, dim;
+};
+kernel void ml5_xsum_pre(constant XsumPreArgs &a [[buffer(0)]]) {
+    const int i = blockIdx.x * blockDim.x + threadIdx_x();
+    if (i >= a.n * a.dim) return;
+    const int j = i / a.dim, d = i % a.dim;
+    float acc = 0.f;
+    for (int r = 0; r < a.K; r++) acc = acc + a.eo[((size_t)j * a.K + r) * a.dim + d];
     a.out[i] = acc;
 }
 

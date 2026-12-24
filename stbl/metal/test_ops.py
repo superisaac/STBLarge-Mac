@@ -39,12 +39,34 @@ def test_gemv():
     say("gemv_multi leaves the launches to its caller", lib.stbl_gemv_multi(0, 2, None, None, None, None, None, None, 64, 64, 1, None) == 0)
 
 
+def test_strided():
+    """The prefill's products: any number of columns, which lie apart in x and in y"""
+    for r, k, n, group in ((130, 3072, 37, 0), (512, 96, 256, 0), (3, 64, 6, 0), (1, 32, 1, 0), (44, 64, 11, 8)):
+        parts = (r + group - 1) // group if group else 1
+        w, x = take_back(values(r, k)), np.concatenate([twice(floats(n, k)) for _ in range(parts)] + [np.full((n, 5), 1e3, np.float32)], 1)
+        want = np.concatenate([dots(w[g * group :][: group or r], x[:, g * k :][:, :k]) for g in range(parts)], 1)
+        for rounded in (0, 1):
+            y = room((n, r + 3))
+            whole = y.np.copy()
+            whole[:, :r] = bf16r(want) if rounded else want
+            lib.stbl_pf_strided(y, dev(bf16(w)), 1, None, dev(x), x.shape[1], r + 3, r, k, n, rounded, group, None)
+            sync()
+            same(f"pf_strided, {r} x {k}, {n} columns{f', groups of {group} rows' if group else ''}{', rounded to BF16' if rounded else ''}", y, whole)
+
+
 def test_embed():
     table = np.arange(5 * 3072, dtype=np.uint16).reshape(5, 3072)  # (no NaN among these codes)
     h = room((3, 3072))
     lib.stbl_embed(h, dev(table), 3, 3072, 3, None)
     sync()
     same("embed, a row into three streams", h, np.stack([f32(table[3])] * 3))
+    tokens = np.int32([4, 0, 0, 2])
+    for name, t, d in (("the rows of tokens", tokens, 3072), ("the first rows", None, 3072), ("rows of 700 values", tokens, 700)):
+        rows = table.reshape(-1)[: 5 * d].reshape(5, d)
+        h = room((4, 3, d))
+        lib.stbl_pf_embed(h, dev(rows), None if t is None else dev(t), d, 3, 4, None)
+        sync()
+        same(f"pf_embed, {name} into three streams each", h, np.repeat(f32(rows[np.arange(4) if t is None else t])[:, None], 3, 1))
 
 
 def test_sigmoid():

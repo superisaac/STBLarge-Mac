@@ -9,6 +9,8 @@ F3 = struct("Ml5F3", [("v", ctypes.c_float * 3)])
 XArgs = struct("Ml5XArgs", [("w", ctypes.c_uint64 * 16), ("s", ctypes.c_uint64 * 16), ("nc", ctypes.c_int * 16), ("x", ctypes.c_uint64 * 128),
                             ("y", ctypes.c_uint64 * 128)])
 SumW = struct("Ml5SumW", [("w", ctypes.c_float * 128)])
+XpfArgs = struct("Ml5XpfArgs", [("w", ctypes.c_uint64 * 64), ("s", ctypes.c_uint64 * 64), ("q0", ctypes.c_int * 64), ("cnt", ctypes.c_int * 64),
+                                ("x", ctypes.c_uint64), ("xrow", ctypes.c_uint64), ("ldx", ctypes.c_int), ("y", ctypes.c_uint64), ("ldy", ctypes.c_int)])
 HALF = 2.0**-8 * 1.0001  # half a unit of BF16, relative, and the float32 arithmetic before the rounding
 TINY = 2.0**-126 / HALF  # with it as the least scale an error of 2^-126 is allowed: smaller results are 0
 
@@ -124,14 +126,19 @@ def test_weight():
         same(f"mx_pack, {r} x {k}", d, np.full((r, k), 0x3C, np.uint8))
 
 
+def mx_matrix(r, k):
+    """The codes and exponents of an MXFP8 matrix, whose rows can take back what they add (harness.take_back), and its values"""
+    codes = rng.integers(0, 256, (r, k), np.uint8)
+    codes[codes & 127 == 127] = 5  # (no NaN)
+    half = k // 64
+    exps = np.concatenate([rng.integers(100, 135, (r, half), np.uint8)] * 2 + [rng.integers(100, 135, (r, k // 32 - 2 * half), np.uint8)], 1)
+    take_back(codes, lambda c: c ^ 128)
+    return codes, exps, E4M3[codes] * np.repeat(e8m0(exps), 32, 1)
+
+
 def test_products():
     for r, k, ns in ((1, 32, (1, 8)), (5, 96, (1, 2, 3)), (72, 3072, range(1, 9)), (130, 4096, (1, 4)), (3072, 64, (1, 2))):
-        codes = rng.integers(0, 256, (r, k), np.uint8)
-        codes[codes & 127 == 127] = 5  # (no NaN)
-        half = k // 64
-        exps = np.concatenate([rng.integers(100, 135, (r, half), np.uint8)] * 2 + [rng.integers(100, 135, (r, k // 32 - 2 * half), np.uint8)], 1)
-        take_back(codes, lambda c: c ^ 128)
-        w = E4M3[codes] * np.repeat(e8m0(exps), 32, 1)
+        codes, exps, w = mx_matrix(r, k)
         x = twice(mx_qdq(values(8, k)) if r % 2 else floats(8, k))  # (the model's are MXFP8)
         dc, de, dw, dx = dev(codes), dev(exps), dev(bf16(w)), dev(x)
         want = bf16r(dots(w, x))
@@ -145,6 +152,18 @@ def test_products():
             same("  strided", s, want[:n])
             same("  on the BF16 matrix of the same values", b, want[:n])
         product("  in double", y, w, x[:n], 1 + HALF)
+    # the prefill's: any number of columns, which lie apart in x and in y
+    for r, k, n in ((130, 3072, 37), (512, 96, 256), (20, 64, 6), (1, 32, 1)):
+        codes, exps, w = mx_matrix(r, k)
+        x = np.concatenate([twice(floats(n, k)), np.full((n, 32), 1e3, np.float32)], 1)
+        y, b = room((n, r + 3)), room((n, r + 3))
+        want = y.np.copy()
+        want[:, :r] = bf16r(dots(w, x[:, :k]))
+        lib.stbl_ml5_mx_gemm_pf(y, dev(codes), dev(exps), dev(x), k + 32, r + 3, r, k, n, None)
+        lib.stbl_ml5_gemm_pf(b, dev(bf16(w)), dev(x), k + 32, r + 3, r, k, n, None)
+        sync()
+        same(f"mx_gemm_pf, {r} x {k}, {n} columns", y, want)
+        same("  gemm_pf on the BF16 matrix of the same values", b, want)
 
 
 def test_act():
@@ -455,7 +474,7 @@ def index(ctx, n):
 
 def test_idx_select():
     ctx = 5000
-    for topk, p, j0, n in ((2048, 2045, 0, 6), (2048, 4990, 3, 7), (64, 60, 0, 31), (1, 0, 1, 3), (1000, 4999, 0, 1), (4999, 4998, 0, 2)):
+    for topk, p, j0, n in ((2048, 2045, 0, 6), (2048, 4990, 3, 7), (64, 60, 0, 40), (1, 0, 1, 3), (1000, 4999, 0, 1), (4999, 4998, 0, 2)):
         ik, iqq, wq = index(ctx, n)
         sc, sel = room((n, ctx)), room((n, topk), np.int32)
         want, keys = sc.np.copy(), sel.np.copy()
@@ -475,6 +494,10 @@ def test_idx_select():
                 ties += s[j, order[topk - 1]] == s[j, order[topk]]
         same(f"idx_select, the best {topk} keys for {n} positions from {p + j0}: the scores", sc, want)
         same(f"  the keys ({ties} times equal scores on both sides of the limit)", sel, keys)
+        sc.np[...] = room(sc.np.shape).np
+        lib.stbl_ml5_idx_score_t(sc, dev(ik), dev(iqq), dev(wq), words(p, 9, 9), j0, topk, ctx, n, None)
+        sync()
+        same("  idx_score_t", sc, want)
     d = np.maximum(np.einsum("nhi,ki->nhk", iqq.astype(np.float64), ik[:, :ID].astype(np.float64)), 0)
     size = np.einsum("nhi,ki->nhk", np.abs(iqq).astype(np.float64), np.abs(ik[:, :ID]).astype(np.float64))
     near("  in double: the scores", s, np.einsum("nh,nhk->nk", wq.astype(np.float64), d) * ik[:, ID], 2.0**-19,
@@ -515,12 +538,12 @@ def cache(ctx, rows):
 
 def test_attn():
     ctx, ldq = 5000, AH * AD + 2 * AD
-    for topk, p, n in ((2048, 0, 6), (2048, 255, 3), (2048, 2046, 4), (2048, 4990, 2), (64, 62, 9), (43, 3000, 31)):
+    for topk, p, n in ((2048, 0, 6), (2048, 255, 3), (2048, 2046, 4), (2048, 4990, 2), (64, 62, 9), (43, 3000, 40)):
         sel = np.sort(np.stack([rng.permutation(min(p + j + 1, ctx))[:topk] if p + j >= topk else np.zeros(topk, np.int64) for j in range(n)]), 1)
         rows = [sel[j] if p + j >= topk else np.arange(p + j + 1) for j in range(n)]
         kv, q, out = cache(ctx, rows[-1]), values(n, ldq, lo=-6, hi=2), room((n, AH, AD))
         q[::2] *= np.float32(1.1)  # (not BF16: the products are not exact)
-        lib.stbl_ml5_attn(out, dev(q), ldq, dev(kv), dev(sel.astype(np.int32)), words(p, 9, 9), topk, n, None)
+        (lib.stbl_ml5_attn_mh if n % 2 else lib.stbl_ml5_attn)(out, dev(q), ldq, dev(kv), dev(sel.astype(np.int32)), words(p, 9, 9), topk, n, None)
         sync()
         part = [(q[j, : AH * AD].reshape(AH, AD), f32(kv[rows[j], :AD]), f32(kv[rows[j], AD:])) for j in range(n)]
         same(f"attn, {n} positions from {p}, at most {topk} keys", out, np.stack([bf16r(attention(*x)) for x in part]))
@@ -567,6 +590,26 @@ def test_xgemv():
         product("  in double", y.np[j, : nc[j]], fp4(codes[j]) * np.repeat(e8m0(scales[j]), 32, 1).astype(np.float64), x[j, : nc[j]])
 
 
+def test_xpf():
+    some = tuple(map(int, rng.integers(0, 9, 64)))
+    for rows, k, cnt, shared in ((4096, 768, (5, 1, 2), 1), (768, 4096, (1, 3), 0), (50, 1056, some, 1), (33, 96, some[:9], 0), (1, 32, (1,), 1)):
+        ne, nb, q = len(cnt), k // 32, sum(cnt)
+        w = np.concatenate([rng.integers(0, 256, (ne, rows, k // 2), np.uint8), rng.integers(100, 135, (ne, rows, nb), np.uint8)], -1)
+        codes, scales = w[..., : k // 2], w[..., k // 2 :]
+        x = np.concatenate([floats(q, k), np.full((q, 32), 1e3, np.float32)], 1)
+        row = rng.integers(0, q, q) if shared else np.arange(q)  # (several pairs of one input row, or each pair its own)
+        dw, ds, dx, dr, y = dev(codes), dev(scales), dev(x), dev(row.astype(np.int32)), room((q, rows + 3))
+        want, a, at = y.np.copy(), XpfArgs(x=dx.ptr, xrow=dr.ptr if shared else 0, ldx=k + 32, y=y.ptr, ldy=rows + 3), 0
+        for g in range(ne):
+            a.w[g], a.s[g], a.q0[g], a.cnt[g] = dw.at(g), ds.at(g), at, cnt[g]
+            for c in range(at, at + cnt[g]):
+                want[c, :rows] = xgemv(codes[g], scales[g], x[row[c], :k])
+            at += cnt[g]
+        lib.stbl_ml5_xpf(a, ne, max(cnt), rows, k, None)
+        sync()
+        same(f"xpf, {rows} x {k}, {ne} experts, {q} columns", y, want)
+
+
 def test_xsum():
     for n, K, dim in ((1, 10, 768), (8, 16, 768), (3, 5, 100)):
         eo, w, out = floats(n * K, dim), floats(n * K, lo=-6, hi=0), room((n, dim))
@@ -578,6 +621,13 @@ def test_xsum():
         for r in range(K):
             acc = acc + part[:, r]
         same(f"xsum, {n} positions, {K} experts, {dim} values", out, acc)
+        # the prefill's two steps: the products of the pairs, in any order, into their rows, and their sum
+        q, eo2, out = rng.permutation(n * K), room((n * K, dim)), room((n, dim))
+        lib.stbl_ml5_pf_scatter(eo2, dev(eo[q]), dev(q.astype(np.int32)), dev(w[q]), n * K, dim, None)
+        lib.stbl_ml5_xsum_pre(out, eo2, n, K, dim, None)
+        sync()
+        same("  pf_scatter", eo2, part.reshape(n * K, dim))
+        same("  xsum_pre", out, acc)
         part = part.astype(np.float64)
         near("  in double", out, part.sum(1), (K + 1) * 2.0**-24, np.abs(part).sum(1))
 
