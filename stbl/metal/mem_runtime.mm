@@ -22,12 +22,15 @@ struct Buf {
     size_t size;
 };
 
-std::mutex g_mu;                 // for the variables below
-std::map<uint64_t, Buf> g_bufs;  // by the address that the engine holds: a GPU address, or one of the pinned window
+// (The objects here are not destroyed when the process ends: the engine's threads still run.)
+std::mutex &g_mu = *new std::mutex;  // for the variables below
+// by the address that the engine holds: a GPU address, or one of the pinned window
+std::map<uint64_t, Buf> &g_bufs = *new std::map<uint64_t, Buf>;
 size_t g_total = 0, g_budget = 0;
-std::map<uint64_t, uint64_t> g_window;  // the free ranges of the pinned window: the start and the size of each
+// the free ranges of the pinned window: the start and the size of each
+std::map<uint64_t, uint64_t> &g_window = *new std::map<uint64_t, uint64_t>;
 
-std::shared_mutex g_set_mu;
+std::shared_mutex &g_set_mu = *new std::shared_mutex;
 id<MTLResidencySet> g_set;
 
 id<MTLDevice> device() { return (__bridge id<MTLDevice>)mtl_device(); }

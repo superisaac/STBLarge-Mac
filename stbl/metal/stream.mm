@@ -74,9 +74,11 @@ double now() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }  // the 
 
 // ---- the streams, and the first failure ----
 
-std::mutex g_mu;  // for the two below
-std::map<CUstream_st *, std::shared_ptr<CUstream_st>> g_streams;
-std::string g_why;
+// None of the three is destroyed when the process ends: a stream may have an encoder open then (Metal ends a process that lets go of
+// one), and the engine's threads still run.
+std::mutex &g_mu = *new std::mutex;  // for the two below
+std::map<CUstream_st *, std::shared_ptr<CUstream_st>> &g_streams = *new std::map<CUstream_st *, std::shared_ptr<CUstream_st>>;
+std::string &g_why = *new std::string;
 std::atomic<bool> g_failed{false};
 
 CUstream_st *add_stream() {
@@ -233,7 +235,7 @@ const MtlPipeline &own_kernel(const char *name) {
 template <size_t N>
 const MtlPipeline &by_unit(const char *const (&names)[N], const MtlPipeline *(&made)[N], uint64_t sizes) {
     const size_t i = N == 3 ? (sizes % 16 == 0 ? 0 : sizes % 4 == 0 ? 1 : 2) : sizes % 4 == 0 ? 0 : 1;
-    static std::mutex mu;
+    static std::mutex &mu = *new std::mutex;
     std::lock_guard<std::mutex> lk(mu);
     if (!made[i]) made[i] = &own_kernel(names[i]);
     return *made[i];

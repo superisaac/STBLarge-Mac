@@ -418,23 +418,47 @@ int test_failure() {
     return g_failed ? 1 : 0;
 }
 
+// A process of its own that ends in the middle of the work, as run.py does after an error: a stream has a launch that no command buffer
+// was committed with, another is waited for by nobody, and a thread goes on launching.
+int test_leaving() {
+    const uint32_t n = 4096;
+    uint32_t *a = dev<uint32_t>(n), *b = dev<uint32_t>(n);
+    cudaStream_t open = new_stream(), running = new_stream(), busy = new_stream();
+    spin(running, 20);
+    CK(cudaEventRecord(new_event(), running));
+    mix(open, a, a, n, 3, 1);
+    std::atomic<int> rounds{0};
+    std::thread([&] {
+        for (cudaEvent_t e = new_event();; rounds++) {
+            mix(busy, b, b, n, 5, 7);
+            CK(cudaEventRecord(e, busy));
+            CK(cudaEventSynchronize(e));
+        }
+    }).detach();
+    while (rounds < 3) std::this_thread::yield();
+    exit(0);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
-    if (argc < 2) return printf("usage: test_streams DIR [failure]\n"), 2;
+    if (argc < 2) return printf("usage: test_streams DIR [failure | leaving]\n"), 2;
     try {
         std::string why;
         const std::string self = argv[0];
         if (!mtl_add_library((self.substr(0, self.rfind('/')) + "/test_kernels.metallib").c_str(), why)) throw std::runtime_error(why);
         calibrate();
-        if (argc > 2) return test_failure();
+        if (argc > 2) return argv[2] == std::string("leaving") ? test_leaving() : test_failure();
         test_order();
         test_programs();
         test_events();
         test_two_streams();
         test_refusals();
-        const int r = system(("'" + self + "' '" + argv[1] + "' failure").c_str());
-        say("(the last four in a process of their own)", r == 0);
+        const std::string again = "'" + self + "' '" + argv[1] + "' ";
+        say("(the last four in a process of their own)", system((again + "failure").c_str()) == 0);
+        bool ok = true;
+        for (int i = 0; i < 10; i++) ok = ok && system((again + "leaving").c_str()) == 0;
+        say("a process may end with work open, in flight and in a thread, 10 times", ok);
     } catch (const std::exception &e) {
         say("no error", false, e.what());
     }

@@ -90,9 +90,10 @@ bool ready() {
     return g_ok;
 }
 
-std::mutex g_kernels_mu;
-std::map<std::string, MtlPipeline> g_kernels;  // (a node of a map stays where it is)
-std::vector<id<MTLLibrary>> g_more;            // mtl_add_library's
+// (These too are not destroyed when the process ends: the engine's threads still run.)
+std::mutex &g_kernels_mu = *new std::mutex;
+std::map<std::string, MtlPipeline> &g_kernels = *new std::map<std::string, MtlPipeline>;  // (a node of a map stays where it is)
+std::vector<id<MTLLibrary>> &g_more = *new std::vector<id<MTLLibrary>>;                   // mtl_add_library's
 
 MtlType type_of(MTLDataType t) {
     switch (t) {

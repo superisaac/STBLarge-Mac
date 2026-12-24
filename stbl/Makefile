@@ -139,7 +139,7 @@ ifeq ($(shell uname -s),Darwin)
 MTL_OUT = build/metal
 MTL_CXXFLAGS = -std=c++17 -O2 -fPIC -I. -Imetal/shim -march=armv8-a+crc -DSTBL_NO_CUBLAS -include metal/shim/darwin_compat.h \
     -Wno-deprecated-declarations -Wno-unneeded-internal-declaration -MMD -MP
-MTL_CU = model.cu kc10_engine.cu core/conc_rows.cu core/leaf.cu core/sample.cu models/deepseek_v41/vision_cuda.cu
+MTL_CU = model.cu kc10_engine.cu p7c.cu core/conc_rows.cu core/leaf.cu core/sample.cu models/deepseek_v41/vision_cuda.cu
 MTL_CPP = safetensors.cpp core/head_rows.cpp core/upload_stage.cpp core/close_ledger.cpp $(sort $(wildcard models/*/*.cpp)) \
     $(filter-out metal/test_%,$(sort $(wildcard metal/*.cpp)))
 MTL_MM = $(sort $(wildcard metal/*.mm)) $(sort $(wildcard metal/ops/*.mm models/*/*.mm))

@@ -1,6 +1,6 @@
 """The tests of the Metal backend that are programs, stbl/metal/test_*.cpp: they include stbl/model.cu to reach what is in the
-engine's anonymous namespace. Builds them (make -C stbl build/metal/test_NAME) and runs them. On a Mac, from the top of the
-repository:
+engine's anonymous namespace. Builds them (make -C stbl build/metal/test_NAME) and runs them, each with a directory of its own, in which
+the test of a model's weights finds the checkpoint of small_model.py. On a Mac, from the top of the repository:
 
     python3 stbl/metal/test_programs.py             all of them
     python3 stbl/metal/test_programs.py reader      stbl/metal/test_reader.cpp alone
@@ -27,6 +27,10 @@ def main():
     failed = []
     for n in names:
         with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
+            if n == "weights":
+                import small_model  # (needs numpy)
+
+                small_model.make(d)
             r = subprocess.run([os.path.join(STBL, "build", "metal", f"test_{n}"), d], stderr=subprocess.PIPE, text=True, errors="replace")
         if r.returncode:
             print(r.stderr[-4000:], file=sys.stderr)

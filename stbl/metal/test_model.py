@@ -1,0 +1,176 @@
+"""NemoChonk on Metal (docs/metal.md, step 3.4): the engine loads a small checkpoint with the model's layers and random weights
+(small_model.py) and decodes text with it.
+
+  reference   the streams after every block, and the logits, against the reference in PyTorch (ref/run_ref_nemochonk.py) on the CPU
+  batches     1 to 8 positions at once, rollbacks and a new start, against one position at a time: the same bits
+  memory      other sizes of the expert cache and of --ctx: the same bits, and the buffers within the limit
+
+  python3 stbl/metal/test_model.py [NAME...]    needs numpy, torch and safetensors
+  STBL_SMALL_MODEL=DIR                          a checkpoint of small_model.py that is there already
+"""
+import importlib.util
+import tempfile
+
+import small_model
+from harness import *
+
+CKPT = os.environ.get("STBL_SMALL_MODEL", "")
+TOKENS = [int(t) for t in np.random.default_rng(3).integers(0, 1024, 48)]
+
+
+class Engine:
+    """The model, opened with settings (STBL_*) of its own"""
+
+    def __init__(self, ctx=256, slots=65, **settings):
+        os.environ.update(settings)
+        err = ctypes.create_string_buffer(4096)
+        self.m = lib.stbl_open(CKPT.encode(), ctx, slots, err, len(err))
+        for k in settings:
+            del os.environ[k]
+        if not self.m:
+            raise RuntimeError(err.value.decode())
+        self.vocab = lib.stbl_vocab(self.m)
+
+    def _did(self, r):
+        if r < 0:
+            raise RuntimeError(lib.stbl_error(self.m).decode())
+        return r
+
+    def step(self, tokens):
+        """One position after the other: the greedy tokens after them and the logits [positions][vocab]"""
+        logits = np.empty((len(tokens), self.vocab), np.float32)
+        return [self._did(lib.stbl_step(self.m, t, logits[i].ctypes.data)) for i, t in enumerate(tokens)], logits
+
+    def step_n(self, tokens):
+        """The same with all the positions in one pass"""
+        logits, after = np.empty((len(tokens), self.vocab), np.float32), np.empty(len(tokens), np.int32)
+        self._did(lib.stbl_step_n(self.m, np.int32(tokens).ctypes.data, len(tokens), logits.ctypes.data, after.ctypes.data))
+        return after.tolist(), logits
+
+    def close(self):
+        lib.stbl_close(self.m)
+
+
+def reference(streams):
+    """The reference's streams after each block [blocks][positions][3][dim], made from the engine's before it, and its logits. What one
+    block's roundings change is not carried to the next one so, where it would grow. And for each block and position how clear the
+    reference's choices were, of the experts and of the attention's positions: the distance between the last one that it takes and the
+    first one that it leaves, over the best score."""
+    import torch
+
+    spec = importlib.util.spec_from_file_location("ref", os.path.join(os.path.dirname(STBL), "ref", "run_ref_nemochonk.py"))
+    ref = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ref)
+    ref.DEV = "cpu"
+    model = ref.Model(CKPT)
+    model.keep_h = True  # for the logits of every position
+    out, clear = [], np.ones((len(model.blocks), len(TOKENS)))
+    last = iter([w for _, _, ffn, _ in model.blocks for w in ([True] if ffn is None else [False, True])])  # does a write end its block?
+    write, topk = ref.wr_write, torch.topk
+
+    def forced_write(S, *a):
+        S = write(S, *a)
+        if next(last):
+            out.append(S.float().numpy().transpose(1, 0, 2))
+            S = torch.from_numpy(streams[len(out) - 1].transpose(1, 0, 2).copy()).to(torch.bfloat16)
+        return S
+
+    def watched_topk(x, k, **kw):
+        if x.shape[-1] > k:
+            v = torch.sort(x.float(), dim=-1, descending=True).values.numpy()
+            of = clear[len(out)] if x.dim() == 2 else clear[len(out), len(x) - 1 : len(x)]  # the router: every position; the attention: the newest
+            of[...] = np.minimum(of, (v[..., k - 1] - v[..., k]) / np.abs(v[..., 0]))
+        return topk(x, k, **kw)
+
+    ref.wr_write, torch.topk = forced_write, watched_topk
+    try:
+        model.forward(TOKENS)
+    finally:
+        torch.topk = topk
+    kinds = [{"M": "GDP", "*": "attention"}[mixer] + {None: "", "-": ", dense", "E": ", MoE"}[ffn] for mixer, _, ffn, _ in model.blocks]
+    return kinds, np.stack(out), ref.head_logits(model.h, model.ck.get("output.weight")).numpy(), clear
+
+
+def test_reference():
+    path = os.path.join(tempfile.mkdtemp(prefix="stbl-test-"), "streams")
+    e = Engine(STBL_ML5_DUMP=path)
+    after, logits = e.step(TOKENS)
+    e.close()
+    say("the greedy token is the one of the largest logit", after == logits.argmax(1).tolist())
+    e = Engine()
+    same("without STBL_ML5_DUMP the same logits", e.step(TOKENS)[1], logits)
+    e.close()
+    # each block of each position: its number and the position's, and the three streams
+    dump = np.fromfile(path, np.dtype([("block", "<i4"), ("position", "<i4"), ("streams", "<f4", (3, 3072))]))
+    os.remove(path)
+    os.rmdir(os.path.dirname(path))
+    streams = dump["streams"].reshape(len(TOKENS), -1, 3, 3072).transpose(1, 0, 2, 3)
+    say("the dump has every block of every position", (dump["block"] == np.tile(np.arange(len(streams)), len(TOKENS))).all() and
+        (dump["position"] == np.repeat(np.arange(len(TOKENS)), len(streams))).all())
+    kinds, want, wanted_logits, clear = reference(streams)
+    # The two add in other orders. So a few values of a block come out as the next number of BF16 or E4M3, and with them, a little, all that is
+    # made of them. The reference is as far from itself when its sums run backwards: up to 0.9% of a stream's size, and 1.2% when its
+    # library functions are wrong in the last place. Where a choice is a tie, the two may choose differently.
+    size = lambda x: np.sqrt((x.astype(np.float64) ** 2).mean((1, 2)))
+    for b, kind in enumerate(kinds):
+        off, tie = size(streams[b] - want[b]) / size(want[b]), clear[b] < 1e-5
+        say(f"block {b} ({kind}) against the reference", off[~tie].max() < 0.02 and tie.sum() <= 3,
+            f"{(streams[b] == want[b]).mean():.0%} of the values are the same; the streams of a position are at most {off[~tie].max():.1%} off"
+            + (f" ({tie.sum()} positions with a tie left out)" if tie.any() else ""))
+    near("the logits against the reference", logits, wanted_logits, 2e-3)
+    say("  and the largest one's token", (logits.argmax(1) == wanted_logits.argmax(1)).all())
+
+
+def test_batches():
+    e = Engine()
+    after, logits = e.step(TOKENS)
+    lib.stbl_reset(e.m)
+    say("a new start, without logits: the same tokens", [lib.stbl_step(e.m, t, None) for t in TOKENS] == after)
+    for n in range(1, 9):
+        lib.stbl_reset(e.m)
+        parts = [e.step_n(TOKENS[i : i + n]) for i in range(0, len(TOKENS), n)]
+        same(f"{n} positions at once", np.concatenate([p[1] for p in parts]), logits)
+        say("  the greedy tokens", sum([p[0] for p in parts], []) == after)
+    for keep in 1, 4, 7:
+        lib.stbl_reset(e.m)
+        e.step_n(TOKENS[:8]), e.step_n(TOKENS[8:16])
+        got = e.step_n(TOKENS[16 : 16 + keep] + [5] * (8 - keep))[1]
+        same(f"{keep} positions and {8 - keep} others at once", got[:keep], logits[16 : 16 + keep])
+        lib.stbl_rollback(e.m, keep)
+        same("  the others taken back, the positions after them", e.step(TOKENS[lib.stbl_pos(e.m) :])[1], logits[16 + keep :])
+    e.close()
+
+
+def test_memory():
+    e = Engine()
+    logits = e.step(TOKENS)[1]
+    e.close()
+    say("a closed model leaves no buffer", lib.mtl_allocated() == 0)
+    for text, ctx, slots, settings in (("every expert in the cache", 256, 96, {}), ("the smallest --ctx for the tokens", len(TOKENS), 65, {}),
+                                       ("a --ctx of 32768", 32768, 65, {}), ("an expert cache of at most 0.25 GiB", 256, 0, {"STBL_CACHE_MAX_GIB": "0.25"}),
+                                       ("one that may take what is there", 256, 0, {}), ("less 1 GiB (--reserve 1)", 256, 0, {"STBL_CACHE_RESERVE_GIB": "1"})):
+        e = Engine(ctx, slots, **settings)
+        held = lib.mtl_allocated()
+        same(f"{text}: the same logits", e.step(TOKENS)[1], logits)
+        say("  the buffers", held <= lib.mtl_allocated() <= lib.mtl_budget(), f"{lib.mtl_allocated() / 2**30:.2f} of {lib.mtl_budget() / 2**30:.2f} GiB")
+        e.close()
+    whole = lib.mtl_budget()
+    for text, gib, slots, why in (("the trunk", 0.5, 65, "cudaErrorMemoryAllocation"), ("the cache", 1.1, 0, "not enough memory for the expert cache")):
+        lib.mtl_set_budget(int(gib * 2**30))
+        try:
+            Engine(256, slots).close()
+            what = "opened"
+        except RuntimeError as x:
+            what = str(x)
+        say(f"a limit of {gib} GiB leaves no room for {text}: refused, and all of it given back", why in what and lib.mtl_allocated() == 0, what)
+    lib.mtl_set_budget(whole)
+
+
+if __name__ == "__main__":
+    for k in [k for k in os.environ if k.startswith("STBL_")]:
+        del os.environ[k]
+    with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
+        if not CKPT:
+            CKPT = d
+            small_model.make(d)
+        tests(globals())

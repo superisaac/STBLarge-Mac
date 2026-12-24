@@ -12,6 +12,7 @@
 
 #include "core/p7c_api.h"
 #include "core/p7c_core.h"
+#ifndef __APPLE__  // (macOS: the load's state only; the kernel has no Metal version yet)
 #include "ops/common.cuh"
 
 namespace {
@@ -175,6 +176,7 @@ __global__ void __launch_bounds__(kDecWarps * 32) k_fp8b_p7c_cols(P7Cols a, int 
 }
 
 }  // namespace
+#endif
 
 namespace {
 struct Shape {
@@ -280,6 +282,7 @@ int stbl_p7c_xdec() { return g_xdec; }
 int stbl_p7c_want() { return g_want; }
 int stbl_p7c_on() { return g_on; }
 
+#ifndef __APPLE__
 // stbl_gemv_fp8b_cols (dot 1) on matrices in the 7-bit form: w[j] a matrix's region (codes at 0, its arrays and companion scales
 // where p7c::lay puts them for the load's capacity of the shape), nc[j] <= 8 columns x[j * 8 + c] -> y[j * 8 + c]. 0 when the
 // shape is not one the load set, or k / rows not multiples of 128.
@@ -306,5 +309,6 @@ int stbl_gemv_fp8b_cols_p7c(const void *const *w, const int *nc, const float *co
     }
     return 1;
 }
+#endif
 
 }  // extern "C"
