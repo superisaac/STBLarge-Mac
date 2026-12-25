@@ -81,7 +81,7 @@ and are slower.
 
 | Setting | What it does |
 |---|---|
-| `STBL_ML5_PF_XTC=0\|1\|2` | The exact prefill's routed experts on the tensor cores (exact integer sums, `kernels_ml5_xtc.cu`): 1 (default) when a batch has 12 pairs or more an expert on average, 0 never, 2 always, with a line a batch comparing them with the CUDA-core kernel. |
+| `STBL_ML5_PF_XTC=0\|1\|2` | The exact prefill's routed experts on the tensor cores (exact integer sums, `kernels_ml5_xtc.cu`): 1 (default) when a batch has 12 pairs or more an expert on average, 0 never, 2 always, with a line a batch comparing them with the CUDA-core kernel. On a Mac the GPU's SIMD-group matrices take the tensor cores' place, for the resident matrices too ([metal.md](metal.md)): 1 (default) where they are faster, 0 never, 2 with the comparison. |
 | `STBL_ML5_PF_X=0` | The prefill's routed experts with the decode path's kernel (8 columns a matrix). |
 | `STBL_ML5_PF_G=0` | The prefill's resident matrices with strided kernels, 8 columns a launch. |
 | `STBL_ML5_MTP_PF=0` | The draft head's prompt pass the old way: every layer step over the prompt in rows of 8, as a decode flush (about 5 s more at 16K positions). |

@@ -100,6 +100,13 @@ inline void ml5_gemv(stbl_model *m, const Ml5Work &w, float *y, const void *W, c
             const char *e = getenv("STBL_ML5_PF_G");
             return e && e[0] ? atoi(e) : 1;
         }();
+#ifdef __APPLE__  // (the GPU's matrix functions, where they serve, for these products too unless STBL_ML5_PF_XTC=0: the same outputs)
+        static const bool mat = [] {
+            const char *e = getenv("STBL_ML5_PF_XTC");
+            return g && !(e && e[0] && !atoi(e));
+        }();
+        if (mat && stbl_ml5_gemm_mat(y, W, E, x, k, rows, rows, k, n, w.mat, w.mat_bytes, m->st)) return;
+#endif
         if (E && g) {
             stbl_ml5_mx_gemm_pf(y, W, E, x, k, rows, rows, k, n, m->st);
         } else if (E) {

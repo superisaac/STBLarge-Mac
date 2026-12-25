@@ -166,6 +166,38 @@ def test_products():
         same("  gemm_pf on the BF16 matrix of the same values", b, want)
 
 
+def clean(m):
+    say("  nothing beside the copies' room", all((a == 0xA5).all() for a in m.margins))
+
+
+def test_gemm_mat():
+    """The prefill's products on SIMD-group matrices, with room for the copies of the columns and of some tiles of 32 rows at a time"""
+    for r, k, n, tiles in ((132, 3072, 57, 5), (64, 256, 256, 1), (33, 768, 32, 1), (100, 1024, 104, 3), (1, 256, 35, 1), (40, 6144, 75, 9)):
+        codes, exps, w = mx_matrix(r, k)
+        x, (a, b) = twice(floats(n, k)), paired()
+        x.reshape(n, -1, 32)[..., b] = x.reshape(n, -1, 32)[..., a]
+        exps[::4] = 120  # (sums of about one size)
+        codes.reshape(r, -1, 32)[::4, :, b] = codes.reshape(r, -1, 32)[::4, :, a] ^ 128
+        w = E4M3[codes] * np.repeat(e8m0(exps), 32, 1)
+        want = np.full((n, r + 3), room(1).np[0])
+        want[:, :r] = bf16r(dots(w, x))
+        x = np.concatenate([x, np.full((n, 32), 1e3, np.float32)], 1)
+        copies = room(((n + 7) // 8 * 8 * k * 4 + tiles * 64 * k,), np.uint8)
+        for name, weights in ("MXFP8", (dev(codes), dev(exps))), ("BF16", (dev(bf16(w)), None)):
+            y = room((n, r + 3))
+            did = lib.stbl_ml5_gemm_mat(y, *weights, dev(x), k + 32, r + 3, r, k, n, copies, copies.np.size, None)
+            sync()
+            say(f"gemm_mat, {name}, {r} x {k}, {n} columns, {tiles * 32} rows at a time", did == 1)
+            same("  the outputs", y, want)
+            clean(copies)
+        product("  in double", y.np[:, :r], w, x[:, :k], 1 + HALF)
+    w, x, y, copies = dev(np.zeros((32, 512), np.uint16)), dev((64, 512)), room((64, 32)), room((64 * 256 * 4 + 64 * 256,), np.uint8)
+    for name, k, n, short in ("31 columns", 256, 31, 0), ("rows of 96 values", 96, 64, 0), ("a byte of room too few", 256, 64, 1):
+        say(f"gemm_mat, {name}: left to the other kernels", lib.stbl_ml5_gemm_mat(y, w, None, x, k, 32, 32, k, n, copies, copies.np.size - short, None) == 0)
+    sync()
+    same("  which find the output as it was", y, np.full((64, 32), room(1).np[0]))
+
+
 def test_act():
     for inter, cnt, more in ((4096, 3, 4096), (32, 1, 0), (96, 5, 32)):
         h = rows(cnt, inter + more)
@@ -608,6 +640,42 @@ def test_xpf():
         lib.stbl_ml5_xpf(a, ne, max(cnt), rows, k, None)
         sync()
         same(f"xpf, {rows} x {k}, {ne} experts, {q} columns", y, want)
+
+
+def test_xtc():
+    """The same on SIMD-group matrices, from a copy of the columns that takes 1.5 of them a pair"""
+    some = tuple(map(int, rng.integers(0, 21, 64)))
+    for rows, k, cnt, shared, lo, hi in ((64, 768, (40, 17, 9, 5, 3, 16, 1), 1, 100, 135), (96, 4096, (25, 6, 12, 2), 0, 100, 135), (32, 96, some, 1, 100, 135),
+                                         (32, 800, (24, 8), 0, 1, 230), (160, 1056, (33, 7), 1, 100, 135), (32, 224, (13, 7), 0, 1, 230), (32, 64, (5,) * 64, 1, 100, 135),
+                                         (32, 32, (3200, 9), 0, 100, 135)):
+        ne, nb, q = len(cnt), k // 32, sum(cnt)
+        codes, scales = rng.integers(0, 256, (ne, rows, k // 2), np.uint8), rng.integers(lo, hi, (ne, rows, nb), np.uint8)
+        x = mx_qdq(values(q, k)) if q % 2 else values(q, k, lo=-20)  # (where a block's sum depends on the order of its 32 terms)
+        a, b = paired(min(nb, 32))  # the lanes, of which each takes every 32nd block
+        for lane, other in zip(a, b):
+            n = len(range(other, nb, 32))
+            codes.reshape(ne, rows, nb, 16)[:, ::4, other::32] = codes.reshape(ne, rows, nb, 16)[:, ::4, lane::32][:, :, :n] ^ 0x88
+            scales[:, ::4, other::32] = scales[:, ::4, lane::32][:, :, :n]
+            x.reshape(q, nb, 32)[:, other::32] = x.reshape(q, nb, 32)[:, lane::32][:, :n]
+        x = np.concatenate([x, np.full((q, 32), 1e3, np.float32)], 1)
+        row = rng.integers(0, q, q) if shared else np.arange(q)
+        dw, ds, dx, dr, y, old, copies = dev(codes), dev(scales), dev(x), dev(row.astype(np.int32)), room((q, rows + 3)), room((q, rows + 3)), room((q * 3 * k,), np.uint8)
+        want, a, at = y.np.copy(), XpfArgs(x=dx.ptr, xrow=dr.ptr if shared else 0, ldx=k + 32, y=y.ptr, ldy=rows + 3), 0
+        for g in range(ne):
+            a.w[g], a.s[g], a.q0[g], a.cnt[g] = dw.at(g), ds.at(g), at, cnt[g]
+            for c in range(at, at + min(cnt[g], 40)):
+                want[c, :rows] = xgemv(codes[g], scales[g], x[row[c], :k])
+            at += cnt[g]
+        lib.stbl_ml5_xtc_limbs(copies, None, dx, dr if shared else None, k + 32, k, q, None, None)
+        lib.stbl_ml5_xtc(a, ne, max(cnt), rows, k, copies, None, 0, None)
+        a.y = old.ptr
+        lib.stbl_ml5_xpf(a, ne, max(cnt), rows, k, None)
+        sync()
+        name = f"xtc, {rows} x {k}, {ne} experts, {q} columns"
+        if max(cnt) <= 40:
+            same(name, y, want)
+        same("  as xpf" if max(cnt) <= 40 else f"{name}: as xpf", y, old.np)
+        clean(copies)
 
 
 def test_xsum():

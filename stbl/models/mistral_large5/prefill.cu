@@ -36,6 +36,11 @@ void Ml5Recipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
     const size_t PQ = (size_t)p.pairs_cap, XW = k.xw, I = m->c.inter;
     s.pf_xl = (int8_t *)a.dev((PQ * 3 * XW + 3) / 4);
     s.pf_xt1 = a.dev(PQ * (XW / 32)), s.pf_xt2 = a.dev(PQ * (I / 32));
+#ifdef __APPLE__
+    // the copies of the resident matrices' products: in the buffers of the expert batches, which stand one behind the other. No batch is
+    // under way then: everything runs on one stream, in its order.
+    w.mat = p.g, w.mat_bytes = (size_t)((uint8_t *)(p.mid + PQ * I) - (uint8_t *)p.g);
+#endif
     // the index scores of ga rows of ctx keys at a time: up to 64 MiB
     w.ga = (int)std::max<size_t>(1, std::min(S, ((size_t)64 << 20) / (4 * (size_t)std::max(m->ctx, 1))));
     ml5_rows(m, w, S, [&](size_t n) { return a.dev(n); }, [&](size_t n) { return a.devi(n); });
@@ -99,10 +104,21 @@ void Ml5Recipe::pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) {
 // products by stbl_ml5_xtc on its inputs' limbs, the same outputs as stbl_ml5_xpf bit for bit. check (STBL_ML5_PF_XTC=2): the
 // products by stbl_ml5_xpf as before give the outputs, stbl_ml5_xtc's go into scratch and are compared word for word, a line a
 // batch (the flagged blocks, the differing outputs).
-#ifndef __APPLE__  // (macOS: stbl_ml5_xtc_limbs stops STBL_ML5_PF_XTC=1 and 2 with an error before the comparison)
+#ifndef __APPLE__
 __global__ void k_ml5_xtc_cmp(const float *a, const float *b, size_t n, unsigned long long *cnt) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n && __float_as_uint(a[i]) != __float_as_uint(b[i])) atomicAdd(cnt, 1ull);
+}
+#else  // on the host
+void ml5_xtc_cmp(const float *a, const float *b, size_t n, unsigned long long *cnt, cudaStream_t st) {
+    std::vector<uint32_t> ha(n), hb(n);
+    CK(cudaMemcpyAsync(ha.data(), a, n * 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaMemcpyAsync(hb.data(), b, n * 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    unsigned long long d = 0;
+    for (size_t i = 0; i < n; i++) d += ha[i] != hb[i];
+    CK(cudaMemcpyAsync(cnt, &d, sizeof d, cudaMemcpyHostToDevice, st));
+    CK(cudaStreamSynchronize(st));
 }
 #endif
 void ml5_expert_batch_tc(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, cudaStream_t st, bool check) {
@@ -144,6 +160,8 @@ void ml5_expert_batch_tc(stbl_model *m, PfState &p, const ExpertLayout &xs, cons
         stbl_ml5_xtc(a, b.ne, b.widest, I, XW, s.pf_xl, s.pf_xt1, 0, st);
 #ifndef __APPLE__
         k_ml5_xtc_cmp<<<(unsigned)(((size_t)b.q * I + 255) / 256), 256, 0, st>>>(p.g, y1, (size_t)b.q * I, cnt + 1);
+#else
+        ml5_xtc_cmp(p.g, y1, (size_t)b.q * I, cnt + 1, st);
 #endif
     } else {
         stbl_ml5_xtc(a, b.ne, b.widest, I, XW, s.pf_xl, s.pf_xt1, 0, st);
@@ -159,6 +177,8 @@ void ml5_expert_batch_tc(stbl_model *m, PfState &p, const ExpertLayout &xs, cons
         stbl_ml5_xtc(a, b.ne, b.widest, XW, I, L2, s.pf_xt2, 0, st);
 #ifndef __APPLE__
         k_ml5_xtc_cmp<<<(unsigned)(((size_t)b.q * XW + 255) / 256), 256, 0, st>>>(p.u, y2, (size_t)b.q * XW, cnt + 2);
+#else
+        ml5_xtc_cmp(p.u, y2, (size_t)b.q * XW, cnt + 2, st);
 #endif
         unsigned long long h[3];
         CK(cudaMemcpyAsync(h, cnt, sizeof h, cudaMemcpyDeviceToHost, st));
@@ -186,7 +206,11 @@ void ml5_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const E
             return e && e[0] ? atoi(e) : 1;
         }();
         // (a batch of fewer than 12 pairs an expert on average: stbl_ml5_xpf's 8-column tiles are faster there, the same outputs)
+#ifdef __APPLE__  // (stbl_ml5_xtc gives the columns that are faster on stbl_ml5_xpf to it by itself)
+        if (tc == 1 || tc == 2) {
+#else
         if ((tc == 1 && b.q >= 12 * b.ne) || tc == 2) {
+#endif
             ml5_expert_batch_tc(m, p, xs, b, st, tc == 2);
             return;
         }

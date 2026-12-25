@@ -47,10 +47,9 @@ cudaError_t not_supported(const char *call) {
 }
 
 // The switches whose default is another one here, before anything reads them; a value that the user set stays: there are no CUDA
-// graphs, no kernels yet for the calibration, and the prefill's routed experts go through stbl_ml5_xpf (the tensor-core form,
-// stbl_ml5_xtc, has the same outputs and no Metal version).
+// graphs and no kernels yet for the calibration.
 __attribute__((constructor)) void metal_defaults() {
-    for (const char *name : {"STBL_GRAPH", "STBL_CALIB", "STBL_ML5_PF_XTC"}) setenv(name, "0", 0);
+    for (const char *name : {"STBL_GRAPH", "STBL_CALIB"}) setenv(name, "0", 0);
 }
 
 }  // namespace

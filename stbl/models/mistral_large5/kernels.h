@@ -114,6 +114,14 @@ void stbl_ml5_mx_gemv_strided(float *y, const void *w, const void *exps, const f
 // The layer-wise prefill's products of such a matrix on any n columns: each column bit for bit stbl_ml5_gemm_pf on the BF16 matrix.
 void stbl_ml5_mx_gemm_pf(float *y, const void *w, const void *exps, const float *x, int ldx, int ldy, int rows, int k, int n,
                          cudaStream_t st);
+#ifdef __APPLE__
+// The products of the two above (exps: the second's, or null) on the GPU's SIMD-group matrices, bit for bit (kernels_ml5_pf.metal), about
+// twice as fast from kMl5MatCols columns on. Returns 0 and does nothing where they do not serve: fewer columns, k not a multiple of 256, a
+// GPU whose matrix functions round in another way (metal/ops/matrix.h), or a room too small for its copies of x (fp32) and of 32 rows.
+enum { kMl5MatCols = 32 };
+int stbl_ml5_gemm_mat(float *y, const void *w, const void *exps, const float *x, int ldx, int ldy, int rows, int k, int n, void *room, size_t bytes,
+                      cudaStream_t st);
+#endif
 // The layer-wise prefill's routed experts' products: ne experts' matrices (rows x k, as stbl_ml5_xgemv's) on their pairs' columns,
 // each column bit for bit as stbl_ml5_xgemv computes it; widest: the most pairs of one expert.
 void stbl_ml5_xpf(const Ml5XpfArgs &a, int ne, int widest, int rows, int k, cudaStream_t st);

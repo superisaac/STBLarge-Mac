@@ -5,9 +5,7 @@
 // of additions of their own, because the tensor cores' is not known: a sum over k is the chain c = fma(a[k], b[k], c), k = 0, 1, 2, ...
 // So simdgroup_multiply_accumulate computes it on the measured GPU (metal/test_math.cpp). The Metal Shading Language Specification
 // does not say how that function rounds, so another GPU may give other bits.
-#include "metal/ops/common.h"
-
-#define UNROLL _Pragma("clang loop unroll(full)")  // (a loop over matrices that is left a loop has them in memory, not in registers)
+#include "metal/ops/matrix.h"
 
 inline float2 bf16r(float2 v) { return float2(bfloat2(v)); }
 

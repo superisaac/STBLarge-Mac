@@ -4,6 +4,8 @@ random weights (small_model.py), and prefills and decodes text and images with i
   reference   the streams after every block, and the logits, against the reference in PyTorch (ref/run_ref_nemochonk.py) on the CPU
   batches     1 to 8 positions at once, rollbacks and a new start, against one position at a time: the same bits
   prefill     the layer-wise prefill, of other lengths, in other passes and pieces, against the same
+  switches    the same prefills without the GPU's matrix functions, as on a GPU that rounds these in another way, and with both and the
+              engine's own comparison (STBL_ML5_PF_XTC, step 5.3)
   mixed       random programs of all of these, on engines with other settings: every logit has the same bits (step E3a)
   drafter     the draft head's layer against the reference's
   drafts      text with the draft head, by its settings: the same tokens and logits as without
@@ -241,6 +243,20 @@ def test_prefill():
         e = Engine(512, slots, **settings)
         check(f"{text}: a prefill of 500 positions and 8 after it", 500)
         e.close()
+
+
+def test_switches():
+    for xtc, how in ("0", "without the GPU's matrix functions"), ("2", "with the experts' products made in both ways"):
+        p = subprocess.run([sys.executable, "-c", "import test_model\ntest_model.tests(vars(test_model))", "prefill"], cwd=os.path.join(STBL, "metal"),
+                           env={**os.environ, "STBL_SMALL_MODEL": CKPT, "STBL_ML5_PF_XTC": xtc}, capture_output=True, text=True)
+        bad = [line for line in p.stdout.splitlines() if not line.startswith("ok  ")][:-1]
+        say(f"the tests of `prefill` {how}", p.returncode == 0 and not bad, "\n".join(bad) or f"exit status {p.returncode}")
+        found = [tuple(map(int, line)) for line in re.findall(r"differing outputs: w1 (\d+) of (\d+), w2 (\d+) of (\d+)", p.stderr)]
+        if xtc == "2":
+            n = [sum(line) for line in zip(*found)]
+            say("  the engine's comparison finds no difference", len(found) > 100 and n[0] == n[2] == 0, f"{len(found)} batches, {n} values")
+        else:
+            say("  no batch is compared", not found)
 
 
 def wander(e, tokens, logits, stop, g):

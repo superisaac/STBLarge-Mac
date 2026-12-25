@@ -48,7 +48,7 @@ def _type(text, name):
 
 def _prototypes():
     out = {}
-    for path in sorted(sum((glob.glob(os.path.join(STBL, d, "*.h")) for d in (".", "core", "models/*", "metal", "metal/shim")), [])):
+    for path in sorted(sum((glob.glob(os.path.join(STBL, d, "*.h")) for d in (".", "core", "models/*", "metal", "metal/shim", "metal/ops")), [])):
         text = re.sub(r"//[^\n]*|/\*.*?\*/", " ", open(path, encoding="utf-8").read(), flags=re.S)
         _TYPES.update({t: ctypes.c_int for t in re.findall(r"typedef enum \w*\s*\{[^}]*\}\s*(\w+)\s*;", text)})
         _TYPES.update({t: ctypes.c_void_p for t in re.findall(r"typedef struct \w+\s*\*\s*(\w+)\s*;|typedef void \(\*(\w+)\)", text) for t in t if t})
@@ -341,6 +341,13 @@ def twice(x):
     half = x.shape[1] // 64 * 32
     x[:, half : 2 * half] = x[:, :half]
     return x
+
+
+def paired(lanes=32):
+    """Pairs of lanes at random, as two arrays. Where the lanes b hold what the lanes a do with the other sign, all the lanes' sums cancel, and
+    only the rounding errors of the tree that adds them are left, which show its order."""
+    p = rng.permutation(lanes)
+    return p[: lanes // 2], p[lanes // 2 : lanes // 2 * 2]
 
 
 # ---- results ----

@@ -54,6 +54,13 @@ def test_strided():
             same(f"pf_strided, {r} x {k}, {n} columns{f', groups of {group} rows' if group else ''}{', rounded to BF16' if rounded else ''}", y, whole)
 
 
+def test_matrices():
+    n = lib.mtl_matrices(0, None)
+    say("the GPU's matrix functions add as the prefill's kernels need it (metal/ops/matrix.h)", n == 0, f"{n} of 65536 elements are others")
+    n = lib.mtl_matrices(1, None)
+    say("  and the comparison sees another order", n > 65536 // 8, f"{n} are others")
+
+
 def test_embed():
     table = np.arange(5 * 3072, dtype=np.uint16).reshape(5, 3072)  # (no NaN among these codes)
     h = room((3, 3072))

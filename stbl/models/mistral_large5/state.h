@@ -65,6 +65,10 @@ struct Ml5Work {
     float *aq = nullptr, *iqin = nullptr, *iq = nullptr, *ikwo = nullptr, *iqq = nullptr, *wq = nullptr, *isc = nullptr, *ao = nullptr;
     int *sel = nullptr;
     float *h = nullptr, *hq = nullptr, *xf = nullptr, *lat = nullptr, *rn = nullptr, *upo = nullptr;
+#ifdef __APPLE__
+    void *mat = nullptr;        // the prefill: room for the copies that stbl_ml5_gemm_mat makes of its inputs
+    size_t mat_bytes = 0;
+#endif
 };
 
 struct Ml5State : RecipeState {
