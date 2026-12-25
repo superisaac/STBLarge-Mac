@@ -3,7 +3,7 @@
 // file and compares over all floats. Metal's own exp and tanh may be 4 and 5 units in the last place off (Metal Shading Language
 // Specification, table 8.1), on each GPU in its own way.
 //
-// CUDA's functions are other functions: its guide allows expf, tanhf and rsqrtf 2 units and log1pf 1, and the bits are not these.
+// CUDA's functions are other functions: its guide allows expf, tanhf and rsqrtf 2 units, log1pf and logf 1, and the bits are not these.
 #pragma once
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
@@ -35,14 +35,25 @@ inline float tanhf(float x) {
     return a < 0.625f ? fma(x * s, p, x) : copysign(1.f - 2.f / (expf(2.f * a) + 1.f), x);
 }
 
-// log(1 + y) within 1 unit, for 0 <= y < 2^126 only
-inline float log1pf(float y) {
-    const int n = (as_type<int>(y + 1.f) - as_type<int>(0.75f)) >> 23;  // 1 + y = 2^n (1 + f), -1/4 <= f < 1/2
-    const float t = as_type<float>((127 - n) << 23), f = fma(y, t, t - 1.f);
+// n log 2 + log(1 + f), for -1/4 <= f < 1/2
+inline float log_parts(float n, float f) {
     const float s = f / (2.f + f), z = s * s, h = 0.5f * f * f;  // log(1 + f) = f - (h - s (h + z q)), q in s^2
     float q = 0x1.ee9b3p-3f;
     q = fma(q, z, 0x1.23e042p-2f);
     q = fma(q, z, 0x1.999c0cp-2f);
     q = fma(q, z, 0x1.555554p-1f);
-    return fma(float(n), 0x1.62e4p-1f, f - (h - fma(s, fma(q, z, h), float(n) * 0x1.7f7d1cp-20f)));
+    return fma(n, 0x1.62e4p-1f, f - (h - fma(s, fma(q, z, h), n * 0x1.7f7d1cp-20f)));
+}
+
+// log(1 + y) within 1 unit, for -1 < y < 2^126 only
+inline float log1pf(float y) {
+    const int n = (as_type<int>(y + 1.f) - as_type<int>(0.75f)) >> 23;  // 1 + y = 2^n (1 + f)
+    const float t = as_type<float>((127 - n) << 23);
+    return log_parts(float(n), fma(y, t, t - 1.f));
+}
+
+// log(x) within 1 unit, for the normal numbers x > 0 only
+inline float logf(float x) {
+    const int n = (as_type<int>(x) - as_type<int>(0.75f)) >> 23;  // x = 2^n (1 + f)
+    return log_parts(float(n), as_type<float>(as_type<int>(x) - (n << 23)) - 1.f);
 }

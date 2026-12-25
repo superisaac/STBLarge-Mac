@@ -214,8 +214,8 @@ int64_t mtl_cache_memory(int64_t available, int64_t headroom) {
     const int64_t limit = (int64_t)g_budget, held = (int64_t)std::max(g_total, (size_t)dev.currentAllocatedSize);
     const int64_t gpu = std::min(limit - held - kLater, (int64_t)dev.maxBufferLength);
     const double g = 1024.0 * 1024 * 1024;
-    fprintf(stderr, "stbl: %.1f GiB of memory available, %.1f GiB left free; Metal: %.1f of %.1f GiB taken, buffers of at most %.1f GiB: the "
-            "expert cache gets at most %.1f GiB\n", available / g, headroom / g, held / g, limit / g, dev.maxBufferLength / g,
+    fprintf(stderr, "stbl: %.1f GiB of memory available, %.1f GiB left free (--reserve); Metal: %.1f of %.1f GiB taken, buffers of at most %.1f "
+            "GiB: the expert cache gets at most %.1f GiB\n", available / g, headroom / g, held / g, limit / g, dev.maxBufferLength / g,
             std::max<int64_t>(0, std::min(available - headroom, gpu)) / g);
     return std::max<int64_t>(0, std::min(available, gpu + headroom));
 }

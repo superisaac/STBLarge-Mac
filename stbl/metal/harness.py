@@ -235,16 +235,25 @@ def tanhf(x):
     return np.where(np.abs(x) < 0.625, fma(a * (a * a), p, a), np.copysign(1 - 2 / (expf(np.minimum(np.abs(x), 60) * 2) + 1), x))
 
 
+def _log_parts(n, f):
+    s = f / (2 + f)
+    z, h = s * s, np.float32(0.5) * f * f
+    q = _poly(z, "0x1.ee9b3p-3", "0x1.23e042p-2", "0x1.999c0cp-2", "0x1.555554p-1")
+    n = n.astype(np.float32)
+    return fma(n, _LN2[0], f - (h - fma(s, fma(q, z, h), n * _LN2[1])))
+
+
 def log1pf(y):
     y = np.asarray(y, np.float32)
     n = (y + 1).view(np.int32) - np.float32(0.75).view(np.int32) >> 23
     t = ((127 - n) << 23).view(np.float32)
-    n = n.astype(np.float32)
-    f = fma(y, t, t - 1)
-    s = f / (2 + f)
-    z, h = s * s, np.float32(0.5) * f * f
-    q = _poly(z, "0x1.ee9b3p-3", "0x1.23e042p-2", "0x1.999c0cp-2", "0x1.555554p-1")
-    return fma(n, _LN2[0], f - (h - fma(s, fma(q, z, h), n * _LN2[1])))
+    return _log_parts(n, fma(y, t, t - 1))
+
+
+def logf(x):
+    x = np.asarray(x, np.float32)
+    n = x.view(np.int32) - np.float32(0.75).view(np.int32) >> 23
+    return _log_parts(n, (x.view(np.int32) - (n << 23)).view(np.float32) - 1)
 
 
 def rsqrtf(x):

@@ -1,7 +1,7 @@
 // The numbers of the Metal kernels (metal/ops/common.h, metal/ops/math.h; docs/metal.md, step 3.1a). Over all 2^32 floats: the
 // conversions, square roots and divisions give the nearest value, and the library functions the bits that the same code gives on the
-// CPU, within the errors that it states. The sums, products and quotients of two and three numbers are IEEE's too, and a warp adds in
-// CUDA's order.
+// CPU, within the errors that it states. The sums, products and quotients of two and three numbers are IEEE's too, the 64-bit integers
+// become the nearest float, and a warp adds in CUDA's order.
 //   python3 stbl/metal/test_programs.py math    builds this program and runs it
 #pragma clang fp contract(off)
 #include <cuda_runtime.h>
@@ -78,7 +78,7 @@ void on_all_cores(uint32_t n, F f) {
 
 constexpr double kLeast = 0x1p-126;  // the smallest normal number: to the GPU's operations what is below is 0
 constexpr uint32_t kPiece = 1u << 24;
-constexpr MtlKernel k_math{"test_math"}, k_math3{"test_math3"}, k_warp{"test_warp"};
+constexpr MtlKernel k_math{"test_math"}, k_math3{"test_math3"}, k_integers{"test_integers"}, k_warp{"test_warp"};
 
 // The GPU computes f of every float. right(x, y, error) says whether the bits y are right for x, and may set how many units in the last
 // place they are off; no more than `allowed` is.
@@ -162,8 +162,12 @@ void one_argument() {
     every_float("expf has the CPU's bits", 7, 1, [](float x, uint32_t y, double &error) { return error = units(number(y), exp((double)x)), same(y, cpu::expf(x)); });
     every_float("tanhf", 8, 1.34, [](float x, uint32_t y, double &error) { return error = units(number(y), tanh((double)x)), same(y, cpu::tanhf(x)); });
     every_float("log1pf", 9, 1, [](float x, uint32_t y, double &error) {
-        if (!(x >= 0 && x < 0x1p126f)) return true;
+        if (!(x > -1 && x < 0x1p126f)) return true;
         return error = units(number(y), log1p((double)x)), same(y, cpu::log1pf(x));
+    });
+    every_float("logf", 14, 1, [](float x, uint32_t y, double &error) {
+        if (!(x >= (float)kLeast && x < INFINITY)) return true;
+        return error = units(number(y), log((double)x)), same(y, cpu::logf(x));
     });
 }
 
@@ -238,6 +242,31 @@ void three_arguments() {
         y.cpu[0] == 0 && y.cpu[2 * 4 + 1] == 0 && y.cpu[2 * 4 + 2] == 0 && y.cpu[4 * 4 + 2] == 0x1p-30f && y.cpu[2 * 4 + 3] == 0x1p-126f);
 }
 
+void integers() {
+    constexpr uint32_t n = 1u << 22;
+    Shared<uint64_t> a(n), b(n), hi(n);
+    Shared<float> f(n);
+    on_all_cores(n, [&](unsigned, uint32_t from, uint32_t to) {
+        std::mt19937_64 rng(from + 1);
+        for (uint32_t i = from; i < to; i++) {
+            const uint64_t r = rng(), at = rng() % 40;
+            a.cpu[i] = r >> rng() % 64, b.cpu[i] = rng() >> rng() % 64;
+            // every other one is the middle of two floats, or the number above or below it
+            if (i % 2) a.cpu[i] = ((r >> 40 | 1u << 23) << 1 | 1) << at, a.cpu[i] += at ? r % 3 - 1 : 0;
+        }
+    });
+    a.cpu[0] = 0, a.cpu[2] = 1, a.cpu[4] = ~0ull, b.cpu[4] = ~0ull;
+    launch(k_integers, n / 256, 256, 0, nullptr, f.gpu, hi.gpu, a.gpu, b.gpu, n);
+    CK(cudaStreamSynchronize(nullptr));
+    std::atomic<uint64_t> far{0}, wrong{0};
+    on_all_cores(n, [&](unsigned, uint32_t from, uint32_t to) {
+        for (uint32_t i = from; i < to; i++)
+            far += bits(f.cpu[i]) != bits((float)a.cpu[i]), wrong += hi.cpu[i] != (uint64_t)((unsigned __int128)a.cpu[i] * b.cpu[i] >> 64);
+    });
+    say("a 64-bit integer becomes the nearest float, ties to even", !far, std::to_string(far ? (uint64_t)far : n) + (far ? " wrong" : " numbers"));
+    say("mulhi of two is the upper half of their product", !wrong, std::to_string(wrong ? (uint64_t)wrong : n) + (wrong ? " wrong" : " products"));
+}
+
 // The sum of 32 values: those 16 apart first, then 8, 4, 2 and 1
 float butterfly(const float *v) {
     float s[32];
@@ -289,6 +318,7 @@ int main(int, char **argv) {
         if (!mtl_add_library((self.substr(0, self.rfind('/')) + "/test_kernels.metallib").c_str(), why)) throw std::runtime_error(why);
         codes();
         three_arguments();
+        integers();
         warps();
         one_argument();
     } catch (const std::exception &e) {

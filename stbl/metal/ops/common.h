@@ -11,6 +11,7 @@
 // make a SIMD-group.
 uint3 blockIdx [[threadgroup_position_in_grid]];
 uint3 blockDim [[threads_per_threadgroup]];
+uint3 gridDim [[threadgroups_per_grid]];
 uint warpIdx [[simdgroup_index_in_threadgroup]];
 uint laneIdx [[thread_index_in_simdgroup]];
 inline int threadIdx_x() { return (int)(warpIdx * 32 + laneIdx); }

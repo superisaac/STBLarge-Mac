@@ -156,6 +156,7 @@ kernel void test_math(constant MathArgs &a [[buffer(0)]], uint i [[thread_positi
     case 7: y = expf(x); break;
     case 8: y = tanhf(x); break;
     case 9: y = log1pf(x); break;
+    case 14: y = logf(x); break;
     // codes: the first 256 or 65,536
     case 10: y = e4m3_value(u); break;
     case 11: y = e8m0(u); break;
@@ -186,4 +187,15 @@ kernel void test_warp(constant WarpArgs &a [[buffer(0)]]) {
     const uint i = blockIdx.x * blockDim.x + threadIdx_x();
     a.warp[i] = warp_sum(a.v[i]), a.most[i] = warp_max(a.v[i]);
     a.block[i] = block_sum(a.v[i], sh), a.block_most[i] = block_max(a.v[i], sh);
+}
+
+// 64-bit integers: the float of each, and the upper half of the product of two
+struct IntegersArgs {
+    device float *f;
+    device ulong *hi;
+    device const ulong *a, *b;
+    uint n;
+};
+kernel void test_integers(constant IntegersArgs &t [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if (i < t.n) t.f[i] = float(t.a[i]), t.hi[i] = mulhi(t.a[i], t.b[i]);
 }

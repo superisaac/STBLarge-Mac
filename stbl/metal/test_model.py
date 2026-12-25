@@ -1,17 +1,28 @@
-"""NemoChonk on Metal (docs/metal.md, steps 3.3 and 3.4): the engine loads a small checkpoint with the model's layers and random
+"""NemoChonk on Metal (docs/metal.md, steps 3.3, 3.4 and 4.1): the engine loads a small checkpoint with the model's layers and random
 weights (small_model.py), and prefills and decodes text with it.
 
   reference   the streams after every block, and the logits, against the reference in PyTorch (ref/run_ref_nemochonk.py) on the CPU
   batches     1 to 8 positions at once, rollbacks and a new start, against one position at a time: the same bits
   prefill     the layer-wise prefill, of other lengths, in other passes and pieces, against the same
   mixed       random programs of all of these, on engines with other settings: every logit has the same bits (step E3a)
+  sessions    a state saved and loaded again, also by an engine with other settings: the same bits from there on; a warmed expert cache
+  sampling    serve.py's Sampler picks the same tokens from the GPU's candidates as from the logits
+  run         `stblarge run` prints the answer that the engine's logits give, one position after the other
+  serve       `stblarge serve`: so do its answers, greedy and sampled, in several conversations by turns, and after a restart
   memory      other sizes of the expert cache and of --ctx: the same bits, and the buffers within the limit
 
   python3 stbl/metal/test_model.py [NAME...]    needs numpy, torch and safetensors
   STBL_SMALL_MODEL=DIR                          a checkpoint of small_model.py that is there already
 """
+import contextlib
+import http.client
 import importlib.util
+import json
+import signal
+import socket
+import subprocess
 import tempfile
+import time
 
 import small_model
 from harness import *
@@ -54,6 +65,15 @@ class Engine:
         greedy token after the last position and its logits"""
         logits = np.empty(self.vocab, np.float32)
         return self._did(lib.stbl_prefill(self.m, (ctypes.c_int * len(tokens))(*tokens), len(tokens), logits.ctypes.data)), logits
+
+    def save(self):
+        """The state of the sequence so far, as stbl_state_load takes it"""
+        state = np.empty(lib.stbl_state_size(self.m), np.uint8)
+        self._did(lib.stbl_state_save(self.m, state.ctypes.data, state.nbytes))
+        return state
+
+    def load(self, state):
+        self._did(lib.stbl_state_load(self.m, state.ctypes.data, state.nbytes))
 
     def close(self):
         lib.stbl_close(self.m)
@@ -212,6 +232,205 @@ def test_mixed(programs=12, seed=6):
         e.close()
         say(f"program {k}: {slots} slots, " + ", ".join(f"{a[5:]} {b}" for a, b in settings.items()), wrong == 0,
             f"{wrong} positions have other logits; " + ", ".join(f"{b} {a}" for a, b in calls.items()))
+
+
+def test_sessions():
+    g = np.random.default_rng(7)
+    tokens, other = [[int(t) for t in g.integers(0, 1024, n)] for n in (320, 90)]
+    e = Engine(512, 96)
+    logits = e.step(tokens)[1]
+    lib.stbl_reset(e.m)
+    e.step(tokens[:21])
+    states = [("21 positions, one after the other", e.save())]
+    e.step_n(tokens[21:24] + [5] * 5), lib.stbl_rollback(e.m, 3)
+    states += [("3 more of 8 at once", e.save())]
+    e.prefill(tokens[24:200])
+    states += [("a prefill of 176 more", e.save())]
+    same("a run goes on after its state was saved", e.step_n(tokens[200:208])[1], logits[200:208])
+    f = Engine(len(tokens), 65)  # (also the shortest --ctx for the tokens)
+    for what, state in states:
+        for name, x in ("the same engine", e), ("one of another --ctx and with fewer slots", f):
+            lib.stbl_reset(x.m)
+            x.prefill(other), x.step_n(other[:5])
+            x.load(state)
+            say(f"the state after {what} ({state.nbytes / 2**20:.1f} MiB), loaded by {name}: saved again, the same bytes", (x.save() == state).all())
+            at = lib.stbl_pos(x.m)
+            got = [x.step_n(tokens[at : at + 8])[1], x.prefill(tokens[at + 8 : at + 100])[1][None], x.step(tokens[at + 100 : at + 104])[1]]
+            same("  after another sequence, the positions that follow", np.concatenate(got), np.concatenate([logits[at : at + 8], logits[at + 99 : at + 104]]))
+    e.close(), f.close()
+    # what serve.py does with the expert cache at its exit and after its start
+    e = Engine(slots=96)
+    logits = e.step(TOKENS[:4])[1]
+    keys = np.empty(96, np.uint64)
+    keys = keys[: lib.stbl_cache_keys(e.m, keys.ctypes.data, len(keys))]
+    e.close()
+    for slots in 96, 65:
+        e = Engine(slots=slots)
+        n = lib.stbl_cache_warm(e.m, keys.ctypes.data, len(keys))
+        say(f"a cache of {slots} slots takes what it can of {len(keys)} experts before the first token", n == min(len(keys), slots), f"{n}")
+        same("  the same logits", e.step(TOKENS[:4])[1], logits)
+        hits, misses = ctypes.c_uint64(), ctypes.c_uint64()
+        lib.stbl_stats(e.m, ctypes.byref(hits), ctypes.byref(misses))
+        say("  with all of them there, no token waits for one", misses.value == 0 or n < len(keys), f"{hits.value} hits, {misses.value} misses")
+        e.close()
+
+
+def test_sampling():
+    sys.path.insert(0, STBL)
+    import serve
+
+    e, g = Engine(), np.random.default_rng(8)
+    cap = lib.stbl_sample_gpu(e.m, 0, None, 0, 0, 1.0, 0, None, None, None, None, None)
+    say("the model can give a pick's candidates", cap > 0)
+    cnt, info, tok, y, u = np.zeros(8, np.int32), np.zeros(4, np.int32), np.zeros((8, cap), np.int32), np.zeros((8, cap), np.float32), np.zeros((8, cap))
+    for n in range(1, 9):
+        for T, k, p in (1, 0, 1), (0.3, 0, 1), (0.8, 40, 0.95):
+            s = serve.Sampler(T, k, p, int(g.integers(2**63)), n % 3)
+            at, logits, after = lib.stbl_pos(e.m) + np.arange(1, n + 1), np.empty((n, e.vocab), np.float32), np.empty(n, np.int32)
+            e._did(lib.stbl_step_n(e.m, (ctypes.c_int * n)(*g.integers(0, 1024, n).tolist()), n, None, after.ctypes.data))
+            e._did(lib.stbl_sample_gpu(e.m, n, at.ctypes.data, s.seed, s.choice, s.T, s.k, *(a.ctypes.data for a in (cnt, tok, y, u, info))))
+            e._did(lib.stbl_sample_logits(e.m, n, logits.ctypes.data))
+            picks = [(s.pick_from(tok[j, :c], y[j, :c], u[j, :c]), s.pick(logits[j], int(at[j]))) for j, c in enumerate(cnt[:n])]
+            say(f"{n} positions, T {T}" + (f", top_k {k}, top_p {p}" if k else ""), all(a == b for a, b in picks) and (logits.argmax(1) == after).all(),
+                f"{cnt[:n].min()} to {cnt[:n].max()} candidates; the tokens {[a for a, _ in picks]}")
+    e.close()
+    say("a closed model leaves no buffer", lib.mtl_allocated() == 0)
+
+
+# ---- the programs, each in a process of its own
+
+
+def program(d, *args):
+    """`stblarge` with these arguments; what it writes stays in d"""
+    env = {**os.environ, "HOME": d, "XDG_STATE_HOME": d, "STBL_IMAGE_INSTALL": "0"}
+    with open(os.path.join(d, "log"), "ab") as log:
+        return subprocess.Popen([sys.executable, os.path.join(STBL, "cli.py"), *args], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log)
+
+
+def frontend():
+    """The tokenizer and the chat format as both programs use them"""
+    sys.path.insert(0, STBL)
+    import model_registry
+    import run
+
+    return run.Tok(CKPT), model_registry.Format(CKPT)
+
+
+def answer(e, ids, n, end, sampler=None):
+    """The at most n tokens that follow ids, up to one of `end`: each the most likely one, or the one that serve.py's Sampler draws, by the
+    logits after all those before it, which the engine takes one after the other"""
+    lib.stbl_reset(e.m)
+    logits, out = e.step(ids)[1][-1], []
+    while True:
+        out.append(int(logits.argmax() if sampler is None else sampler.pick(logits, lib.stbl_pos(e.m))))
+        if len(out) == n or out[-1] in end:
+            return out
+        logits = e.step(out[-1:])[1][0]
+
+
+def prompts(seed):
+    g = np.random.default_rng(seed)
+    while True:
+        yield " ".join("".join(chr(97 + int(c)) for c in g.integers(0, 26, g.integers(1, 9))) for _ in range(g.integers(3, 15)))
+
+
+def test_run():
+    tok, chat = frontend()
+    e = Engine(1024, 96)
+    with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
+        tried = 0
+        for text in prompts(9):
+            ids = chat.encode_ids([{"role": "user", "content": text}])
+            want = answer(e, ids, 24, tok.eos_ids)
+            if min(want) < 38:
+                continue  # (a special token, which `run` does not show as text)
+            p = program(d, "run", CKPT, "-p", text, "-n", "24", "--ctx", "1024", "--state-dir", d)
+            out = p.communicate()[0].decode()
+            say(f"run: the answer to a prompt of {len(ids)} tokens", p.returncode == 0 and out == tok.decode(want) + "\n", f"{out!r}, exit status {p.returncode}")
+            if (tried := tried + 1) == 2:
+                break
+    e.close()
+
+
+@contextlib.contextmanager
+def server(d):
+    """`stblarge serve` on a port of its own, until the block ends: how to ask it (the status and the answer; a request without
+    content is a GET), and how to stop it"""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    p = program(d, "serve", CKPT, "--port", str(port), "--ctx", "1024", "--state-dir", d, "--reserve", "0")
+
+    def ask(path, **request):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        c.request("POST" if request else "GET", path, json.dumps(request) if request else None)
+        r = c.getresponse()
+        body = r.read()
+        c.close()
+        if request.get("stream"):
+            return r.status, [json.loads(line[6:]) for line in body.decode().split("\n") if line.startswith("data: {")]
+        return r.status, json.loads(body)
+
+    def stop():
+        p.send_signal(signal.SIGTERM)
+        return p.wait(30)
+
+    try:
+        status = 0
+        while status != 200:
+            if p.poll() is not None:
+                raise RuntimeError("the server ended: " + open(os.path.join(d, "log")).read()[-2000:])
+            time.sleep(0.05)
+            with contextlib.suppress(OSError):  # (it does not listen yet)
+                status = ask("/health")[0]
+        yield ask, stop
+    finally:
+        p.kill(), p.wait(), p.stdout.close()
+
+
+def test_serve():
+    import serve
+
+    tok, chat = frontend()
+    e, g, text = Engine(1024, 96), np.random.default_rng(10), prompts(11)
+    system = {"role": "system", "content": " ".join(next(text) for _ in range(3))}
+    with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
+        with server(d) as (ask, stop):
+            told = {"a": [], "b": [], "c": []}  # conversations by turns: the server saves the state of one and loads the other's
+            for turn, (who, n) in enumerate([("a", 90), ("b", 5), ("c", 200), ("a", 3), ("b", 70), ("a", 1), ("c", 9)]):
+                new = [int(t) for t in g.integers(38, 1024, n)]
+                _, r = ask("/v1/stbl/turn", conversation_id=who, ids=new, max_tokens=10, new=not told[who])
+                want = answer(e, told[who] + new, 10, tok.eos_ids)
+                say(f"serve: turn {turn + 1}, {n} tokens more in the conversation {who} of {len(told[who])}", r["ids"] == want, f"{r['ids']}")
+                told[who] += new + want + ([] if want[-1] in tok.eos_ids else [tok.eos_token_id])
+            for T, k, p in (0, 0, 1), (1, 0, 1), (0.7, 40, 0.9):  # chats, which go on with other words
+                messages = [system]
+                for turn in range(3):
+                    messages += [{"role": "user", "content": next(text)}]
+                    ids, seed = chat.encode_ids(messages), int(g.integers(2**31))
+                    asked = dict(messages=messages, max_tokens=12, temperature=T, top_p=p, seed=seed, stbl_ids=True, **{"top_k": k} if k else {})
+                    _, r = ask("/v1/chat/completions", **asked)
+                    st, want = r["stbl"], answer(e, ids, 12, tok.eos_ids, serve.Sampler(T, k, p, seed) if T else None)
+                    on_gpu = st.get("sample_gpu", {}).get("rounds", 0)
+                    say(f"serve: T {T}{f', top_k {k}, top_p {p}' if k else ''}: the answer to a chat of {len(ids)} tokens ({st['how']})",
+                        st["ids"] == want and on_gpu == (len(want) - 1 if T else 0), f"{st['ids']}, {on_gpu} of them picked on the GPU")
+                    _, parts = ask("/v1/chat/completions", stream=True, **asked)
+                    say("  streamed, the same", parts[-1]["stbl"]["ids"] == want, f"{len(parts)} parts")
+                    messages += [{"role": "assistant", "content": r["choices"][0]["message"]["content"] or "a"}]
+            status = stop()
+            say("serve: ends when it is told to", status == 0, f"exit status {status}")
+        with server(d) as (ask, stop):
+            messages = [system, {"role": "user", "content": next(text)}]
+            ids = chat.encode_ids(messages)
+            _, r = ask("/v1/chat/completions", messages=messages, max_tokens=12, stbl_ids=True)
+            say(f"serve: started again, a chat of {len(ids)} tokens ({r['stbl']['how']})", r["stbl"]["ids"] == answer(e, ids, 12, tok.eos_ids), f"{r['stbl']['ids']}")
+            for _ in range(100):
+                if (warmed := ask("/v1/stbl/stats")[1]["warmed"]) > 0:
+                    break
+                time.sleep(0.1)
+            say("  it reads the experts again that it had in its cache", warmed > 0, f"{warmed}")
+            stop()
+    e.close()
 
 
 def test_memory():

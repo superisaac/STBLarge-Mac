@@ -1,7 +1,7 @@
 <!-- docs/metal.zh-CN.md is this page in 简体中文: change them together. -->
 # Metal on macOS: the plan
 
-STBLarge runs on Linux with an NVIDIA GPU. This is the plan to run it on Apple-silicon Macs through Metal. **No model runs on a Mac yet.** What there is: the engine's library builds and loads on macOS, its reader and its memory sizing work there, and `stblarge doctor` checks a Mac. Some kernels of the first model have a Metal version.
+STBLarge runs on Linux with an NVIDIA GPU. This is the plan to run it on Apple-silicon Macs through Metal. **None of the README's models has run on a Mac yet.** What there is: the engine's library builds and loads on macOS, `stblarge doctor` checks a Mac, and `stblarge run` and `stblarge serve` answer text there with a small checkpoint, which has the layers of the first model and random weights.
 
 [Section 3](#3-what-was-measured) was measured, on one Mac, and each row says how. In [section 6](#6-the-phases), an item that is done says what was built and how it was checked. Everything else is a plan, a proposal or an open question, and says which. When a phase is done, its section is rewritten as what was checked, and this file turns into the documentation of the macOS port. The README lists "AMD and macOS ports, by the community" as in progress; this is the proposal for the macOS half.
 
@@ -11,7 +11,7 @@ STBLarge runs on Linux with an NVIDIA GPU. This is the plan to run it on Apple-s
 | 1 | The host side on a Mac, without a GPU: build, `doctor`, the reader, memory sizing | M | Steps 1.1 to 1.7 are done. E1, the exit, waits for `scripts/cmp_build.sh`, which needs the CUDA toolchain |
 | 2 | The CUDA runtime on Metal (the shim) | M | Done |
 | 3 | NemoChonk decode and prefill, correct | L | Steps 3.1a to 3.1g, 3.3, 3.4, E3a and the CPU's side of 3.2 are done; the other steps are open |
-| 4 | `run` and `serve` on a Mac | M | Not started |
+| 4 | `run` and `serve` on a Mac | M | Step 4.1 is done; the other steps are open |
 | 5 | Speed | L | Not started |
 | 6 | More models | L each | Not started |
 
@@ -344,7 +344,7 @@ All seven are done; what each one is, and how it was checked:
 3. **The reader** of section 5.3. `metal/test_reader.cpp` compares every byte of random pieces, of 1 byte to 2 MiB, with the files: requests, prefetches and background reads together, promotion, cancelled and abandoned jobs, short reads, errors, more completions than the ring holds. It also checks that the reads leave the page cache alone. On the 48 GiB file of section 3.4 the engine's reader gets 6.12 to 6.15 GiB/s with 4 to 32 reads in flight (`test_reader speed FILE`), the rate of plain `pread`.
 4. **The memory sizing** of section 5.4, checked by `metal/test_memory.cpp`: the counters against `vm_stat`, and each of the limits. The small model of step 3.4 loads with it, with several limits, and is refused when they leave no room.
 5. **The POSIX gaps.** `posix_fadvise` with `POSIX_FADV_DONTNEED` drops a file's pages (`msync` with `MS_INVALIDATE` on a mapping of them; `metal/test_memory.cpp`), `O_DIRECT` and `MAP_POPULATE` are 0, `cpu_set_t` and `statx` do nothing (`metal/shim/darwin_compat.h`), and `serve.py` and `scripts/bench_suite.py` read macOS's counters.
-6. **The device code in host files.** `core/leaf.cu`, `core/sample.cu` and `models/mistral_large5/prefill.cu` leave it out on macOS behind guards, so a file keeps its host code in one place, which a twin file would copy. `p7c.cu` does so since step 3.4, for every load asks its switches. The entry points in question throw until their Metal kernels exist (Phase 3 and Phase 4).
+6. **The device code in host files.** `core/leaf.cu`, `core/sample.cu` and `models/mistral_large5/prefill.cu` leave it out on macOS behind guards, so a file keeps its host code in one place, which a twin file would copy. `p7c.cu` does so since step 3.4, for every load asks its switches. The entry points in question throw until their Metal kernels exist (Phase 3 and Phase 4); those of `core/sample.cu` do since step 4.1.
 7. **The pixels** of `test_mistral_images.py`: understood and fixed. All 65 images equal the official BF16 values bit for bit. The cause was not ARM against x86-64, for the reference comes from a DGX Spark, which is ARM. The Linux wheel of OpenCV is built by GCC 14.2.1, which by default fuses a product into the addition that uses it (`-ffp-contract=fast`); Apple's clang does that only within one expression, so not across the NEON intrinsics of OpenCV's loops. `metal/img_area.cpp` computes the two paths of `INTER_AREA` that round, a fractional downscale and the bilinear one, with each fused operation written out as the machine code of the Linux wheel has it, and `vision_pre.py` calls it on macOS. OpenCV still computes whole factors, whose sums are exact.
 
 The tests that are programs (`metal/test_*.cpp`) are built and run by `python3 stbl/metal/test_programs.py`.
@@ -372,7 +372,7 @@ The tests that are programs (`metal/test_*.cpp`) are built and run by `python3 s
 
 ### Phase 4: `run` and `serve` on a Mac (M)
 
-1. Sessions and sampling in `run` and `serve`. The 4 kernels of `core/sample.cu`, the GPU part of `serve.py`'s Sampler, get their Metal versions here.
+1. Sessions and sampling in `run` and `serve`. The 4 kernels of `core/sample.cu`, the GPU part of `serve.py`'s Sampler, get their Metal versions here. **Done** (step 4.1), with the small checkpoint of step 3.4, which now has a small tokenizer too. The kernels (`metal/ops/sample.metal`) find the tokens that a pick can choose, and `serve.py` picks among them. They use `logf` and `log1pf`, which are off by at most 0.91 units in the last place on all floats of their domains. `metal/test_ops.py` compares the candidates, their logits and their noise with numpy, bit for bit, for up to 262,144 tokens, and `metal/test_sample.cpp` tries the kernels on logits at the ends of the bounds that a screened output head gives. Of 36 faults put into them the tests find 33; the other 3 take away spare margins and change no result. On a Mac `serve` samples this way for every model, also without the head's screen, which has no Metal version yet: a pick from 262,144 logits takes the CPU 1.2 to 4.3 ms, and this 0.3 to 0.4. `metal/test_model.py` saves the state after single positions, after a rollback and after a prefill, and loads it again, also into an engine with another cache and another `--ctx`: the bits that follow are the same. It also runs `stblarge run` and `stblarge serve` as programs. Their answers have the tokens that the engine's logits give one position after the other: greedy and sampled, in three conversations by turns, in chats that go on, streamed, and after a restart. The chat in a terminal was tried by hand, and 400 requests left `serve` with the memory that it had after 100. The draft head is off by default on macOS until step 4.2.
 2. The draft head (`mtp.cu`; on by default on CUDA; whether it is on by default here is decided with the Mac's measurements). The 3 kernels of `core/leaf.cu` come with it.
 3. Images: the vision tower's kernels (`kernels_vision.cu`, 6 kernels) and its host code (`vision_tower.cpp`, `vision_pre.py`); `docs/images.md` gets a macOS note.
 4. The macOS install steps are written for the README by the maintainers, and every command in them is run as written.
@@ -650,7 +650,7 @@ What the arrows say:
 | The build flags | A canary kernel whose result changes when contraction or fast math is on. | A Mac |
 | The weights | After a load, the bytes in the cache slots equal the bytes of the file, layer by layer (`metal/test_weights.cpp`). No quantizing, no tuning. | A Mac |
 | The memory limits | `--cache-max-gib` at two sizes, and `--reserve` and `--ctx` changed: the tokens are equal bit for bit, and the bytes the shim holds stay within the budget (`metal/test_model.py`). An allocation over it fails with a message that names the option. | A Mac |
-| The Mac build with itself | Prefill, verification and decode give the same bits for the same positions, whatever the batch (`metal/test_model.py`). | A Mac |
+| The Mac build with itself | Prefill, verification and decode give the same bits for the same positions, whatever the batch, and so does a state that was saved and loaded; `run` and `serve` answer with the tokens of these bits (`metal/test_model.py`). | A Mac |
 | The Mac against the official implementation | `scripts/compare.py` over the reference files of Phase 0 item 9: the first differing token, and per step the largest difference of the logits and the KL divergence. The result is judged against how much the official implementation differs from itself (Section 5.6). The raw `SAMPLE.ids.json` and `SAMPLE.json` of the branch are attached, as CONTRIBUTING asks when `main` does not run on the hardware. Prompts come from `scripts/prompts_train.json`, not from the 13 samples. | A Mac, and a DGX Spark for the reference |
 | The Mac against `main` | If Phase 0 item 4 ends with equal bits: the same prompts on a DGX Spark and on the Mac, and the logits compared bit for bit. | A Mac and a DGX Spark |
 | The CUDA build | `scripts/cmp_build.sh`: the host code instruction by instruction and every kernel's SASS, before and after the change. | Where the CUDA toolchain is; the script needs no GPU |
@@ -683,7 +683,7 @@ What the arrows say:
 5. What is the lowest macOS and Apple GPU family?
 6. Is NemoChonk the right first model? It is the smallest and needs no copy.
 7. The install steps on macOS need Python 3.12 or later, and the system Python is 3.9.6. Which source does the README name (Homebrew, python.org, uv)?
-8. How much memory should a Mac give the engine by default? The plan starts from Metal's working set and the system's free memory, and leaves the 4.1 GiB headroom that a DGX Spark leaves for `run`. A Mac also runs the user's other programs, and `serve` already leaves 15 GiB free in all. Should `run` leave more on macOS? Phase 5 can bring measurements, such as the swap and the memory pressure at each cache size.
+8. How much memory should a Mac give the engine by default? The plan starts from Metal's working set and the system's free memory, and leaves the 4.1 GiB headroom that a DGX Spark leaves for `run`. A Mac also runs the user's other programs, and `serve` already leaves 15 GiB free in all. With 32 GiB that can be more than there is: once the measured Mac had 13.7 GiB available, and `serve` loaded not even the small model of step 3.4 without `--reserve 0`. Should `run` leave more on macOS, and `serve` less? Phase 5 can bring measurements, such as the swap and the memory pressure at each cache size.
 
 ## 10. Proposed layout
 
@@ -702,7 +702,7 @@ stbl/metal/
   launch.h, launch.cpp   launch() of a Metal kernel, and the check of its arguments
   ops/common.h, math.h   what the kernels share: the helpers of ops/common.cuh, and the library functions
   ops/gemv.h             the product of a matrix and any number of columns, for weights of any format
-  ops/*.metal, ops/*.mm  shared kernels and their launchers, the C functions of stbl/ops/*.cu: gemv_n, embed, router_sigmoid
+  ops/*.metal, ops/*.mm  shared kernels and their launchers, the C functions of stbl/ops/*.cu: gemv_n, embed, router_sigmoid; and sample
   gen_stubs.sh           makes a function that throws for each entry point without a Metal version
   canary.metal           the kernel that checks the compiler flags
   test_*.py, test_*.cpp  the tests; test_programs.py builds and runs the C++ ones, harness.py is what the kernels' tests use,

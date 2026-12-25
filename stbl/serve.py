@@ -792,7 +792,7 @@ class Engine:
         self.ids_lock = threading.Lock()  # native(): the model's own id encoder, one call at a time
         self.ckpt_path = CKPT  # the model a saved session (session_files.py) belongs to
         self.eos, self.eos_ids = self.tok.eos_token_id, self.tok.eos_ids  # closes a cut turn; any of them ends a generation
-        os.environ.setdefault("STBL_DSPARK", "1")
+        os.environ.setdefault("STBL_DSPARK", "0" if sys.platform == "darwin" else "1")  # (macOS: no Metal version of the draft head yet)
         self.lib_md5 = hashlib.md5(open(a.lib, "rb").read()).hexdigest()
         vision_np.LIB = os.path.abspath(a.lib)  # the image loops from this same library (not an STBL_* variable: those are the state's fingerprint)
         lib = self.lib = ctypes.CDLL(a.lib)
@@ -1002,10 +1002,11 @@ class Engine:
 
     def on_gpu(self, ch):
         """Whether ch's picks come from stbl_sample_gpu: sampling alone (no logprobs, constraint or lenient knob), with top_k up
-        to SG_TOPK or no top_p (top_p over the whole vocabulary needs every token), on a screened engine."""
+        to SG_TOPK or no top_p (top_p over the whole vocabulary needs every token), on a screened engine; on macOS on any (a pick
+        from the full logits of 262,144 tokens takes the host 1 to 4 ms, the GPU's candidates and the pick among them 0.3 to 0.4)."""
         s = ch.s if ch is not None else None
-        return (s is not None and ch.k is None and ch.cons is None and not ch.r and ch.proc is None and not s.min_p and not s.xtc_p and not s.miro and self.screen
-                and self.sgpu is not None
+        return (s is not None and ch.k is None and ch.cons is None and not ch.r and ch.proc is None and not s.min_p and not s.xtc_p and not s.miro
+                and (self.screen or sys.platform == "darwin") and self.sgpu is not None
                 and (0 < s.k <= self.SG_TOPK or (not s.k and s.p >= 1)))
 
     def step_gpu(self, toks, ch, n_d, leaf, depth):

@@ -1,7 +1,7 @@
 <!-- docs/metal.md is this page in English: change them together. -->
 # macOS 上的 Metal：计划
 
-STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Metal 在 Apple 芯片的 Mac 上运行的计划。**还没有任何模型能在 Mac 上跑。** 已经有的是：引擎的库能在 macOS 上构建和加载，读盘模块和内存估算在那里能用，`stblarge doctor` 会检查一台 Mac。第一个模型的核函数有一部分已有 Metal 版本。
+STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Metal 在 Apple 芯片的 Mac 上运行的计划。**README 里的模型还没有一个在 Mac 上跑过。** 已经有的是：引擎的库能在 macOS 上构建和加载，`stblarge doctor` 会检查一台 Mac，`stblarge run` 和 `stblarge serve` 在那里能用一个小检查点回答文本，它有第一个模型的各种层，权重随机。
 
 [第 3 节](#3-实测结果)是在一台 Mac 上测得的，每一行都写明了是怎么测的。[第 6 节](#6-各阶段)里，做完的项写明做了什么、怎么检查过。其余都是计划、提议或待决的问题，并且会注明是哪一种。一个阶段完成后，它那一节会改写成实际检查过的内容，这个文件也就变成 macOS 移植的文档。README 把“AMD 与 macOS 端的适配，社区在做”列为进行中；本文是 macOS 这一半的提案。
 
@@ -11,7 +11,7 @@ STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Met
 | 1 | 不带 GPU 的 Mac 主机端：构建、`doctor`、读盘模块、内存估算 | M | 步骤 1.1 到 1.7 已完成。退出标准 E1 还差 `scripts/cmp_build.sh`，它要有 CUDA 工具链 |
 | 2 | Metal 上的 CUDA runtime（shim） | M | 已完成 |
 | 3 | NemoChonk 的解码与预填，结果正确 | L | 步骤 3.1a 到 3.1g、3.3、3.4、E3a 和 3.2 的 CPU 一侧已完成；其他步骤还没做 |
-| 4 | Mac 上的 `run` 与 `serve` | M | 未开始 |
+| 4 | Mac 上的 `run` 与 `serve` | M | 步骤 4.1 已完成；其他步骤还没做 |
 | 5 | 速度 | L | 未开始 |
 | 6 | 更多模型 | 每个 L | 未开始 |
 
@@ -344,7 +344,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 3. 第 5.3 节的**读盘模块**。`metal/test_reader.cpp` 把 1 字节到 2 MiB 的随机块逐字节与文件对比：请求、预取和后台读一起进行，提升、取消和放弃的任务，读到文件末尾的短读，错误，以及完成数超过环容量的情形。它还检查这些读不进页缓存。在第 3.4 节的 48 GiB 文件上，引擎的读盘模块在 4 到 32 个读在途时是 6.12 到 6.15 GiB/s（`test_reader speed FILE`），与直接用 `pread` 的速度相当。
 4. 第 5.4 节的**内存估算**，由 `metal/test_memory.cpp` 检查：计数器对照 `vm_stat`，以及每一条限制。步骤 3.4 的小模型用它在几种限制下载入过；限制不留余地时，载入会被拒绝。
 5. **POSIX 方面的缺口。** 带 `POSIX_FADV_DONTNEED` 的 `posix_fadvise` 会丢掉文件的页（对它们的映射做带 `MS_INVALIDATE` 的 `msync`；`metal/test_memory.cpp`），`O_DIRECT` 和 `MAP_POPULATE` 是 0，`cpu_set_t` 和 `statx` 什么也不做（`metal/shim/darwin_compat.h`），`serve.py` 和 `scripts/bench_suite.py` 读 macOS 的计数器。
-6. **主机端文件里的设备代码。** `core/leaf.cu`、`core/sample.cu` 和 `models/mistral_large5/prefill.cu` 在 macOS 上用条件编译把它去掉，这样每个文件的主机端代码只有一份；另做对应文件就要复制一份。`p7c.cu` 从步骤 3.4 起也这样做，因为每次载入都会询问它的开关。相关的入口在 Metal 核函数做出来之前会抛出错误（阶段 3 和阶段 4）。
+6. **主机端文件里的设备代码。** `core/leaf.cu`、`core/sample.cu` 和 `models/mistral_large5/prefill.cu` 在 macOS 上用条件编译把它去掉，这样每个文件的主机端代码只有一份；另做对应文件就要复制一份。`p7c.cu` 从步骤 3.4 起也这样做，因为每次载入都会询问它的开关。相关的入口在 Metal 核函数做出来之前会抛出错误（阶段 3 和阶段 4）；`core/sample.cu` 的从步骤 4.1 起已经有了。
 7. `test_mistral_images.py` 的**像素**：原因弄清了，也修好了。65 张图都与官方的 BF16 值逐位相等。原因不是 ARM 与 x86-64 的差别，因为参考数据来自 DGX Spark，它也是 ARM。OpenCV 的 Linux wheel 由 GCC 14.2.1 构建，GCC 默认把乘积融合进使用它的加法（`-ffp-contract=fast`）；Apple 的 clang 只在一个表达式之内这样做，跨不过 OpenCV 循环里的 NEON intrinsics。`metal/img_area.cpp` 计算 `INTER_AREA` 里有舍入的两条路径（非整数倍的缩小，以及双线性），每个融合运算都按 Linux wheel 的机器码写明，`vision_pre.py` 在 macOS 上调用它。整数倍仍由 OpenCV 计算，那里的求和是精确的。
 
 写成程序的测试（`metal/test_*.cpp`）由 `python3 stbl/metal/test_programs.py` 构建并运行。
@@ -372,7 +372,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 ### 阶段 4：Mac 上的 `run` 与 `serve`（M）
 
-1. `run` 和 `serve` 里的会话与采样。`core/sample.cu` 的 4 个核函数，也就是 `serve.py` 的 Sampler 在 GPU 上的那一部分，在这里得到 Metal 版本。
+1. `run` 和 `serve` 里的会话与采样。`core/sample.cu` 的 4 个核函数，也就是 `serve.py` 的 Sampler 在 GPU 上的那一部分，在这里得到 Metal 版本。**已完成**（步骤 4.1），用的是步骤 3.4 的小检查点，它现在也有一个小的 tokenizer。核函数（`metal/ops/sample.metal`）找出一次采样可能选中的 token，`serve.py` 再从中选一个。它们用到 `logf` 和 `log1pf`，这两个函数在定义域内的所有 float 上误差最多 0.91 个末位单位。`metal/test_ops.py` 把候选、它们的 logits 和噪声与 numpy 逐位对比，最多 262,144 个 token；`metal/test_sample.cpp` 用落在输出头筛选的误差界两端的 logits 来试这些核函数。有意放进去的 36 个错误，这些测试找得出 33 个；另外 3 个只是去掉多留的余量，不改变任何结果。在 Mac 上，`serve` 对每个模型都这样采样，没有输出头的筛选也一样，筛选还没有 Metal 版本：从 262,144 个 logits 里选一个，CPU 要用 1.2 到 4.3 ms，这样只用 0.3 到 0.4 ms。`metal/test_model.py` 在逐个位置、回滚和预填之后分别保存状态，再载入，也载入到缓存和 `--ctx` 都不同的引擎里：接下去的比特相同。它还把 `stblarge run` 和 `stblarge serve` 当作程序来运行。它们的回答，token 与引擎逐个位置算出的 logits 所给出的相同：贪心的和采样的，三个轮流进行的对话里的，继续下去的聊天里的，流式的，以及重启之后的。终端里的聊天是手工试的；400 次请求之后，`serve` 占用的内存与 100 次之后相同。在步骤 4.2 之前，草稿头在 macOS 上默认关闭。
 2. 草稿头（`mtp.cu`；在 CUDA 上默认开；在这里默认开不开，用 Mac 的测量来定）。`core/leaf.cu` 的 3 个核函数随它一起做。
 3. 图片：视觉塔的核函数（`kernels_vision.cu`，6 个核函数）和它的主机端代码（`vision_tower.cpp`、`vision_pre.py`）；`docs/images.md` 加一条 macOS 说明。
 4. README 里 macOS 的安装步骤由维护者来写，步骤里每条命令都按原样运行过。
@@ -650,7 +650,7 @@ flowchart LR
 | 构建参数 | 一个 canary 核函数，在 contraction 或 fast math 打开时它的结果会变。 | Mac |
 | 权重 | 载入之后，缓存槽里的字节与文件的字节逐层相等（`metal/test_weights.cpp`）。不量化，不调整。 | Mac |
 | 内存限制 | `--cache-max-gib` 取两个大小，再改 `--reserve` 和 `--ctx`：token 逐位相同，shim 占用的字节不超出预算（`metal/test_model.py`）。超出预算的分配会带着点明该改哪个选项的信息失败。 | Mac |
-| Mac 构建与它自己比 | 同样的位置，预填、验证和解码给出相同的比特，不管批怎么分（`metal/test_model.py`）。 | Mac |
+| Mac 构建与它自己比 | 同样的位置，预填、验证和解码给出相同的比特，不管批怎么分；保存再载入的状态也一样；`run` 和 `serve` 的回答就是这些比特给出的 token（`metal/test_model.py`）。 | Mac |
 | Mac 与官方实现比 | `scripts/compare.py`，用阶段 0 第 9 项的参考文件：第一个不同的 token，以及每一步 logits 的最大差和 KL 散度。结果拿官方实现自己与自己的差异来衡量（技术报告第 5.6 节）。分支的原始 `SAMPLE.ids.json` 和 `SAMPLE.json` 作为附件，这是 CONTRIBUTING 对 `main` 在该硬件上跑不了的情形所要求的。prompt 用 `scripts/prompts_train.json`，不用那 13 个样本。 | Mac，参考数据要用 DGX Spark |
 | Mac 与 `main` 比 | 如果阶段 0 第 4 项以比特一致告终：同样的 prompt 在 DGX Spark 和 Mac 上各跑一遍，logits 逐位比较。 | Mac 和 DGX Spark |
 | CUDA 构建 | `scripts/cmp_build.sh`：改动前后，主机端代码逐条指令对比，每个核函数的 SASS 也逐个对比。 | 有 CUDA 工具链的地方；这个脚本不需要 GPU |
@@ -683,7 +683,7 @@ flowchart LR
 5. 最低的 macOS 和 Apple GPU family 是什么？
 6. NemoChonk 是合适的第一个模型吗？它最小，而且不需要副本。
 7. macOS 上的安装步骤需要 Python 3.12 或更新，而系统自带的是 3.9.6。README 该指向哪个来源（Homebrew、python.org、uv）？
-8. Mac 默认该给引擎多少内存？计划从 Metal 的工作集和系统的空闲内存出发，并留出 DGX Spark 上 `run` 留的 4.1 GiB 留白。Mac 还要跑用户的其他程序，而 `serve` 已经默认一共留出 15 GiB 空闲。macOS 上 `run` 该多留一些吗？阶段 5 可以带来测量，比如每种缓存大小下的 swap 与内存压力。
+8. Mac 默认该给引擎多少内存？计划从 Metal 的工作集和系统的空闲内存出发，并留出 DGX Spark 上 `run` 留的 4.1 GiB 留白。Mac 还要跑用户的其他程序，而 `serve` 已经默认一共留出 15 GiB 空闲。内存有 32 GiB 时，这可能比实际可用的还多：有一次实测的 Mac 可用 13.7 GiB，不加 `--reserve 0`，`serve` 连步骤 3.4 的小模型也没有载入。macOS 上 `run` 该多留一些、`serve` 该少留一些吗？阶段 5 可以带来测量，比如每种缓存大小下的 swap 与内存压力。
 
 ## 10. 建议的文件布局
 
@@ -702,7 +702,7 @@ stbl/metal/
   launch.h, launch.cpp   Metal 核函数的 launch()，以及对参数的检查
   ops/common.h, math.h   核函数共用的部分：ops/common.cuh 的辅助函数，以及库函数
   ops/gemv.h             一个矩阵与任意多列的乘积，权重可以是任何格式
-  ops/*.metal, ops/*.mm  共享核函数与它们的 launcher，C 函数与 stbl/ops/*.cu 相同：gemv_n、embed、router_sigmoid
+  ops/*.metal, ops/*.mm  共享核函数与它们的 launcher，C 函数与 stbl/ops/*.cu 相同：gemv_n、embed、router_sigmoid；以及 sample
   gen_stubs.sh           为每个还没有 Metal 版本的入口生成一个会抛出错误的函数
   canary.metal           检查编译参数的核函数
   test_*.py, test_*.cpp  测试；test_programs.py 构建并运行其中的 C++ 程序，harness.py 供核函数的测试使用，

@@ -182,7 +182,7 @@ libstbl-metal.dylib: $(MTL_OBJS) $(MTL_OUT)/stubs.o libstbl.metallib
 # the tests that are programs, metal/test_*.cpp. The ones of MTL_LIB_TESTS link the library. The others are linked with its objects
 # except model.o, for they include model.cu to reach what is in its anonymous namespace; the runtime then looks for the kernels
 # beside the program
-MTL_LIB_TESTS = $(MTL_OUT)/test_streams $(MTL_OUT)/test_launch $(MTL_OUT)/test_math
+MTL_LIB_TESTS = $(MTL_OUT)/test_streams $(MTL_OUT)/test_launch $(MTL_OUT)/test_math $(MTL_OUT)/test_sample
 $(MTL_LIB_TESTS): $(MTL_OUT)/test_%: $(MTL_OUT)/metal/test_%.o libstbl-metal.dylib $(MTL_OUT)/test_kernels.metallib
 	$(CXX) $< libstbl-metal.dylib -Wl,-rpath,@executable_path/../.. -o $@
 $(MTL_OUT)/test_%: $(MTL_OUT)/metal/test_%.o $(MTL_OBJS) $(MTL_OUT)/stubs.o libstbl.metallib

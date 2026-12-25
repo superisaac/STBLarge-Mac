@@ -1,6 +1,6 @@
 """A small checkpoint for the tests of a whole model (docs/metal.md, step 3.4): the layers of NemoChonk-Nano-95B-A7B in their official
-shapes, with random weights, but few blocks, experts and tokens. It has the files of the release that the engine and the reference
-(ref/run_ref_nemochonk.py) read: params.json, the shards and their index.
+shapes, with random weights, but few blocks, experts and tokens. It has the files of the release that the engine, `stblarge run` and
+`stblarge serve`, and the reference (ref/run_ref_nemochonk.py) read: params.json, tekken.json, the shards and their index.
 
     python3 stbl/metal/small_model.py DIR       1.1 GB, in a few seconds; needs numpy
 
@@ -11,13 +11,15 @@ pattern: hybrid_layer_pattern, M a GDP mixer, * a sparse attention, each followe
 kind of block, 3 MoE layers, and an attention that chooses among the positions from the 17th on (dsa.topk, 2048 in the release).
 experts: 20 at least, for the engine ranks that many of a layer (twice those that a token takes).
 """
+import base64
+import itertools
 import json
 import os
 import sys
 
 import numpy as np
 
-PARAMS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "testdata", "NemoChonk-Nano-95B-A7B-Preview", "params.json")
+RELEASE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "testdata", "NemoChonk-Nano-95B-A7B-Preview")
 
 
 def bf16(x):
@@ -49,9 +51,25 @@ class Shard:
         os.remove(self.path + ".data")
 
 
+def tokenizer(vocab):
+    """A tekken.json of `vocab` tokens: the release's special tokens under their ids, its pattern and its model settings (what the tests
+    of the chat format hold of its file), then the 256 bytes, and pairs and triples of them."""
+    with open(os.path.join(RELEASE, "chat_ids.json"), encoding="utf-8") as f:
+        fix = json.load(f)
+    n = max(fix["special"].values()) + 1
+    letters = bytes(range(97, 123)) + b" "
+    order = letters + bytes(b for b in range(256) if b not in letters)
+    text = itertools.chain.from_iterable(itertools.product(order, repeat=k) for k in (1, 2, 3))
+    return {"config": {**fix["config"], "default_vocab_size": vocab, "default_num_special_tokens": n},
+            "vocab": [{"rank": i, "token_bytes": base64.b64encode(bytes(t)).decode(), "token_str": bytes(t).decode(errors="replace")}
+                      for i, t in enumerate(itertools.islice(text, vocab - n))],
+            "special_tokens": [{"rank": i, "token_str": t, "is_control": True} for t, i in fix["special"].items()],
+            "model_settings_builder": fix["model_settings_builder"]}
+
+
 def make(d, pattern="M*EMEMEM-", experts=32, vocab=1024, topk=16, seed=1):
     g = np.random.default_rng(seed)
-    with open(PARAMS, encoding="utf-8") as f:
+    with open(os.path.join(RELEASE, "params.json"), encoding="utf-8") as f:
         p = json.load(f)
     D = p["dim"]
     p["n_layers"], p["hybrid_layer_pattern"], p["vocab_size"], p["moe"]["num_experts"] = len(pattern), pattern, vocab, experts
@@ -137,8 +155,9 @@ def make(d, pattern="M*EMEMEM-", experts=32, vocab=1024, topk=16, seed=1):
             end()
     with open(os.path.join(d, "consolidated.safetensors.index.json"), "w", encoding="utf-8") as f:
         json.dump({"metadata": {}, "weight_map": where}, f)
-    with open(os.path.join(d, "params.json"), "w", encoding="utf-8") as f:
-        json.dump(p, f)
+    for name, text in ("params.json", p), ("tekken.json", tokenizer(vocab)):
+        with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+            json.dump(text, f)
 
 
 if __name__ == "__main__":
