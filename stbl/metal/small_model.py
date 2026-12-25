@@ -2,10 +2,10 @@
 shapes, with random weights, but few blocks, experts and tokens. It has the files of the release that the engine, `stblarge run` and
 `stblarge serve`, and the reference (ref/run_ref_nemochonk.py) read: params.json, tekken.json, the shards and their index.
 
-    python3 stbl/metal/small_model.py DIR       1.1 GB, in a few seconds; needs numpy
+    python3 stbl/metal/small_model.py DIR       1.6 GB, in a few seconds; needs numpy
 
     import small_model
-    small_model.make(DIR, pattern="M*EMEMEM-", experts=32, vocab=1024, topk=16, seed=1)
+    small_model.make(DIR, pattern="M*EMEMEM-", experts=32, vocab=12288, topk=16, seed=1)
 
 pattern: hybrid_layer_pattern, M a GDP mixer, * a sparse attention, each followed by E (MoE), - (dense) or no FFN. The default has each
 kind of block, 3 MoE layers, and an attention that chooses among the positions from the 17th on (dsa.topk, 2048 in the release).
@@ -67,13 +67,14 @@ def tokenizer(vocab):
             "model_settings_builder": fix["model_settings_builder"]}
 
 
-def make(d, pattern="M*EMEMEM-", experts=32, vocab=1024, topk=16, seed=1):
+def make(d, pattern="M*EMEMEM-", experts=32, vocab=12288, topk=16, seed=1):
     g = np.random.default_rng(seed)
     with open(os.path.join(RELEASE, "params.json"), encoding="utf-8") as f:
         p = json.load(f)
     D = p["dim"]
     p["n_layers"], p["hybrid_layer_pattern"], p["vocab_size"], p["moe"]["num_experts"] = len(pattern), pattern, vocab, experts
     p["dsa"]["topk"], p["dsa"]["sharing"] = topk, ",".join("full" if c == "*" else "off" for c in pattern)
+    p["mtp"]["dsa"]["topk"] = topk
     os.makedirs(d, exist_ok=True)
     where, shard, files = {}, None, 0
 
@@ -89,11 +90,13 @@ def make(d, pattern="M*EMEMEM-", experts=32, vocab=1024, topk=16, seed=1):
     def vector(name, n, mean, dev):
         shard.put(name, bf16(mean + dev * g.standard_normal(n, np.float32)), "BF16")
 
-    def matrix(name, rows, k, size=1.0):  # the products of a normed row have about `size` as their standard deviation
-        shard.put(name + ".weight", bf16(g.standard_normal((rows, k), np.float32) * np.float32(size / k**0.5)), "BF16")
+    def matrix(name, rows, k, size=1.0, more=0):  # the products of a normed row have about `size` as their standard deviation
+        w = g.standard_normal((rows, k), np.float32) * np.float32(size / k**0.5) + more
+        shard.put(name + ".weight", bf16(w), "BF16")
+        return w
 
-    def mxfp8(name, rows, k):  # BF16 values, and for each 32 the power of two that takes the largest to at most 448
-        w = g.standard_normal((rows, k), np.float32) * np.float32(k**-0.5)
+    def mxfp8(name, rows, k, more=0):  # BF16 values, and for each 32 the power of two that takes the largest to at most 448
+        w = g.standard_normal((rows, k), np.float32) * np.float32(k**-0.5) + more
         shard.put(name + ".weight", bf16(w), "BF16")
         shard.put(name + ".qscale_weight", bf16(np.exp2(np.ceil(np.log2(np.abs(w.reshape(rows, k // 32, 32)).max(-1) / 448)))), "BF16")
 
@@ -103,9 +106,35 @@ def make(d, pattern="M*EMEMEM-", experts=32, vocab=1024, topk=16, seed=1):
         vector(f"{at}{kind}_connection.writer.discount.retention_logit", 3, 0, 2)
         vector(f"{at}{kind}_norm.weight", D, 1, 0.1)
 
+    def attention(at):
+        for name, rows, k in ("wq", 4096, D), ("wk", 256, D), ("wv", 256, D), ("wo", D, 4096), ("indexer.wq_b", 512, D):
+            mxfp8(at + "attention." + name, rows, k)
+        matrix(at + "attention.indexer.wk", 128, D)
+        matrix(at + "attention.indexer.weights_proj", 4, D)
+        for name, n in ("q_input_norm", D), ("k_norm", 128):
+            vector(at + f"attention.indexer.{name}.weight", n, 1, 0.1)
+            vector(at + f"attention.indexer.{name}.bias", n, 0, 0.1)
+
+    def moe(at):
+        vector(at + "shortcut_moe_pre_norm.weight", D, 1, 0.1)
+        mxfp8(at + "shared_experts.w1", 4096, D)
+        mxfp8(at + "shared_experts.w2", D, 4096)
+        matrix(at + "routed_expert_down_proj", 768, D)
+        matrix(at + "routed_expert_up_proj", D, 768)
+        vector(at + "routed_expert_norm.weight", 768, 1, 0.1)
+        matrix(at + "gate", experts, D, 1.5)
+        vector(at + "router_biases", experts, 0, 0.05)
+        for e in range(experts):  # MXFP4: any code is a value, and the scales are the exponents of 2^-6 and 2^-5, or 2^-8 and 2^-7
+            for name, rows, k, low in ("w1", 4096, 768, 121), ("w2", 768, 4096, 119):
+                shard.put(at + f"experts.{e}.{name}.weight", np.frombuffer(g.bytes(rows * k // 2), np.uint8).reshape(rows, k // 2), "U8")
+                shard.put(at + f"experts.{e}.{name}.weight_scale", g.integers(low, low + 2, (rows, k // 32), np.uint8), "U8")
+
     begin()
-    matrix("tok_embeddings", vocab, D, D**0.5)
-    matrix("output", vocab, D, 4)
+    embeddings = matrix("tok_embeddings", vocab, D, D**0.5)
+    # Each token makes another one likely after it: that one's row of the output head has a share of the first one's embedding, of which
+    # the last hidden state still has some, and that of the draft head more. So the drafts are right about half of the time.
+    before = np.random.default_rng(seed).permutation(vocab)
+    matrix("output", vocab, D, 4, embeddings[before] * np.float32(1.4 / D**0.5))
     vector("norm.weight", D, 1, 0.1)
     vector("wide_residual_readout.read_logit", 3, 0, 1)
     end()
@@ -125,13 +154,7 @@ def make(d, pattern="M*EMEMEM-", experts=32, vocab=1024, topk=16, seed=1):
             vector(at + "attention.o_norm.weight", 1536, 1, 0.1)
             matrix(at + "attention.wo", D, 1536)
         elif kind == "*":
-            for name, rows, k in ("wq", 4096, D), ("wk", 256, D), ("wv", 256, D), ("wo", D, 4096), ("indexer.wq_b", 512, D):
-                mxfp8(at + "attention." + name, rows, k)
-            matrix(at + "attention.indexer.wk", 128, D)
-            matrix(at + "attention.indexer.weights_proj", 4, D)
-            for name, n in ("q_input_norm", D), ("k_norm", 128):
-                vector(at + f"attention.indexer.{name}.weight", n, 1, 0.1)
-                vector(at + f"attention.indexer.{name}.bias", n, 0, 0.1)
+            attention(at)
         elif kind == "-":
             connection(at, "ffn")
             mxfp8(at + "ffn.ffn.w1", 12288, D)
@@ -139,20 +162,16 @@ def make(d, pattern="M*EMEMEM-", experts=32, vocab=1024, topk=16, seed=1):
         elif kind == "E":
             connection(mixer, "ffn")
             vector(mixer + "shortcut_moe_reader.read_logit", 3, 0, 1)
-            vector(mixer + "shortcut_moe_pre_norm.weight", D, 1, 0.1)
-            mxfp8(mixer + "shared_experts.w1", 4096, D)
-            mxfp8(mixer + "shared_experts.w2", D, 4096)
-            matrix(mixer + "routed_expert_down_proj", 768, D)
-            matrix(mixer + "routed_expert_up_proj", D, 768)
-            vector(mixer + "routed_expert_norm.weight", 768, 1, 0.1)
-            matrix(mixer + "gate", experts, D, 1.5)
-            vector(mixer + "router_biases", experts, 0, 0.05)
-            for e in range(experts):  # MXFP4: any code is a value, and the scales are the exponents of 2^-6 and 2^-5, or 2^-8 and 2^-7
-                for name, rows, k, low in ("w1", 4096, 768, 121), ("w2", 768, 4096, 119):
-                    shard.put(mixer + f"experts.{e}.{name}.weight", np.frombuffer(g.bytes(rows * k // 2), np.uint8).reshape(rows, k // 2), "U8")
-                    shard.put(mixer + f"experts.{e}.{name}.weight_scale", g.integers(low, low + 2, (rows, k // 32), np.uint8), "U8")
+            moe(mixer)
         if s + 1 == len(pattern) or pattern[s + 1] in "M*":
             end()
+    begin()  # the draft head
+    attention("mtp_layers.0.")
+    moe("mtp_layers.0.")
+    for name in "mtp_norm_e", "mtp_norm_h", "mtp_norm", "mtp_layers.0.attention_norm", "mtp_layers.0.ffn_norm":
+        vector(name + ".weight", D, 1, 0.1)
+    mxfp8("mtp_linear", D, 2 * D, 0.6 * np.eye(D, 2 * D, dtype=np.float32))
+    end()
     with open(os.path.join(d, "consolidated.safetensors.index.json"), "w", encoding="utf-8") as f:
         json.dump({"metadata": {}, "weight_map": where}, f)
     for name, text in ("params.json", p), ("tekken.json", tokenizer(vocab)):

@@ -6,5 +6,6 @@ extern "C" {
 
 int stbl_hb_owns(const void *) { return 0; }
 int stbl_hb_order(const void *) { return 0; }
+int stbl_hb_rows(float *, const void *, const float *, int, const int *, const int *, int, int, cudaStream_t) { return 0; }
 
 }  // extern "C"

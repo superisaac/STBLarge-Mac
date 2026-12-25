@@ -1,10 +1,13 @@
-"""NemoChonk on Metal (docs/metal.md, steps 3.3, 3.4 and 4.1): the engine loads a small checkpoint with the model's layers and random
+"""NemoChonk on Metal (docs/metal.md, steps 3.3, 3.4, 4.1 and 4.2): the engine loads a small checkpoint with the model's layers and random
 weights (small_model.py), and prefills and decodes text with it.
 
   reference   the streams after every block, and the logits, against the reference in PyTorch (ref/run_ref_nemochonk.py) on the CPU
   batches     1 to 8 positions at once, rollbacks and a new start, against one position at a time: the same bits
   prefill     the layer-wise prefill, of other lengths, in other passes and pieces, against the same
   mixed       random programs of all of these, on engines with other settings: every logit has the same bits (step E3a)
+  drafter     the draft head's layer against the reference's
+  drafts      text with the draft head, by its settings: the same tokens and logits as without
+  draft_states  the draft head's state is the same after steps, passes, prefills and a load
   sessions    a state saved and loaded again, also by an engine with other settings: the same bits from there on; a warmed expert cache
   sampling    serve.py's Sampler picks the same tokens from the GPU's candidates as from the logits
   run         `stblarge run` prints the answer that the engine's logits give, one position after the other
@@ -15,6 +18,7 @@ weights (small_model.py), and prefills and decodes text with it.
   STBL_SMALL_MODEL=DIR                          a checkpoint of small_model.py that is there already
 """
 import contextlib
+import functools
 import http.client
 import importlib.util
 import json
@@ -54,10 +58,10 @@ class Engine:
         logits = np.empty((len(tokens), self.vocab), np.float32)
         return [self._did(lib.stbl_step(self.m, t, logits[i].ctypes.data)) for i, t in enumerate(tokens)], logits
 
-    def step_n(self, tokens):
-        """The same with all the positions in one pass"""
-        logits, after = np.empty((len(tokens), self.vocab), np.float32), np.empty(len(tokens), np.int32)
-        self._did(lib.stbl_step_n(self.m, (ctypes.c_int * len(tokens))(*tokens), len(tokens), logits.ctypes.data, after.ctypes.data))
+    def step_n(self, tokens, ask=True):
+        """The same with all the positions in one pass; the tokens alone if the logits are not asked for"""
+        logits, after = np.empty((len(tokens), self.vocab), np.float32) if ask else None, np.empty(len(tokens), np.int32)
+        self._did(lib.stbl_step_n(self.m, (ctypes.c_int * len(tokens))(*tokens), len(tokens), logits.ctypes.data if ask else None, after.ctypes.data))
         return after.tolist(), logits
 
     def prefill(self, tokens):
@@ -65,6 +69,16 @@ class Engine:
         greedy token after the last position and its logits"""
         logits = np.empty(self.vocab, np.float32)
         return self._did(lib.stbl_prefill(self.m, (ctypes.c_int * len(tokens))(*tokens), len(tokens), logits.ctypes.data)), logits
+
+    def draft(self, token, prices=None):
+        """The draft head's tokens after `token`, which follows the last position; with prices (a, s) only as many as are worth it when a
+        pass of n positions takes a + s n seconds"""
+        ids, sure = np.empty(8, np.int32), np.empty(8, np.float32)
+        if prices is None:
+            n = lib.stbl_draft(self.m, token, ids.ctypes.data, sure.ctypes.data)
+        else:
+            n = lib.stbl_draft_auto(self.m, token, ids.ctypes.data, sure.ctypes.data, *prices, 0.0)
+        return ids[: self._did(n)].tolist()
 
     def save(self):
         """The state of the sequence so far, as stbl_state_load takes it"""
@@ -79,22 +93,48 @@ class Engine:
         lib.stbl_close(self.m)
 
 
-def reference(streams):
-    """The reference's streams after each block [blocks][positions][3][dim], made from the engine's before it, and its logits. What one
-    block's roundings change is not carried to the next one so, where it would grow. And for each block and position how clear the
-    reference's choices were, of the experts and of the attention's positions: the distance between the last one that it takes and the
-    first one that it leaves, over the best score."""
-    import torch
-
+def ref_model():
+    """ref/run_ref_nemochonk.py, and its model of the checkpoint on the CPU"""
     spec = importlib.util.spec_from_file_location("ref", os.path.join(os.path.dirname(STBL), "ref", "run_ref_nemochonk.py"))
     ref = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ref)
     ref.DEV = "cpu"
-    model = ref.Model(CKPT)
+    return ref, ref.Model(CKPT)
+
+
+@contextlib.contextmanager
+def watched_topk(tell):
+    """While the reference chooses, of the experts (scores [positions][experts]) and of an attention's positions (scores [positions up to
+    its own]): tell(scores, how clear the choice was). That is the distance between the last one that it takes and the first one that it
+    leaves, over the best score."""
+    import torch
+
+    topk = torch.topk
+
+    def watched(x, k, **kw):
+        if x.shape[-1] > k:
+            v = torch.sort(x.float(), dim=-1, descending=True).values.numpy()
+            tell(x, (v[..., k - 1] - v[..., k]) / np.abs(v[..., 0]))
+        return topk(x, k, **kw)
+
+    torch.topk = watched
+    try:
+        yield
+    finally:
+        torch.topk = topk
+
+
+def reference(streams):
+    """The reference's streams after each block [blocks][positions][3][dim], made from the engine's before it, and its logits. What one
+    block's roundings change is not carried to the next one so, where it would grow. And for each block and position how clear the
+    reference's choices were."""
+    import torch
+
+    ref, model = ref_model()
     model.keep_h = True  # for the logits of every position
     out, clear = [], np.ones((len(model.blocks), len(TOKENS)))
     last = iter([w for _, _, ffn, _ in model.blocks for w in ([True] if ffn is None else [False, True])])  # does a write end its block?
-    write, topk = ref.wr_write, torch.topk
+    write = ref.wr_write
 
     def forced_write(S, *a):
         S = write(S, *a)
@@ -103,20 +143,20 @@ def reference(streams):
             S = torch.from_numpy(streams[len(out) - 1].transpose(1, 0, 2).copy()).to(torch.bfloat16)
         return S
 
-    def watched_topk(x, k, **kw):
-        if x.shape[-1] > k:
-            v = torch.sort(x.float(), dim=-1, descending=True).values.numpy()
-            of = clear[len(out)] if x.dim() == 2 else clear[len(out), len(x) - 1 : len(x)]  # the router: every position; the attention: the newest
-            of[...] = np.minimum(of, (v[..., k - 1] - v[..., k]) / np.abs(v[..., 0]))
-        return topk(x, k, **kw)
+    def tell(x, gap):
+        of = clear[len(out)] if x.dim() == 2 else clear[len(out), len(x) - 1 : len(x)]
+        of[...] = np.minimum(of, gap)
 
-    ref.wr_write, torch.topk = forced_write, watched_topk
-    try:
+    ref.wr_write = forced_write
+    with watched_topk(tell):
         model.forward(TOKENS)
-    finally:
-        torch.topk = topk
     kinds = [{"M": "GDP", "*": "attention"}[mixer] + {None: "", "-": ", dense", "E": ", MoE"}[ffn] for mixer, _, ffn, _ in model.blocks]
     return kinds, np.stack(out), ref.head_logits(model.h, model.ck.get("output.weight")).numpy(), clear
+
+
+def size(x):
+    """The root mean square of each row"""
+    return np.sqrt((x.reshape(len(x), -1).astype(np.float64) ** 2).mean(1))
 
 
 def test_reference():
@@ -137,12 +177,11 @@ def test_reference():
         (dump["position"] == np.repeat(np.arange(len(TOKENS)), len(streams))).all())
     kinds, want, wanted_logits, clear = reference(streams)
     # The two add in other orders. So a few values of a block come out as the next number of BF16 or E4M3, and with them, a little, all that is
-    # made of them. The reference is as far from itself when its sums run backwards: up to 0.9% of a stream's size, and 1.2% when its
-    # library functions are wrong in the last place. Where a choice is a tie, the two may choose differently.
-    size = lambda x: np.sqrt((x.astype(np.float64) ** 2).mean((1, 2)))
+    # made of them; most where the largest value of a scale's block is one of them. The reference is as far from itself, and at the same
+    # positions, when its sums run backwards: up to 2.2% of a stream's size. Where a choice is a tie, the two may choose differently.
     for b, kind in enumerate(kinds):
         off, tie = size(streams[b] - want[b]) / size(want[b]), clear[b] < 1e-5
-        say(f"block {b} ({kind}) against the reference", off[~tie].max() < 0.02 and tie.sum() <= 3,
+        say(f"block {b} ({kind}) against the reference", off[~tie].max() < 0.03 and tie.sum() <= 3,
             f"{(streams[b] == want[b]).mean():.0%} of the values are the same; the streams of a position are at most {off[~tie].max():.1%} off"
             + (f" ({tie.sum()} positions with a tie left out)" if tie.any() else ""))
     near("the logits against the reference", logits, wanted_logits, 2e-3)
@@ -234,6 +273,170 @@ def test_mixed(programs=12, seed=6):
             f"{wrong} positions have other logits; " + ", ".join(f"{b} {a}" for a, b in calls.items()))
 
 
+def with_drafts(e, tokens, logits, stop, prices=None, ask=False):
+    """Goes on to position `stop` of a text whose tokens are the most likely ones, in passes over the next token and the drafts after it,
+    as serve.py does: the drafts up to the first wrong one stay. How many did in each pass, and in how many places a pass gave other
+    tokens or logits than those of one position after the other. If the logits are not asked for: the largest one, and those of a
+    position's draft and of another token."""
+    g, kept, wrong = np.random.default_rng(1), [], 0
+    while (at := lib.stbl_pos(e.m)) < stop:
+        drafts = e.draft(tokens[at], prices and prices(g))[: stop - at - 1]
+        after, got = e.step_n(tokens[at : at + 1] + drafts, ask)
+        k = 0
+        while k < len(drafts) and drafts[k] == after[k]:
+            k += 1
+        want = logits[at : at + k + 1]
+        if ask:
+            wrong += (got[: k + 1] != want).any(1).sum()
+        else:
+            top, some = np.empty(8, np.float32), np.empty(16, np.float32)
+            rows = np.repeat(np.arange(k + 1, dtype=np.int32), 2)
+            which = np.int32([t for j in range(k + 1) for t in ((drafts + [7])[j], g.integers(len(want[0])))])
+            if lib.stbl_top1(e.m, top.ctypes.data) == len(after):  # (-1 with STBL_HEAD_SCREEN=0)
+                e._did(lib.stbl_logit_at(e.m, len(rows), rows.ctypes.data, which.ctypes.data, some.ctypes.data))
+                wrong += (top[: k + 1] != want.max(1)).sum() + (some[: len(rows)] != want[rows, which]).sum()
+        wrong += after[: k + 1] != tokens[at + 1 : at + k + 2]
+        e._did(lib.stbl_rollback(e.m, k + 1))
+        kept.append(k)
+    return kept, wrong
+
+
+def test_drafter():
+    """Every row that the draft head's layer computes, against the reference from the same hidden states"""
+    import torch
+
+    path = os.path.join(tempfile.mkdtemp(prefix="stbl-test-"), "rows")
+    e = Engine(256, 128, STBL_DSPARK="1", STBL_ML5_MTP_TRACE=path)
+    e.prefill([int(t) for t in np.random.default_rng(11).integers(0, 1024, 64)])
+    token, drafts = e.step(TOKENS[:3])[0][-1], []
+    for _ in range(12):
+        drafts.append(e.draft(token))
+        after = e.step_n([token] + drafts[-1])[0]
+        k = next((k for k, t in enumerate(drafts[-1]) if t != after[k]), 3)
+        lib.stbl_rollback(e.m, k + 1)
+        token = after[k]
+    e.close()
+    with open(path, "rb") as f:
+        data = f.read()
+    os.remove(path)
+    os.rmdir(os.path.dirname(path))
+    ref, model = ref_model()
+    model.get, ref.mxfp4_weight = functools.cache(model.get), functools.cache(ref.mxfp4_weight)  # (reading and unpacking the experts is most of the work)
+    mtp, at, rounds, seen = ref.MtpDrafter(model), 0, iter(drafts), {"the text's": [], "a first draft's": [], "a later draft's": []}
+    same_token, below = 0, []
+    while at < len(data):  # a call of the layer: its first position, the rows, their kind (0, or 1 + the draft's number), their tokens, h, and what came out
+        p0, n, kind = np.frombuffer(data, "<i4", 3, at)
+        ids = np.frombuffer(data, "<i4", n, at + 12).tolist()
+        h, out = np.frombuffer(data, "<f4", 2 * n * 3072, at + 12 + 4 * n).reshape(2, n, 3072)
+        at += 12 + 4 * n + 8 * n * 3072
+        want = mtp.layer(int(p0), ids, torch.from_numpy(h.copy()).to(torch.bfloat16)).float().numpy()
+        seen[list(seen)[min(kind, 2)]] += (size(out - want) / size(want)).tolist()
+        if kind:
+            drafted = next(rounds) if kind == 1 else drafted
+            logits = mtp.head(torch.from_numpy(out.copy()).to(torch.bfloat16))[0].numpy()
+            same_token += logits.argmax() == drafted[kind - 1]
+            below.append(logits.max() - logits[drafted[kind - 1]])
+    # Most rows have the same bits. In some a rounding tips a scale, which changes the row by about 2%, or one of the 16 positions or the 10
+    # experts that it takes: scores of 0 are often equal. With its sums taken backwards the reference leaves itself in the same rows.
+    off = np.array(sum(seen.values(), []))
+    say("the rows against the reference", (off == 0).mean() > 0.4 and (off < 0.03).mean() > 0.8 and off.max() < 0.4,
+        f"{', '.join(f'{sum(o == 0 for o in v)} of {len(v)} of {k}' for k, v in seen.items())} have the same bits; {(off < 0.03).sum()} of all are at most 3% off, the others {off.max():.0%}")
+    # (the draft's output head has fewer bits than the reference's)
+    say("a draft is the reference's most likely token, or one next to it", same_token >= 0.9 * len(below) and max(below) < 1,
+        f"{same_token} of {len(below)} are; the logits of the others are at most {max(below):.2f} smaller")
+
+
+def test_drafts():
+    start = [int(t) for t in np.random.default_rng(12).integers(0, 1024, 40)]
+    e = Engine(256)
+    after, logits = e.step(start)
+    tokens, logits = start + after[-1:], [logits]
+    while len(tokens) < 256:
+        after, more = e.step(tokens[-1:])
+        tokens, logits = tokens + after, logits + [more]
+    e.close()
+    logits = np.concatenate(logits)
+    for text, ask, prices, settings in (
+            ("three drafts a pass", False, False, {}),
+            ("three drafts a pass, and all the logits asked for", True, False, {}),
+            ("as many drafts as are worth it", False, True, {}),
+            ("the same, with the drafts of the whole MXFP6 head beside them", False, True, {"STBL_DS_SCREEN": "2", "STBL_HEAD_SCREEN": "2"}),
+            ("the same, with too many candidates for the drafts", False, True, {"STBL_DS_SCREEN_C": "9"}),
+            ("the same, without the screens", False, True, {"STBL_DS_SCREEN": "0", "STBL_HEAD_SCREEN": "0"}),
+            ("the same, by the BF16 head alone", False, True, {"STBL_DS_HEAD8": "0"}),
+            ("up to seven drafts a pass", False, True, {"STBL_MTP_DRAFTS": "7"})):
+        e = Engine(256, 100, STBL_DSPARK="1", **settings)
+        e.step_n(start[:8], False), e.step(start[8:11]), e.step_n(start[11:16], False), e.step_n(start[16:24], False), e.step(start[24:])
+        # what a pass takes by the draft rule's reckoning: from a price at which no draft is worth it to one for all of them
+        kept, wrong = with_drafts(e, tokens, logits, 250, (lambda g: (10 ** g.uniform(-3.5, -1), 10 ** g.uniform(-4, -2.5))) if prices else None, ask)
+        stats = np.zeros(9, np.uint64)
+        lib.stbl_head_screen_stats(e.m, 0, stats.ctypes.data)
+        e.close()
+        say(f"{text}: the tokens and logits of one position after the other", wrong == 0 and stats[8] == 0 and sum(kept) > 20,
+            f"210 tokens in {len(kept)} passes, {sum(kept)} of them drafts; {wrong} wrong" + (f"; {stats[7]} of {stats[6]} passes needed the whole head" if stats[6] else ""))
+
+
+def test_draft_states():
+    """Whatever way the engine came to a position, the draft head has the same state there. (So has the trunk, or its logits would differ, but
+    for old rows in the convolution's rings, which nothing reads again.)"""
+    g = np.random.default_rng(13)
+    tokens = [int(t) for t in g.integers(0, 1024, 400)]
+
+    def ended(e):  # the drafts from there, and the state's part for the draft head: of each position 256 BF16 and 132 float, and the newest one's h
+        d, s = e.draft(tokens[lib.stbl_pos(e.m)]), e.save()
+        n = next(n for n in range(5, 64) if s[-8 * n - 8 :][:8].tobytes() == n.to_bytes(8, "little"))  # (then the draft rule's numbers, after their count)
+        return d, s[: -8 * n - 8][-(300 * (128 + 132) + 3073) * 4 :]
+
+    def one(e):
+        e.step(tokens[:300])
+
+    def several(e):
+        while (at := lib.stbl_pos(e.m)) < 300:
+            n = min(300 - at, int(g.integers(1, 9)))
+            more = int(g.integers(0, 9 - n))
+            e.step_n(tokens[at : at + n] + [5] * more, False)
+            lib.stbl_rollback(e.m, n)
+
+    def drafts_between(e):
+        while (at := lib.stbl_pos(e.m)) < 300:
+            d = e.draft(tokens[at]) if at > 1 and g.integers(3) else [1, 2]
+            e.step_n(tokens[at : at + 1] + d, False)
+            lib.stbl_rollback(e.m, 1)
+
+    def prefills(e):
+        e.prefill(tokens[:100])
+        e.draft(tokens[100])
+        e.step_n(tokens[100:103] + [5] * 4, False), lib.stbl_rollback(e.m, 3)
+        e.prefill(tokens[103:290])
+        e.step(tokens[290:292])
+        e.step_n(tokens[292:300], False)
+
+    def loaded(e):
+        e.prefill(tokens[:70])
+        e.step_n(tokens[70:73] + [5] * 4, False), lib.stbl_rollback(e.m, 3)
+        state = e.save()
+        lib.stbl_reset(e.m)
+        e.step(tokens[200:210])
+        e.load(state)
+        e.step_n(tokens[73:80], False)
+        e.prefill(tokens[80:300])
+
+    first = None
+    for text, way, settings in (("one position after the other", one, {}), ("up to 8 at once, some of them taken back", several, {}),
+                                ("with drafts between", drafts_between, {}), ("by prefills", prefills, {}),
+                                ("by prefills, 8 rows of the draft head at a time", prefills, {"STBL_ML5_MTP_PF": "0"}),
+                                ("by prefills of at most 90 positions, 40 at a time", prefills, {"STBL_PREFILL_MAX": "90", "STBL_PF_SUB": "40"}),
+                                ("from a saved state", loaded, {})):
+        e = Engine(400, 300, STBL_DSPARK="1", **settings)
+        way(e)
+        d, state = ended(e)
+        first = first or (d, state)
+        if way is not one:
+            say(f"300 positions {text}: the same drafts, and the same state of the draft head", d == first[0] and (state == first[1]).all(),
+                f"{d}, {(state != first[1]).sum()} of {len(state)} bytes differ")
+        e.close()
+
+
 def test_sessions():
     g = np.random.default_rng(7)
     tokens, other = [[int(t) for t in g.integers(0, 1024, n)] for n in (320, 90)]
@@ -279,30 +482,31 @@ def test_sampling():
     sys.path.insert(0, STBL)
     import serve
 
-    e, g = Engine(), np.random.default_rng(8)
-    cap = lib.stbl_sample_gpu(e.m, 0, None, 0, 0, 1.0, 0, None, None, None, None, None)
-    say("the model can give a pick's candidates", cap > 0)
-    cnt, info, tok, y, u = np.zeros(8, np.int32), np.zeros(4, np.int32), np.zeros((8, cap), np.int32), np.zeros((8, cap), np.float32), np.zeros((8, cap))
-    for n in range(1, 9):
-        for T, k, p in (1, 0, 1), (0.3, 0, 1), (0.8, 40, 0.95):
-            s = serve.Sampler(T, k, p, int(g.integers(2**63)), n % 3)
-            at, logits, after = lib.stbl_pos(e.m) + np.arange(1, n + 1), np.empty((n, e.vocab), np.float32), np.empty(n, np.int32)
-            e._did(lib.stbl_step_n(e.m, (ctypes.c_int * n)(*g.integers(0, 1024, n).tolist()), n, None, after.ctypes.data))
-            e._did(lib.stbl_sample_gpu(e.m, n, at.ctypes.data, s.seed, s.choice, s.T, s.k, *(a.ctypes.data for a in (cnt, tok, y, u, info))))
-            e._did(lib.stbl_sample_logits(e.m, n, logits.ctypes.data))
-            picks = [(s.pick_from(tok[j, :c], y[j, :c], u[j, :c]), s.pick(logits[j], int(at[j]))) for j, c in enumerate(cnt[:n])]
-            say(f"{n} positions, T {T}" + (f", top_k {k}, top_p {p}" if k else ""), all(a == b for a, b in picks) and (logits.argmax(1) == after).all(),
-                f"{cnt[:n].min()} to {cnt[:n].max()} candidates; the tokens {[a for a, _ in picks]}")
-    e.close()
-    say("a closed model leaves no buffer", lib.mtl_allocated() == 0)
+    for text, settings in ("the whole head", {}), ("the draft head there, so the screened head", {"STBL_DSPARK": "1"}):
+        e, g = Engine(**settings), np.random.default_rng(8)
+        cap = lib.stbl_sample_gpu(e.m, 0, None, 0, 0, 1.0, 0, None, None, None, None, None)
+        say(f"{text}: the model can give a pick's candidates", cap > 0)
+        cnt, info, tok, y, u = np.zeros(8, np.int32), np.zeros(4, np.int32), np.zeros((8, cap), np.int32), np.zeros((8, cap), np.float32), np.zeros((8, cap))
+        for n in range(1, 9):
+            for T, k, p in (1, 0, 1), (0.3, 0, 1), (0.8, 40, 0.95):
+                s = serve.Sampler(T, k, p, int(g.integers(2**63)), n % 3)
+                at, logits, after = lib.stbl_pos(e.m) + np.arange(1, n + 1), np.empty((n, e.vocab), np.float32), np.empty(n, np.int32)
+                e._did(lib.stbl_step_n(e.m, (ctypes.c_int * n)(*g.integers(0, 1024, n).tolist()), n, None, after.ctypes.data))
+                e._did(lib.stbl_sample_gpu(e.m, n, at.ctypes.data, s.seed, s.choice, s.T, s.k, *(a.ctypes.data for a in (cnt, tok, y, u, info))))
+                e._did(lib.stbl_sample_logits(e.m, n, logits.ctypes.data))
+                picks = [(s.pick_from(tok[j, :c], y[j, :c], u[j, :c]), s.pick(logits[j], int(at[j]))) for j, c in enumerate(cnt[:n])]
+                say(f"{n} positions, T {T}" + (f", top_k {k}, top_p {p}" if k else ""), all(a == b for a, b in picks) and (logits.argmax(1) == after).all(),
+                    f"{cnt[:n].min()} to {cnt[:n].max()} candidates, from {['the screen', 'the whole head'][min(info[0], 1)]}; the tokens {[a for a, _ in picks]}")
+        e.close()
+        say("a closed model leaves no buffer", lib.mtl_allocated() == 0)
 
 
 # ---- the programs, each in a process of its own
 
 
-def program(d, *args):
-    """`stblarge` with these arguments; what it writes stays in d"""
-    env = {**os.environ, "HOME": d, "XDG_STATE_HOME": d, "STBL_IMAGE_INSTALL": "0"}
+def program(d, *args, **settings):
+    """`stblarge` with these arguments and settings (STBL_*); what it writes stays in d"""
+    env = {**os.environ, "HOME": d, "XDG_STATE_HOME": d, "STBL_IMAGE_INSTALL": "0", **settings}
     with open(os.path.join(d, "log"), "ab") as log:
         return subprocess.Popen([sys.executable, os.path.join(STBL, "cli.py"), *args], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log)
 
@@ -344,22 +548,23 @@ def test_run():
             want = answer(e, ids, 24, tok.eos_ids)
             if min(want) < 38:
                 continue  # (a special token, which `run` does not show as text)
-            p = program(d, "run", CKPT, "-p", text, "-n", "24", "--ctx", "1024", "--state-dir", d)
+            how, settings = (("with the draft head", {}), ("without it", {"STBL_DSPARK": "0"}))[tried]
+            p = program(d, "run", CKPT, "-p", text, "-n", "24", "--ctx", "1024", "--state-dir", d, **settings)
             out = p.communicate()[0].decode()
-            say(f"run: the answer to a prompt of {len(ids)} tokens", p.returncode == 0 and out == tok.decode(want) + "\n", f"{out!r}, exit status {p.returncode}")
+            say(f"run {how}: the answer to a prompt of {len(ids)} tokens", p.returncode == 0 and out == tok.decode(want) + "\n", f"{out!r}, exit status {p.returncode}")
             if (tried := tried + 1) == 2:
                 break
     e.close()
 
 
 @contextlib.contextmanager
-def server(d):
+def server(d, **settings):
     """`stblarge serve` on a port of its own, until the block ends: how to ask it (the status and the answer; a request without
     content is a GET), and how to stop it"""
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    p = program(d, "serve", CKPT, "--port", str(port), "--ctx", "1024", "--state-dir", d, "--reserve", "0")
+    p = program(d, "serve", CKPT, "--port", str(port), "--ctx", "1024", "--state-dir", d, "--reserve", "0", **settings)
 
     def ask(path, **request):
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
@@ -389,47 +594,50 @@ def server(d):
 
 
 def test_serve():
+    tok, chat = frontend()
     import serve
 
-    tok, chat = frontend()
     e, g, text = Engine(1024, 96), np.random.default_rng(10), prompts(11)
-    system = {"role": "system", "content": " ".join(next(text) for _ in range(3))}
-    with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
-        with server(d) as (ask, stop):
-            told = {"a": [], "b": [], "c": []}  # conversations by turns: the server saves the state of one and loads the other's
-            for turn, (who, n) in enumerate([("a", 90), ("b", 5), ("c", 200), ("a", 3), ("b", 70), ("a", 1), ("c", 9)]):
-                new = [int(t) for t in g.integers(38, 1024, n)]
-                _, r = ask("/v1/stbl/turn", conversation_id=who, ids=new, max_tokens=10, new=not told[who])
-                want = answer(e, told[who] + new, 10, tok.eos_ids)
-                say(f"serve: turn {turn + 1}, {n} tokens more in the conversation {who} of {len(told[who])}", r["ids"] == want, f"{r['ids']}")
-                told[who] += new + want + ([] if want[-1] in tok.eos_ids else [tok.eos_token_id])
-            for T, k, p in (0, 0, 1), (1, 0, 1), (0.7, 40, 0.9):  # chats, which go on with other words
-                messages = [system]
-                for turn in range(3):
-                    messages += [{"role": "user", "content": next(text)}]
-                    ids, seed = chat.encode_ids(messages), int(g.integers(2**31))
-                    asked = dict(messages=messages, max_tokens=12, temperature=T, top_p=p, seed=seed, stbl_ids=True, **{"top_k": k} if k else {})
-                    _, r = ask("/v1/chat/completions", **asked)
-                    st, want = r["stbl"], answer(e, ids, 12, tok.eos_ids, serve.Sampler(T, k, p, seed) if T else None)
-                    on_gpu = st.get("sample_gpu", {}).get("rounds", 0)
-                    say(f"serve: T {T}{f', top_k {k}, top_p {p}' if k else ''}: the answer to a chat of {len(ids)} tokens ({st['how']})",
-                        st["ids"] == want and on_gpu == (len(want) - 1 if T else 0), f"{st['ids']}, {on_gpu} of them picked on the GPU")
-                    _, parts = ask("/v1/chat/completions", stream=True, **asked)
-                    say("  streamed, the same", parts[-1]["stbl"]["ids"] == want, f"{len(parts)} parts")
-                    messages += [{"role": "assistant", "content": r["choices"][0]["message"]["content"] or "a"}]
-            status = stop()
-            say("serve: ends when it is told to", status == 0, f"exit status {status}")
-        with server(d) as (ask, stop):
-            messages = [system, {"role": "user", "content": next(text)}]
-            ids = chat.encode_ids(messages)
-            _, r = ask("/v1/chat/completions", messages=messages, max_tokens=12, stbl_ids=True)
-            say(f"serve: started again, a chat of {len(ids)} tokens ({r['stbl']['how']})", r["stbl"]["ids"] == answer(e, ids, 12, tok.eos_ids), f"{r['stbl']['ids']}")
-            for _ in range(100):
-                if (warmed := ask("/v1/stbl/stats")[1]["warmed"]) > 0:
-                    break
-                time.sleep(0.1)
-            say("  it reads the experts again that it had in its cache", warmed > 0, f"{warmed}")
-            stop()
+    for how, settings in ("with the draft head", {}), ("without it", {"STBL_DSPARK": "0"}):
+        system = {"role": "system", "content": " ".join(next(text) for _ in range(3))}
+        with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
+            with server(d, **settings) as (ask, stop):
+                told = {"a": [], "b": [], "c": []}  # conversations by turns: the server saves the state of one and loads the other's
+                for turn, (who, n) in enumerate([("a", 90), ("b", 5), ("c", 200), ("a", 3), ("b", 70), ("a", 1), ("c", 9)]):
+                    new = [int(t) for t in g.integers(38, 1024, n)]
+                    _, r = ask("/v1/stbl/turn", conversation_id=who, ids=new, max_tokens=10, new=not told[who])
+                    want = answer(e, told[who] + new, 10, tok.eos_ids)
+                    say(f"serve {how}: turn {turn + 1}, {n} tokens more in the conversation {who} of {len(told[who])}", r["ids"] == want, f"{r['ids']}")
+                    told[who] += new + want + ([] if want[-1] in tok.eos_ids else [tok.eos_token_id])
+                for T, k, p in (0, 0, 1), (1, 0, 1), (0.7, 40, 0.9):  # chats, which go on with other words
+                    messages = [system]
+                    for turn in range(3):
+                        messages += [{"role": "user", "content": next(text)}]
+                        ids, seed = chat.encode_ids(messages), int(g.integers(2**31))
+                        asked = dict(messages=messages, max_tokens=12, temperature=T, top_p=p, seed=seed, stbl_ids=True, **{"top_k": k} if k else {})
+                        _, r = ask("/v1/chat/completions", **asked)
+                        st, want = r["stbl"], answer(e, ids, 12, tok.eos_ids, serve.Sampler(T, k, p, seed) if T else None)
+                        rounds = st.get("sample_gpu", {}).get("rounds", 0)
+                        say(f"  T {T}{f', top_k {k}, top_p {p}' if k else ''}: the answer to a chat of {len(ids)} tokens ({st['how']})",
+                            st["ids"] == want and rounds == (st["passes"] if T else 0), f"{st['ids']}, {len(want)} tokens in {st['passes']} passes, {rounds} of them picked on the GPU")
+                        _, parts = ask("/v1/chat/completions", stream=True, **asked)
+                        say("  streamed, the same", parts[-1]["stbl"]["ids"] == want, f"{len(parts)} parts")
+                        messages += [{"role": "assistant", "content": r["choices"][0]["message"]["content"] or "a"}]
+                status = stop()
+                say("  it ends when it is told to", status == 0, f"exit status {status}")
+                with open(os.path.join(d, "log")) as log:
+                    say(f"  the draft head was {'not ' if settings else ''}there", ("MTP draft head" in log.read()) != bool(settings))
+            with server(d, **settings) as (ask, stop):
+                messages = [system, {"role": "user", "content": next(text)}]
+                ids = chat.encode_ids(messages)
+                _, r = ask("/v1/chat/completions", messages=messages, max_tokens=12, stbl_ids=True)
+                say(f"  started again, a chat of {len(ids)} tokens ({r['stbl']['how']})", r["stbl"]["ids"] == answer(e, ids, 12, tok.eos_ids), f"{r['stbl']['ids']}")
+                for _ in range(100):
+                    if (warmed := ask("/v1/stbl/stats")[1]["warmed"]) > 0:
+                        break
+                    time.sleep(0.1)
+                say("  it reads the experts again that it had in its cache", warmed > 0, f"{warmed}")
+                stop()
     e.close()
 
 
@@ -440,7 +648,8 @@ def test_memory():
     say("a closed model leaves no buffer", lib.mtl_allocated() == 0)
     for text, ctx, slots, settings in (("every expert in the cache", 256, 96, {}), ("the smallest --ctx for the tokens", len(TOKENS), 65, {}),
                                        ("a --ctx of 32768", 32768, 65, {}), ("an expert cache of at most 0.25 GiB", 256, 0, {"STBL_CACHE_MAX_GIB": "0.25"}),
-                                       ("one that may take what is there", 256, 0, {}), ("less 1 GiB (--reserve 1)", 256, 0, {"STBL_CACHE_RESERVE_GIB": "1"})):
+                                       ("one that may take what is there", 256, 0, {}), ("less 1 GiB (--reserve 1)", 256, 0, {"STBL_CACHE_RESERVE_GIB": "1"}),
+                                       ("the draft head too", 256, 0, {"STBL_DSPARK": "1"})):
         e = Engine(ctx, slots, **settings)
         held = lib.mtl_allocated()
         same(f"{text}: the same logits", e.step(TOKENS)[1], logits)

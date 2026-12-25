@@ -51,7 +51,7 @@ def _prototypes():
     for path in sorted(sum((glob.glob(os.path.join(STBL, d, "*.h")) for d in (".", "core", "models/*", "metal", "metal/shim")), [])):
         text = re.sub(r"//[^\n]*|/\*.*?\*/", " ", open(path, encoding="utf-8").read(), flags=re.S)
         _TYPES.update({t: ctypes.c_int for t in re.findall(r"typedef enum \w*\s*\{[^}]*\}\s*(\w+)\s*;", text)})
-        _TYPES.update({t: ctypes.c_void_p for t in re.findall(r"typedef struct \w+\s*\*\s*(\w+)\s*;", text)})
+        _TYPES.update({t: ctypes.c_void_p for t in re.findall(r"typedef struct \w+\s*\*\s*(\w+)\s*;|typedef void \(\*(\w+)\)", text) for t in t if t})
         _TYPES.update({t: _TYPES[b] for b, t in re.findall(r"typedef ([\w ]+?) (\w+)\s*;", text) if b in _TYPES})
         for ret, name, args in re.findall(r"\b((?:const\s+|unsigned\s+(?:long\s+long\s+)?)?\w*\s*\**)\s*\b((?:stbl_|cuda[A-Z]|cu[A-Z]|mtl_)\w*)\s*\(([^()]*)\)\s*;", text):
             args = [re.sub(r"=.*|\[\w*\]", lambda m: "*" if m[0][0] == "[" else "", " ".join(a.split())) for a in args.split(",")]
@@ -183,6 +183,11 @@ def e4m3(x):
 def e8m0(c):
     """The values of scale bytes as the kernels take them: the exponent field of a float32."""
     return (np.asarray(c, np.uint8).astype(np.uint32) << 23).view(np.float32)
+
+
+def pow2_ceil(x):
+    """The power of two at or above each float32 x > 0."""
+    return ((np.asarray(x, np.float32).view(np.uint32) + 0x7FFFFF) & 0x7F800000).view(np.float32)
 
 
 # ---- the kernels' arithmetic, bit for bit ----

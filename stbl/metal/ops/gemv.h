@@ -16,6 +16,14 @@ inline int gemv_tile(int n) { return n < 2 ? 1 : n <= 5 ? n : n == 6 ? 3 : 4; }
 inline int gemv_row() { return blockIdx.x * (blockDim.x / 8) + threadIdx_x() / 8; }
 inline int gemv_lane() { return laneIdx % 8 * 4; }  // the first of the thread's 4 lanes
 
+// warp_sum of a row's 32 lanes: each of its 8 threads gives the sums of its 4 and gets the whole
+inline float gemv_total(float4 v) {
+    v += simd_shuffle_xor(v, 4);  // lanes 16 apart
+    v += simd_shuffle_xor(v, 2);  // 8
+    v += simd_shuffle_xor(v, 1);  // 4
+    return (v.x + v.z) + (v.y + v.w);
+}
+
 // W: the weights of the thread's lanes; values<U>(t, wv) gives those of its row's 32-value blocks t to t + U - 1.
 template <int NC, int U, class W>
 inline void gemv_blocks(W w, thread device const packed_float4 *const *x, int t, thread float4 *acc) {
@@ -26,13 +34,20 @@ inline void gemv_blocks(W w, thread device const packed_float4 *const *x, int t,
     for (int u = 0; u < U; u++)
         for (int c = 0; c < NC; c++) acc[c] = fma(xv[c][u], wv[u], acc[c]);
 }
+// The sums of the thread's lanes: acc[c] += the row's products with the column x[c], of which x[c] points to the thread's first values
+template <int NC, class W>
+inline void gemv_lanes(W w, thread device const packed_float4 *const *x, int k, thread float4 *acc) {
+    // the loads of U blocks go out together: with one after another a small matrix waits for them. (More take too many registers.)
+    constexpr int U = NC == 1 ? 4 : 2;
+    int t = 0;
+    for (; t + U <= k / 32; t += U) gemv_blocks<NC, U>(w, x, t, acc);
+    for (; t < k / 32; t++) gemv_blocks<NC, 1>(w, x, t, acc);
+}
 
 // y[c][r] = the row r of W times x[c] for the columns c of a tile, xs values apart in x and ys in y. (Past the last of the n columns a
 // tile makes that one again and stores nothing.)
 template <int NC, class W>
 inline void gemv(device float *y, size_t ys, W w, device const float *x, size_t xs, int r, int k, int n, bool round_out) {
-    // the loads of U blocks go out together: with one after another a small matrix waits for them. (More take too many registers.)
-    constexpr int U = NC == 1 ? 4 : 2;
     const int c0 = blockIdx.y * NC;
     device const packed_float4 *xc[NC];  // (4 columns are a fifth faster so than with an address worked out at each load)
     float4 acc[NC];
@@ -40,16 +55,22 @@ inline void gemv(device float *y, size_t ys, W w, device const float *x, size_t 
         xc[c] = (device const packed_float4 *)(x + min(c0 + c, n - 1) * xs + gemv_lane());
         acc[c] = 0.f;
     }
-    int t = 0;
-    for (; t + U <= k / 32; t += U) gemv_blocks<NC, U>(w, xc, t, acc);
-    for (; t < k / 32; t++) gemv_blocks<NC, 1>(w, xc, t, acc);
+    gemv_lanes<NC>(w, xc, k, acc);
     for (int c = 0; c < NC; c++) {
-        float4 v = acc[c];
-        v += simd_shuffle_xor(v, 4);  // lanes 16 apart
-        v += simd_shuffle_xor(v, 2);  // 8
-        v += simd_shuffle_xor(v, 1);  // 4
-        const float a = (v.x + v.z) + (v.y + v.w);
+        const float a = gemv_total(acc[c]);
         if (gemv_lane() == 0 && c0 + c < n) y[(c0 + c) * ys + r] = round_out ? bf16r(a) : a;
     }
 }
+
+// BF16 weights
+struct Bf16Row {
+    device const packed_bfloat4 *w;
+    template <int U>
+    void values(int t, thread float4 *wv) const {
+        bfloat4 v[U];
+        for (int u = 0; u < U; u++) v[u] = w[(t + u) * 8];
+        for (int u = 0; u < U; u++) wv[u] = float4(v[u]);
+    }
+};
+inline Bf16Row bf16_row(device const bfloat *w, size_t r, int k) { return {(device const packed_bfloat4 *)(w + r * k + gemv_lane())}; }
 #endif

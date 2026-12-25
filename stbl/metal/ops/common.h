@@ -55,6 +55,8 @@ inline float block_max(float v, threadgroup float *sh) {
 }
 
 inline float e8m0(uint s) { return as_type<float>(s << 23); }
+// 2^ceil(log2(t)) by the bits of t, a normal number > 0
+inline float pow2_ceil(float t) { return as_type<float>((as_type<uint>(t) + 0x7fffffu) & 0x7f800000u); }
 
 // The value of an E4M3 code: as a half its bits mean 2^-8 of it, subnormal numbers too. (The NaN codes 0x7f and 0xff give +-480.)
 inline float e4m3_value(uint c) { return float(as_type<half>(ushort((c & 0x7f) << 7 | (c & 0x80) << 8))) * 256.f; }

@@ -1,7 +1,8 @@
 // The sampler of core/sample.cu where metal/test_ops.py does not reach it (docs/metal.md, step 4.1): its candidates after a screened forward,
-// and its errors. Nothing in the library makes a screened forward yet, for the screen (ops/head_screen.cu) has no Metal version. So this
-// program has a core/sample.cu of its own and stands in for the two functions of the screen that it calls. It takes scores that lie around
-// a head's logits, and the candidates must come out as from the logits themselves.
+// and its errors. A screen of the head (ops/head_screen.cu) gives scores within a bound of the logits, but where within it is not for a test
+// to choose. So this program has a core/sample.cu of its own, stands in for the two functions of the screen that it calls, and makes the
+// scores up, at the ends of their bounds too. The candidates must come out as from the logits themselves. (metal/test_model.py samples after
+// the library's own screen.)
 //   python3 stbl/metal/test_programs.py sample    builds this program and runs it
 #include "core/sample.cu"
 
