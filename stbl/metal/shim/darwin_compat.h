@@ -28,7 +28,7 @@ FILE *stbl_fopen(const char *path, const char *mode);
 #endif
 
 // The memory that core/engine_load.cu sizes the expert cache from: MemAvailable within what Metal allows (metal/mem_runtime.mm).
-extern "C" int64_t mtl_cache_memory(int64_t available, int64_t headroom);
+extern "C" int64_t mtl_cache_memory(int64_t available, int64_t headroom, int64_t asked);
 
 // posix_fadvise, which macOS does not have. POSIX_FADV_DONTNEED: the range's whole pages leave the page cache (written first when
 // they are dirty). The other hints do nothing.

@@ -11,7 +11,7 @@ STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Met
 | 1 | 不带 GPU 的 Mac 主机端：构建、`doctor`、读盘模块、内存估算 | M | 步骤 1.1 到 1.7 已完成。退出标准 E1 还差 `scripts/cmp_build.sh`，它要有 CUDA 工具链 |
 | 2 | Metal 上的 CUDA runtime（shim） | M | 已完成 |
 | 3 | NemoChonk 的解码与预填，结果正确 | L | 步骤 3.1a 到 3.1g、3.3、3.4、E3a 和 3.2 的 CPU 一侧已完成；其他步骤还没做 |
-| 4 | Mac 上的 `run` 与 `serve` | M | 步骤 4.1 和 4.2 已完成；其他步骤还没做 |
+| 4 | Mac 上的 `run` 与 `serve` | M | 步骤 4.1 到 4.3 已完成；步骤 4.4 还没做 |
 | 5 | 速度 | L | 未开始 |
 | 6 | 更多模型 | 每个 L | 未开始 |
 
@@ -101,7 +101,7 @@ xcrun metal --version
 |---|---|
 | 离线构建：`xcrun -sdk macosx metal -std=metal3.1 -c kernel.metal -o kernel.air`，再 `xcrun -sdk macosx metallib kernel.air -o kernel.metallib` | 两条命令都按原样运行，并生成了库。 |
 | `bfloat` 的加载、转换与存储（Metal Shading Language 3.1） | 已编译 |
-| 8 乘 8 的 `simdgroup_matrix`，元素类型为 `half`、`float`、`bfloat` | 已编译 |
+| 8 乘 8 的 `simdgroup_matrix`，元素类型为 `half`、`float`、`bfloat` | 已编译。元素为 `float` 时，乘积的各项一个接一个地用融合运算相加：`c = fma(a[k], b[k], c)`，k = 0、1、2……，在这台 Mac 上逐位如此（`metal/test_math.cpp`，步骤 4.3）。语言规范没有说这些函数怎样舍入。 |
 | `atomic<float>` 的 `fetch_add`；32 位 `atomic_fetch_max` | 已编译 |
 | `simd_shuffle_xor`、`simd_shuffle_down`、`simd_broadcast`、`simd_ballot`、`simd_sum`、前缀和 | 已编译 |
 | `fma`、`precise::exp`、`precise::tanh`、`precise::log`、`precise::sin`、`rsqrt` | 已编译 |
@@ -286,7 +286,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 **在 Mac 上**，选项和变量都一样，`engine_load.cu` 里定缓存大小的那一块也保留，只加了一行带条件编译的代码。缓存拿到三个数里最小的（`metal/mem_runtime.mm` 的 `mtl_cache_memory`）：
 
 - 系统可用的内存减去留白。可用的内存是空闲页、文件页和 purgeable 页之和，与 Linux 上的含义一致（关于它们测了什么，见阶段 0 第 10 项）；
-- Metal 的工作集（测的这台 Mac 上是 24.96 GiB，第 3.2 节）减去引擎已经占用的，再减去 1 GiB，留给缓存之后才分配的 buffer。对文本来说这绰绰有余：步骤 3.4 的小模型在缓存之后只分配 58 MiB，与 `--ctx` 无关；换成 M1 的词表，引擎分配 78 MiB，带草稿头时是 79，草稿头自己的 buffer 在缓存之前就有了（步骤 4.2）。图片要多少，还不知道；
+- Metal 的工作集（测的这台 Mac 上是 24.96 GiB，第 3.2 节）减去引擎已经占用的，再减去 1.5 GiB，留给缓存之后才分配的 buffer，还要减去 `--reserve`、`run` 和 `serve` 在引擎自己的留白之外要求空出的内存，最多 5 GiB。文本只用其中很少一点：步骤 3.4 的小模型在缓存之后只分配 58 MiB，与 `--ctx` 无关；换成 M1 的词表，引擎分配 78 MiB，带草稿头时是 79，草稿头自己的 buffer 在缓存之前就有了（步骤 4.2）。其余的留给图片。M1 的视觉塔在第一张图到来时打开，占 3.11 GiB，编码时最多再占 0.3 GiB（步骤 4.3）。缓存是一整块 buffer，借不出内存，所以没有这些空间时，图片会被拒绝；
 - Metal 单个 buffer 的上限（这台 Mac 上是 18.72 GiB），因为缓存是一整块 buffer。
 
 载入时会打印一行，写出这几个数。此外：
@@ -318,7 +318,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 4. **Metal 在哪些地方给出与 CUDA 相同的比特。** M1 的核函数把每个求和的顺序按 lane 逐个固定下来。`kernels_ml5_mx.cu` 里的注释说：一个 warp 的第 l 个 lane，沿 i = l、l + 32、… 做 FMA 链，然后 warp 做 xor 蝶形归约，步长 16、8、4、2、1。这块 GPU 上的 SIMD-group 同样是 32 个 lane 宽，而且 `simd_shuffle_xor` 编译通过了，所以同样的顺序可以用 Metal 写出来。只用 IEEE 运算（加、乘、`fma`、正确舍入的除法与平方根、类型转换）的核函数，就可以给出与它的 CUDA 对应版本相同的比特。不要求两边一致的，是库函数：M1 的核函数文件里 `expf` 调了 10 次，`rsqrtf` 7 次，`exp2f` 3 次，`tanhf` 2 次，`log1pf` 1 次，而这次构建用到的共享 ops 里 `expf` 29 次，`rsqrtf` 6 次，`exp2f` 4 次（源码里的调用处数）。Makefile 没有用 fast math，所以 CUDA 这边用的是精确版的库。CUDA 核函数里写了乘和加而没用显式内建函数的地方，编译器可能把它们融合了；DGX Spark 构建的 SASS 能说明它有没有融合（`scripts/cmp_build.sh` 已经会读 SASS）。把每个这样的函数，用同样的输入在 DGX Spark 和 Mac 上各跑一遍（在能把函数单独拿出来的地方，对 2^32 个 float 全部跑），然后比较。*完成标志：* 下面两种结果之一，都写在这里。对 M1 调的每个函数，比特都一致：移植就以 DGX Spark 上 `main` 的 token 为目标，直接检查“Same output”。不一致：Mac 版本有自己的输出，对照官方实现检查（第 7 节），并把有差异的函数列在这里。**目前：** 两边的库函数是不同的函数。CUDA 的文档（[Mathematical Functions](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/mathematical-functions.html)）允许 `expf`、`tanhf` 和 `rsqrtf` 有 2 个末位单位的误差，`log1pf` 有 1 个，所以它们不一定给出最近的值，给出的是哪一个只有 DGX Spark 能说明。Metal 的规范允许 `exp` 差 4 个单位、`tanh` 差 5 个。所以 Metal 核函数用自己的函数，只由 IEEE 运算组成（`metal/ops/math.h`）：它们的比特不随 Mac 而变，CPU 也能算出同样的比特。IEEE 运算在测过的这台 Mac 上确实给出最近的值（`metal/test_math.cpp`：平方根、`rsqrt`、`1 / x` 和 `x / 448` 对全部 2^32 个 float；`+ - * /` 和 `fma` 各对 1 亿个数）。其中还剩一处差别：这块 GPU 把小于 2^-126 的数当作 0，而 CUDA 默认保留它们。同一份文档还说，`nvcc` 默认会把乘和加融合，所以 CUDA 核函数依赖这一点的地方，Metal 核函数写成 `fma`。
 5. **4 位解码核函数。** 见第 3.6 节。可以试的：在结果仍然精确的地方用打包的算术（一个 E2M1 值与一个 E4M3 值的乘积最多 6 位有效数字，所以在 `half` 里是精确的）、每个值更少的指令、在一步的各个位置上用 `simdgroup_matrix`（`kMaxPos` 是 8）、每个 threadgroup 处理更多行，以及 Xcode 里的 GPU 计数器。*完成标志：* 一个达到只读核函数 70% 或更高的核函数（这是建议的门槛），或者能解释这个上限的计数器数据。**已有答案**（3.6 节）：被选中的专家的乘积读到 82%。它解一个编码用的移位更少，而且一个 SIMD-group 有 4 行，共用读到的激活。
 6. **版本。** 最低的 macOS、Xcode 和 Metal 语言版本，以及最低的 Apple GPU family（这台 Mac 有 apple7 和 apple8）。在只装了 Command Line Tools 的 Mac 上，`makeLibrary(source:)` 能不能用？如果能，构建里就可以不要 Xcode（第 9 节问题 4）。*完成标志：* 写明的最低版本，以及在这个版本上跑过的测试。
-7. **GPU 时间上限。** 一个 command buffer 最长能跑多久，macOS 才会把它停掉；显示器与它共用 GPU。它决定预填怎么切分。*完成标志：* 实测的最长安全时长，以及切分的规则。**已有答案**（3.8 节）：command buffer 的长短没有影响，最长试到 0.5 s。要紧的是一个 threadgroup 跑多久：10 ms 以内，88 个 command buffer 一个都没有被停；400 个 threadgroup、每个 30 或 100 ms 时，15 个停了 3 个。规则：一个 threadgroup 最多跑 3 ms，这样显示器等得也短。所以，如果一个核函数的线程要逐个走过预填的各个位置（Gated DeltaProduct 的核函数就是这样），一次启动里的位置数就不能超过这段时间能走完的数目。预填本来就按每块 256 个位置工作（`STBL_PF_SUB`）；这合乎规则：那些核函数里最长的一次启动是 256 个位置的递推，总共才 0.72 ms（步骤 3.1d，在 macOS 27.3.1 上）。
+7. **GPU 时间上限。** 一个 command buffer 最长能跑多久，macOS 才会把它停掉；显示器与它共用 GPU。它决定预填怎么切分。*完成标志：* 实测的最长安全时长，以及切分的规则。**已有答案**（3.8 节）：command buffer 的长短没有影响，最长试到 0.5 s。要紧的是一个 threadgroup 跑多久：10 ms 以内，88 个 command buffer 一个都没有被停；400 个 threadgroup、每个 30 或 100 ms 时，15 个停了 3 个。规则：一个 threadgroup 最多跑 3 ms，这样显示器等得也短。所以，如果一个核函数的线程要逐个走过预填的各个位置（Gated DeltaProduct 的核函数就是这样），一次启动里的位置数就不能超过这段时间能走完的数目。预填本来就按每块 256 个位置工作（`STBL_PF_SUB`）；这合乎规则：那些核函数里最长的一次启动是 256 个位置的递推，总共才 0.72 ms（步骤 3.1d，在 macOS 27.3.1 上）。出于同样的原因，视觉塔的注意力一次启动最多用 4,096 个 key（步骤 4.3）。
 8. **Threadgroup 内存。** 把 M1 路径上的核函数请求的动态共享内存列出来（`ops/prefill_xsum.cu`、`ops/expert_cols.cu`、`kernels_ml5.cu`、`kernels_ml5_pf.cu`、`kernels_vision.cu` 等里的 `cudaFuncSetAttribute` 调用处），与 32 KiB 对照。*完成标志：* 需要换一种布局的那些核函数。**已有答案：** M1 的一次运行会启动的核函数里，有 6 个用到的超过 32 KiB。CUDA 的数字从源码读出，包括静态数组；Metal 的数字是构建好的 pipeline 报告的。
 
    | 核函数 | 放在里面的东西 | 字节 | 在 Metal 上 |
@@ -327,10 +327,10 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
    | `k_xpf`：预填里专家的乘积 | 激活 | 36,928 | 不用（步骤 3.1g） |
    | `k_attn_mh`：预填里的注意力，一次 4 个头 | 概率、query、选中的行号 | 45,184 | 用解码的核函数，一次一个头：17,536 字节 |
    | `k_idx_score_t`：预填里 indexer 的分数 | key 和 query | 67,584 | 用解码的核函数：2,048 字节 |
-   | `mv_attn`：图像塔的注意力 | key 和 value，各两块 | 69,632 | 还没有（步骤 4.3） |
-   | `mv_gemm`：图像塔的乘积 | 权重和激活，各三级、每级 32 个值 | 92,160 | 还没有（步骤 4.3） |
+   | `mv_attn`：图像塔的注意力 | key 和 value，各两块 | 69,632 | 64 个 query 和 32 个 key，每次各 16 个值，以及它们的分数：16,384 字节 |
+   | `mv_gemm`：图像塔的乘积 | 权重和激活，各三级、每级 32 个值 | 92,160 | 一级，16 个值：8,192 字节 |
 
-   没有一个结果取决于这些内存。里面放的是输入的副本，为的是每个输入只读一次或提前读；`k_attn_mh` 里还有 4 个头而不是一个头的概率。所以用得更少的核函数也能给出同样的比特，处理文本的几个就是这样。图像塔里，`mv_gemm` 的一级是 30,720 字节，放得下。`mv_attn` 的一块 key 加一块 value 是 34,816 字节；去掉每行的填充就放得下，正好占满 32 KiB。`ops/prefill_xsum.cu` 和 `ops/expert_cols.cu` 里的调用处不在 M1 的路径上，因为它的专家有自己的核函数。
+   没有一个结果取决于这些内存。里面放的是输入的副本，为的是每个输入只读一次或提前读；`k_attn_mh` 里还有 4 个头而不是一个头的概率。所以用得更少的核函数也能给出同样的比特，处理文本的几个就是这样。图像塔的两个按自己的顺序相加，但不是因为内存不够，而是因为 CUDA 的 tensor core 按什么顺序相加并不清楚（步骤 4.3）。`ops/prefill_xsum.cu` 和 `ops/expert_cols.cu` 里的调用处不在 M1 的路径上，因为它的专家有自己的核函数。
 9. **参考数据与速度协议。** M1 的官方实现要在一台装得下这个模型的机器上跑。有 DGX Spark 的人，对每个 prompt 把它跑两次（官方跑一次，官方再跑一次，如技术报告第 5.6 节所要求），并用同样的 prompt 跑 `main`。macOS 上速度检查的冷启动协议需要开一个 issue（CONTRIBUTING，“Same measurement”）。*完成标志：* 参考文件，以及这个 issue。
 10. **内存限制。** (a) 一个进程的 Metal 分配超过 `recommendedMaxWorkingSetSize` 时会怎样：报错、变慢，还是被换页？要测超过 24.96 GiB，得用内存更多的 Mac（第 3 节用的那台必须保持在它以下，如第 1 项所说）。(b) `MTLDevice.currentAllocatedSize` 是否跟着 shim 的分配走，从而让 shim 能守住预算？(c) macOS 的哪些计数器（`vm_statistics64` 里的空闲、inactive、speculative 和 purgeable 页数，压缩器，`memory_pressure`），能说明在读过分片的载入之后，能拿多少而不引起 swap？(d) M1 的固定部分：常驻权重、stage buffer，以及 `--ctx` 下的 KV 与状态 buffer。(e) `--cache-max-gib`、`--reserve`、`--headroom` 和 `--ctx` 是否只改变速度？*完成标志：* 预算的公式，以及它对 `run` 和 `serve` 的默认值，M1 能跑的最小内存，以及守住这些的测试。**目前已知：** (b) 它与分配完全一致。(c) 空闲页、文件页和 purgeable 页都可以拿来用而不引起 swap：三者共 13.45 GiB 时，一个逐步占用内存的程序在空闲页用完后，让 macOS 开始压缩其他程序的页；占到 10 GiB 时，系统的内存压力从正常变成警告；没有任何页被换出，程序结束 5 秒后压力恢复正常。(a)、(d)、(e) 还没有答案。
 11. **核函数清单与测试向量。** M1 的一次运行启动了哪些入口，CUDA 核函数读写的又是什么？阶段 3 第 1 项需要前者，阶段 3 第 2 项需要后者。在 DGX Spark 上用阶段 3 第 4 项的设置跑一次 M1，把对 `kernels.h` 里每个入口的每次启动都记录下来：名字、形状，以及它的输入与输出。*完成标志：* 入口清单（共享的和 M1 的），每个都带它被调用时的形状，以及记录下来的输入与输出，作为核函数测试要读的向量。记录用的工具是探测程序，不放进仓库。
@@ -339,7 +339,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 7 项都已完成。每一项是什么，怎么检查过：
 
-1. **构建。** 在 Mac 上 `make -C stbl` 构建出 `libstbl-metal.dylib` 和 `libstbl.metallib`，目标文件在 `stbl/build/metal`。主机端是 CUDA 库里每个不含设备代码的单元，按 C++ 对着 `metal/shim` 编译。没有 Metal 版本的入口（步骤 4.2 之后 135 个）是一个抛出带自己名字的错误的函数（`metal/gen_stubs.sh`），其他任何未定义的符号都会让链接失败。`metal/test_library.py` 检查：库加载时每个符号都有着落，`stbl.h` 的 69 个函数都有定义，遇到不支持的模型会拒绝，报错里写明支持哪些。`make` 在 Linux 上执行的命令与移植前的相同（按 Linux 系统做 `make -n`，逐字比较）。
+1. **构建。** 在 Mac 上 `make -C stbl` 构建出 `libstbl-metal.dylib` 和 `libstbl.metallib`，目标文件在 `stbl/build/metal`。主机端是 CUDA 库里每个不含设备代码的单元，按 C++ 对着 `metal/shim` 编译。没有 Metal 版本的入口（步骤 4.3 之后 129 个）是一个抛出带自己名字的错误的函数（`metal/gen_stubs.sh`），其他任何未定义的符号都会让链接失败。`metal/test_library.py` 检查：库加载时每个符号都有着落，`stbl.h` 的 69 个函数都有定义，遇到不支持的模型会拒绝，报错里写明支持哪些。`make` 在 Linux 上执行的命令与移植前的相同（按 Linux 系统做 `make -n`，逐字比较）。
 2. **`doctor`。** 在 Mac 上它检查 macOS 版本与芯片、内存、页大小、Metal 工具链、库、Python 包、读速度；给了模型时，还检查它的文件，以及其中一个能否用 `F_NOCACHE` 打开。状态沿用 `docs/doctor.md` 的，该文档有 macOS 小节。GPU family 和 Metal 的工作集还没有放进去。
 3. 第 5.3 节的**读盘模块**。`metal/test_reader.cpp` 把 1 字节到 2 MiB 的随机块逐字节与文件对比：请求、预取和后台读一起进行，提升、取消和放弃的任务，读到文件末尾的短读，错误，以及完成数超过环容量的情形。它还检查这些读不进页缓存。在第 3.4 节的 48 GiB 文件上，引擎的读盘模块在 4 到 32 个读在途时是 6.12 到 6.15 GiB/s（`test_reader speed FILE`），与直接用 `pread` 的速度相当。
 4. 第 5.4 节的**内存估算**，由 `metal/test_memory.cpp` 检查：计数器对照 `vm_stat`，以及每一条限制。步骤 3.4 的小模型用它在几种限制下载入过；限制不留余地时，载入会被拒绝。
@@ -366,7 +366,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 1. 核函数按一次前向遇到它们的顺序来做：wide residual 的读和写（三条 BF16 流）、MXFP8 激活量化、clamped squared ReLU、Gated DeltaProduct（卷积、records、递推、gated norm）、带 fp8 缓存的稀疏 MQA 与 DSA indexer、router、被选中的专家的 MXFP4 乘积、RMSNorm 模块，以及输出头（`stbl_step` 返回它的 argmax）。这就是 M1 头文件里的 33 个入口，加上阶段 0 第 11 项列出的共享入口。M1 预填的两个 tensor core 形式（`stbl_ml5_xtc_limbs` 和 `stbl_ml5_xtc`）等到阶段 5 第 3 项，`prefill.cu` 的设备部分也一样，它只是拿它们与 `stbl_ml5_xpf` 对比：`STBL_ML5_PF_XTC=0` 改用 `stbl_ml5_xpf`，二者的输出逐位相同（`prefill.cu` 里这么写）。采样器（`core/sample.cu`）随阶段 4，草稿头的 leaf（`core/leaf.cu`）随草稿头。**目前：** 核函数共用的部分：`metal/ops/common.h`，内容是 `ops/common.cuh` 的辅助函数；`metal/ops/math.h`，内容是 `expf`、`tanhf` 和 `log1pf`，误差最多 1、1.34 和 1 个末位单位。`metal/test_math.cpp` 对全部 2^32 个 float 试过各种转换和这些函数，用时半分钟。M1 的入口里已有步骤 3.1b 的 10 个：wide residual、各个 norm、MXFP8、激活函数，以及主干权重的打包。`metal/test_mistral_kernels.py` 把它们与 numpy 里同样的算术逐位对比，也包括结果落在两个 BF16 值正中间附近的输入：这时舍入之前那些运算的最后一位才看得出来。有意放进去的 22 个错误，它每个都找得出。步骤 3.1c 有 8 个入口：一个矩阵与 1 到 8 列的乘积，BF16 和 MXFP8 权重共用一个模板（`metal/ops/gemv.h`），以及 embedding 和 router 的分数。它们的测试（共享核函数的在 `metal/test_ops.py`）还用了会把先前加上的再减掉的行：剩下的只有舍入误差，加法的顺序和每个 `fma` 都从中看得出来。有意放进去的 16 个错误，这些测试每个都找得出。步骤 3.1d 有 5 个入口：Gated DeltaProduct 的卷积、records、递推（解码和预填共用一个模板）和 gated norm；有意放进去的 22 个错误，测试每个都找得出。模型的一个 block 处理一个位置时，在它们上面共用 54 µs。步骤 3.1e 有 5 个入口：稀疏注意力的 fp8 缓存，它的 indexer 的 key、分数和选择，以及注意力本身；有意放进去的 28 个错误，测试每个都找得出。一个注意力 block 处理一个位置时，前面有 5,000 个位置就在它们上面共用 0.21 ms，有 32,700 个则用 0.32 ms，其中一半花在选择上。步骤 3.1f 有 2 个入口：被选中的专家的乘积和它们的加权和；有意放进去的 21 个错误，测试每个都找得出。10 个专家的乘积像引擎那样分 8 个和 2 个启动，用 0.14 ms，一个 token 的 28 层就是 3.9 ms。步骤 3.1g 有 M1 预填的 7 个入口和它会调用的 3 个共享入口；有意放进去的 35 个错误，测试每个都找得出。稠密乘积就是解码的乘积：步骤 3.1c 的模板现在接受任意多列，一个 threadgroup 最多处理 4 或 5 列。256 列时它每秒做 1.05 到 1.22 × 10^12 次 `fma`，BF16 和 MXFP8 都是这样；专家的乘积是 1.02 和 1.11 × 10^12 次。预填的注意力和 indexer 的分数也用解码的核函数。按这些时间算，预填一个位置要在核函数上花约 5 ms（这是算出来的；实际跑预填用了多少，见阶段 5 第 3 项）。
 2. 每个核函数都带一个测试：对照 double 精度的 CPU 参考，也对照 CUDA 核函数在 DGX Spark 上产生的参考向量。转换（E4M3、E8M0、BF16）对它们的全部编码做测试，编码方向对全部 2^32 个 float 做测试。**目前：** CPU 这一侧已有，在 `metal/harness.py` 里：用 numpy 写出核函数的算术，包括每次舍入和每个加法顺序（只舍入一次的 `fma`、一个 warp 的求和），所以核函数可以逐位对比，旁边再放一个 double 的和。`metal/test_shim.py` 用精确的分数检查这套算术。参考向量要等阶段 0 第 11 项。
 3. 逐层预填是精确路径：`prefill.cu` 说它的每个输出与解码路径对那个位置算出的结果逐位相同。Metal 版本对它自己的解码路径保持这一性质。**已完成**（步骤 3.3）。引擎的代码照原样运行，只有三处不同。(a) 一趟处理多少位置，要看它们的 buffer 能不能放进可以借用的那四分之一专家缓存（`core/prefill.cu` 的 `pf_fit`）。在 CUDA 上，趟太长是一个错误，而 Mac 上的缓存可能很小。(b) 专家的乘积按 2,048 对（一个位置与一个专家）一组启动，而不是 8,192 对。buffer 因此少占 0.3 GiB，小缓存就放得下更长的趟，趟数少了，要读的专家也少：缓存 1.9 GiB、专家 1,536 个时，4,096 个位置用 3.1 到 3.5 s，原来是 5.4 到 5.9 s。专家全部在缓存里时，看不出差别。(c) 一个 command buffer 最多放 64 次启动（第 5.3 节）。16,384 个位置的一趟里，最长的一个跑了 0.17 s；预填运行时，另一个进程等 GPU 最多等 6.3 ms。`metal/test_model.py` 把 64 到 500 个位置的预填以及每次之后的 8 个位置与解码路径逐位对比，也包括更短的趟和更小的块、回滚之后，以及小缓存。有意放进主机端这部分的 15 个错误，它每个都找得出。最多 16,384 个位置一趟、用官方 `dsa.topk` 的情形是手工对比的，结果同样逐位相同。
-4. 全部用 `STBL_GRAPH=0`、`STBL_PDL=0`、`STBL_ML5_PF_XTC=0`（第 1 项）和 `STBL_CALIB=0`（校准是阶段 5 第 4 项）、不带草稿头（`STBL_DSPARK=0`）、不带图片来跑。没有设置时，shim 会设好第一、第三和第四个变量，第二个在这里不起作用。解码**已完成**（步骤 3.4），用的是一个小检查点：M1 的各种层，形状与官方的相同，权重随机，共 5 个 block、96 个专家（`metal/small_model.py`；从步骤 4.2 起带草稿头，1.6 GB）。`metal/test_model.py` 把每个 block 之后的流以及 logits 与 PyTorch 写的参考实现（`ref/run_ref_nemochonk.py`，在 CPU 上）对比。参考实现的每个 block 都以引擎的流为输入，这样一个 block 的舍入不会在下一个里放大。一个位置的流最多差 1.2%（有两个位置不计，那里注意力要在相等的分数之间选择），与参考实现在库函数末位有误差时同它自己的差一样大；48 个位置上，最大的 logit 都是同一个 token；用官方的 `dsa.topk`（2,048）比较 2,300 个位置，也个个如此。（换成步骤 4.2 的权重后，流最多差 2.3%；参考实现按相反的顺序相加时，与它自己差 2.2%。）这个测试还让引擎与它自己逐位对比：一次 1 到 8 个位置、回滚、重新开始，以及专家缓存和 `--ctx` 的其他大小。`metal/test_weights.cpp` 把权重与文件对比，专家还在一次不断把它们换出换入的解码之后再比一遍。有意放进主机端代码和 shim 的 19 个错误，这两个测试找得出 18 个；剩下的一个改变的量不到 BF16 的一步，要靠核函数的测试。M1 自己的权重还没有载入过。
+4. 全部用 `STBL_GRAPH=0`、`STBL_PDL=0`、`STBL_ML5_PF_XTC=0`（第 1 项）和 `STBL_CALIB=0`（校准是阶段 5 第 4 项）、不带草稿头（`STBL_DSPARK=0`）、不带图片来跑。没有设置时，shim 会设好第一、第三和第四个变量，第二个在这里不起作用。解码**已完成**（步骤 3.4），用的是一个小检查点：M1 的各种层，形状与官方的相同，权重随机，共 5 个 block、96 个专家（`metal/small_model.py`；从步骤 4.3 起 1.9 GB，带草稿头和视觉塔的两层）。`metal/test_model.py` 把每个 block 之后的流以及 logits 与 PyTorch 写的参考实现（`ref/run_ref_nemochonk.py`，在 CPU 上）对比。参考实现的每个 block 都以引擎的流为输入，这样一个 block 的舍入不会在下一个里放大。一个位置的流最多差 1.2%（有两个位置不计，那里注意力要在相等的分数之间选择），与参考实现在库函数末位有误差时同它自己的差一样大；48 个位置上，最大的 logit 都是同一个 token；用官方的 `dsa.topk`（2,048）比较 2,300 个位置，也个个如此。（换成步骤 4.2 的权重后，流最多差 2.3%；参考实现按相反的顺序相加时，与它自己差 2.2%。）这个测试还让引擎与它自己逐位对比：一次 1 到 8 个位置、回滚、重新开始，以及专家缓存和 `--ctx` 的其他大小。`metal/test_weights.cpp` 把权重与文件对比，专家还在一次不断把它们换出换入的解码之后再比一遍。有意放进主机端代码和 shim 的 19 个错误，这两个测试找得出 18 个；剩下的一个改变的量不到 BF16 的一步，要靠核函数的测试。M1 自己的权重还没有载入过。
 
 *退出标准：* M1 在 Mac 上能生成。Mac 的 logits 按第 7 节所说去对比。预填、验证和解码在 Mac 上给出相同的比特，不管一批有几个位置。**其中最后一条已经成立**（步骤 E3a），用的是小检查点：`metal/test_model.py` 随机混合预填、逐个位置、一次最多 8 个位置和回滚，每个这样的程序用一个缓存、趟长和块长都不同的引擎。在 72 个各有 600 个位置的程序里，每个 logit 的比特都与逐个位置算出的相同。
 
@@ -374,7 +374,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 1. `run` 和 `serve` 里的会话与采样。`core/sample.cu` 的 4 个核函数，也就是 `serve.py` 的 Sampler 在 GPU 上的那一部分，在这里得到 Metal 版本。**已完成**（步骤 4.1），用的是步骤 3.4 的小检查点，它现在也有一个小的 tokenizer。核函数（`metal/ops/sample.metal`）找出一次采样可能选中的 token，`serve.py` 再从中选一个。它们用到 `logf` 和 `log1pf`，这两个函数在定义域内的所有 float 上误差最多 0.91 个末位单位。`metal/test_ops.py` 把候选、它们的 logits 和噪声与 numpy 逐位对比，最多 262,144 个 token；`metal/test_sample.cpp` 用落在输出头筛选的误差界两端的 logits 来试这些核函数。有意放进去的 36 个错误，这些测试找得出 33 个；另外 3 个只是去掉多留的余量，不改变任何结果。在 Mac 上，`serve` 对每个模型都这样采样，没有输出头的筛选也一样：从 262,144 个 logits 里选一个，CPU 要用 1.2 到 4.3 ms，这样只用 0.3 到 0.4 ms。`metal/test_model.py` 在逐个位置、回滚和预填之后分别保存状态，再载入，也载入到缓存和 `--ctx` 都不同的引擎里：接下去的比特相同。它还把 `stblarge run` 和 `stblarge serve` 当作程序来运行。它们的回答，token 与引擎逐个位置算出的 logits 所给出的相同：贪心的和采样的，三个轮流进行的对话里的，继续下去的聊天里的，流式的，以及重启之后的。终端里的聊天是手工试的；400 次请求之后，`serve` 占用的内存与 100 次之后相同。
 2. 草稿头（`mtp.cu`），带上 `core/leaf.cu` 的 3 个核函数。**已完成**（步骤 4.2），并且和 CUDA 上一样默认打开；`STBL_DSPARK=0` 把它关掉。它的那一层用主干的核函数来跑。新做的是几个 argmax、leaf，以及输出头的两份较小的拷贝：一趟里的位置用 MXFP6，草稿用 MXFP4，每份都带一个筛选，找出哪些 token 需要精确的 logit。拷贝的编码与 CUDA 的相同，精确的 logit 与 BF16 输出头逐位相同。筛选的误差界用 float32 加上余量来算，因为 Metal 既没有 `double`，也不能指定舍入方向。`STBL_HEAD_MX6=0` 和 `1` 要用输出头的 FP8 拷贝，没有移植，载入时会报错退出。`metal/test_ops.py` 把这些核函数与 numpy 对比，有意放进去的 66 个错误，测试找得出 65 个；剩下的一个不改变任何结果。小检查点现在有草稿头，`metal/test_model.py` 把草稿层的每一行与参考实现对比：107 行里 79 行逐位相同，104 行最多差 3%。另外三行差 13%，那里一次舍入改变了一个选择；参考实现按相反的顺序相加时，在这几行也与它自己不同。在八种设置下，带草稿的文本，token 和 logits 都与逐个位置算出的相同。同一个位置上，不管是逐个位置、带回滚的多位置的趟、预填还是载入得来的，草稿头的状态都逐字节相同。默认打开的依据是一次测量，用 M1 的 72 个子层、随机权重，专家全部在缓存里：不带草稿头每秒 29.6 个 token；带上它，并且草稿的正确率与 `mtp.cu` 为 M1 记录的相同（54.6%）时，是 35.9。这个收益离不开引擎的规则，它会去掉不值得在一趟里占一个位置的草稿：每趟都带三个草稿时只有 27.6。草稿头占用 1.1 GiB，约为 340 个专家的空间。它在真实文本上、以及有专家不在缓存里时能快多少，要用 M1 自己的权重来测。
-3. 图片：视觉塔的核函数（`kernels_vision.cu`，6 个核函数）和它的主机端代码（`vision_tower.cpp`、`vision_pre.py`）；`docs/images.md` 加一条 macOS 说明。
+3. 图片：视觉塔的核函数（`kernels_vision.cu`，6 个核函数）和它的主机端代码（`vision_tower.cpp`、`vision_pre.py`）；`docs/images.md` 加一条 macOS 说明。**已完成**（步骤 4.3），用的是小检查点，它现在带有视觉塔的两层，宽度与官方的相同。核函数的步骤与 CUDA 的相同，也在同样的地方舍入到 BF16。只有乘积和注意力里的求和用自己的顺序，因为 CUDA 的 tensor core 按什么顺序相加并不清楚：这里是按 k = 0、1、2…… 走的一条融合运算链。在测的这台 Mac 上，SIMD-group 矩阵算的就是这条链，而 Metal 并没有保证这一点（3.3 节）。换成舍入方式不同的 GPU，会得到别的比特，`metal/test_math.cpp` 和 `metal/test_vision_kernels.py` 在上面就会失败。后者把核函数与 numpy 逐位对比。`metal/test_model.py` 把三张图的每一个阶段与 PyTorch 写的参考实现对比。每层之后，各行最多差 0.5%，与参考实现的求和有 2^24 分之一的误差时同它自己的差一样大；其他阶段之后最多差 0.09%。去掉到 BF16 的舍入，参考实现与 `transformers` 的 Pixtral 模型相差不超过 2.5e-7。有意放进核函数和主机端代码的 64 个错误，测试找得出 62 个；另外 2 个不改变任何结果。在一个序列里，如果图片的特征就是一段文本的各个 token 的 embedding，得到的 logits 就与这段文本的逐位相同，不管这些位置是逐个来的、一趟几个来的、回滚之后来的，还是在停在图片中间的预填里来的。草稿头的状态也是这样。`run` 和 `serve` 对图片的回答就是这些比特给出的 token，几个对话轮流进行时也一样。完整的视觉塔用随机权重测了时间：打开用 0.8 s，编码一张 900 × 560 像素的图用 1.7 s，最大的 1540 × 1540 用 14 s。这 14 s 有一半以上花在注意力上，它随 patch 数的平方增长。官方视觉塔的输出（`ref/run_ref_nemochonk_vision.py`）还没有对比过，那需要 M1 的权重和一台有 CUDA 的机器。
 4. README 里 macOS 的安装步骤由维护者来写，步骤里每条命令都按原样运行过。
 
 *退出标准：* 从一份全新的克隆开始，按 README 的步骤，一次 `stblarge run` 和一次 `stblarge serve` 在 Mac 上能用，运行需要的副本由 `run` 和 `serve` 在第一次运行时做好。
@@ -383,7 +383,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 1. 往返，第一版移植接受它（阶段 0 第 3 项）：在有 Metal 4 的 macOS 上用它的 queue，以及 GPU 端的专家缓存查找。**目前：** 已知一个 token 的时间花在哪里，这是用只差一种 block 的几个小模型测的，专家全部在缓存里：一个 Gated DeltaProduct 0.38 ms，一个注意力 0.19 ms（前面有 200 个位置时），一个稠密 FFN 0.26 ms，一个 MoE 0.45 ms，其中往返占 0.15 ms。照此计算，M1 的 72 个子层要 27 ms，输出头按字节数算是 4.5 ms：没有专家未命中时，每秒约 31 个 token（这是算出来的）。一次 8 个位置的用时是一个位置的 2.1 倍，不算输出头。用全部 72 个子层、M1 的词表和随机权重时，一个 token 用 33.8 ms（在步骤 4.2 里实测）。
 2. 解码核函数，达到阶段 0 第 5 项的门槛。**目前：** 步骤 3.1c 的稠密乘积在只有一列、矩阵又不小时已经达到。通过库来调用，18528 × 3072 的 BF16 乘积读到 333 GiB/s，12288 × 3072 的 MXFP8 乘积读到 295，而只读的核函数是 344（3.1 节）。让它们变快的有两点：每行 8 个线程，每个线程负责 4 个 lane；4 个 32 值的块的 load 一起发出。小矩阵的时间花在等自己的 load 上（BF16 的 512 × 3072：19 µs，156 GiB/s）。这两个矩阵的 8 列用的时间，BF16 是一列的 1.4 倍，MXFP8 是 2.6 倍（步骤 3.1g 之后；之前是 1.65 和 3.2 倍）；有了草稿头，这一点就重要了：一趟默认最多 4 个位置。用 M1 的 72 个子层、随机权重，专家全部在缓存里时，一趟 1、2、4 个位置分别用 33.8、40.1、52.7 ms，其中专家的乘积占 4.9、8.3、14.6 ms（步骤 4.2）。M1 输出头的 MXFP6 拷贝，一个位置用 1.7 ms，4 个用 4.0 ms；BF16 输出头分别是 4.2 和 4.3 ms，所以从 5 个位置起，这份拷贝就没有收益了。下一个可以做的是 indexer 分数的 top k（步骤 3.1e）：它只在一个 GPU 核里运行，32,700 个分数要 0.15 ms。步骤 3.1f 里专家的乘积也达到了门槛（3.6 节）。
-3. 基于 `simdgroup_matrix` 的预填。CUDA 的 tensor core 预填把每个对齐的 32 个乘积块精确地按整数相加（`kernels_ml5_xtc.cu`、`ops/prefill_xsum.cu`）。Metal 版本需要自己对累加做出论证，并用专门构造来击穿它的输入去测，而不是假定它成立。步骤 3.1g 的试验里还有两处较小的收益，没有采用：只供预填用、一次做 2 个头的注意力，在 2,048 个 key 上每个位置用 32 µs，解码的核函数用 44 µs；一次算 2 个位置的 indexer 分数，在 32,000 个 key 上用 14 µs，而不是 19 µs。它们给出同样的比特，每个位置能省下 0.13 ms。**目前：** 预填一个位置用多少时间，已在第 1 项的那些小模型上测过，每趟 2,048 个位置，专家全部在缓存里：一个 Gated DeltaProduct 0.081 ms，一个注意力 0.071 ms，一个稠密 FFN 0.094 ms，一个 MoE 0.114 ms。照此计算，M1 的 72 个子层要 6.7 ms（这是算出来的）。GPU 有 97% 的时间在忙，所以只有更快的核函数才有用。
+3. 基于 `simdgroup_matrix` 的预填。CUDA 的 tensor core 预填把每个对齐的 32 个乘积块精确地按整数相加（`kernels_ml5_xtc.cu`、`ops/prefill_xsum.cu`）。Metal 版本需要自己对累加做出论证，并用专门构造来击穿它的输入去测，而不是假定它成立。步骤 3.1g 的试验里还有两处较小的收益，没有采用：只供预填用、一次做 2 个头的注意力，在 2,048 个 key 上每个位置用 32 µs，解码的核函数用 44 µs；一次算 2 个位置的 indexer 分数，在 32,000 个 key 上用 14 µs，而不是 19 µs。它们给出同样的比特，每个位置能省下 0.13 ms。**目前：** 预填一个位置用多少时间，已在第 1 项的那些小模型上测过，每趟 2,048 个位置，专家全部在缓存里：一个 Gated DeltaProduct 0.081 ms，一个注意力 0.071 ms，一个稠密 FFN 0.094 ms，一个 MoE 0.114 ms。照此计算，M1 的 72 个子层要 6.7 ms（这是算出来的）。GPU 有 97% 的时间在忙，所以只有更快的核函数才有用。视觉塔的乘积（步骤 4.3）已经在用 SIMD-group 矩阵，输入为 BF16 时达到 6.7 到 7.0 TFLOPS，但相加的顺序与解码的不同。只有当每个部分和都精确时，预填才能用它们，因为那时顺序不起作用；什么时候成立，`kernels_ml5_xtc.cu` 里有说明。
 4. 校准（`core/calib.cu`）、对照 swap 与内存压力的缓存估算、预取深度，以及读与计算的重叠（第 3.4 节：16 个读线程在跑时，GPU 慢了约 4%）。
 5. 调过的常数，每个都写明是在哪台 Mac 上调的。
 
@@ -650,7 +650,7 @@ flowchart LR
 | 构建参数 | 一个 canary 核函数，在 contraction 或 fast math 打开时它的结果会变。 | Mac |
 | 权重 | 载入之后，缓存槽里的字节与文件的字节逐层相等（`metal/test_weights.cpp`）。不量化，不调整。 | Mac |
 | 内存限制 | `--cache-max-gib` 取两个大小，再改 `--reserve` 和 `--ctx`：token 逐位相同，shim 占用的字节不超出预算（`metal/test_model.py`）。超出预算的分配会带着点明该改哪个选项的信息失败。 | Mac |
-| Mac 构建与它自己比 | 同样的位置，预填、验证和解码给出相同的比特，不管批怎么分；保存再载入的状态也一样；`run` 和 `serve` 的回答就是这些比特给出的 token（`metal/test_model.py`）。 | Mac |
+| Mac 构建与它自己比 | 同样的位置，预填、验证和解码给出相同的比特，不管批怎么分；保存再载入的状态也一样；`run` 和 `serve` 的回答就是这些比特给出的 token，对图片也是（`metal/test_model.py`）。 | Mac |
 | Mac 与官方实现比 | `scripts/compare.py`，用阶段 0 第 9 项的参考文件：第一个不同的 token，以及每一步 logits 的最大差和 KL 散度。结果拿官方实现自己与自己的差异来衡量（技术报告第 5.6 节）。分支的原始 `SAMPLE.ids.json` 和 `SAMPLE.json` 作为附件，这是 CONTRIBUTING 对 `main` 在该硬件上跑不了的情形所要求的。prompt 用 `scripts/prompts_train.json`，不用那 13 个样本。 | Mac，参考数据要用 DGX Spark |
 | Mac 与 `main` 比 | 如果阶段 0 第 4 项以比特一致告终：同样的 prompt 在 DGX Spark 和 Mac 上各跑一遍，logits 逐位比较。 | Mac 和 DGX Spark |
 | CUDA 构建 | `scripts/cmp_build.sh`：改动前后，主机端代码逐条指令对比，每个核函数的 SASS 也逐个对比。 | 有 CUDA 工具链的地方；这个脚本不需要 GPU |
@@ -668,7 +668,7 @@ flowchart LR
 | 指针模型与驻留 | 一个核函数通过地址表读了 64,000 块 buffer。核函数拿到错误的地址时会用 0 去计算，没有任何报告。 | 阶段 0 第 1 项：launcher 检查每个指针。核函数的测试对比每一个输出。 |
 | CPU 能看到什么，什么时候看到 | 只有放在 command buffer 末尾的信号，才会在后面的工作还在跑时就到（第 3.5 节）。 | 阶段 0 第 2 项：record 结束 command buffer |
 | 舍入 | Metal 不特别指定就按 fast math 编译。库函数在末位上可能与 CUDA 的不一致。 | 编译参数和 canary（第 5.3 节）；阶段 0 第 4 项 |
-| 32 KiB 的 threadgroup 内存 | M1 的 CUDA 核函数有 6 个用得更多。处理文本的 4 个已有 Metal 的做法，最多用 17.5 KB；处理图像的 2 个还没有。 | 阶段 0 第 8 项；步骤 4.3 |
+| 32 KiB 的 threadgroup 内存 | M1 的 CUDA 核函数有 6 个用得更多。它们都有了 Metal 的做法，最多用 17.5 KB。 | 阶段 0 第 8 项 |
 | 会被 macOS 停掉的 GPU 工作 | threadgroup 跑 30 ms 或更久的启动，有一些被停掉了。由短 threadgroup 组成的长 command buffer，试到 0.5 s 都没有被停（3.8 节）。 | 阶段 0 第 7 项：threadgroup 最多 3 ms。command buffer 最多 64 次启动（阶段 3 第 3 项） |
 | 工具链 | 测的这台 Mac 有 Xcode 27.2 及其 Metal 工具链。系统自带的 Python 是 3.9.6，而项目要求 3.12。 | 阶段 0 第 6 项；`doctor` 指出缺的是哪一块 |
 | 只有一台机器 | 只测了一台 32 GiB 的 M2 Max 和一块 SSD。其他芯片、内存大小和 SSD 都没有测。 | 最低要求在阶段 0 第 6 项里定，每个调过的常数都写明是哪台 Mac。 |
@@ -712,18 +712,19 @@ stbl/metal/
                          small_model.py 生成整个模型的测试所用的检查点
 stbl/models/mistral_large5/
   kernels_*.metal, *.mm  NemoChonk 的核函数，每个文件对应同名的 .cu 文件，以及它们的 launcher：ml5
-                         （含 kernels_ml5_pf.cu 的核函数）、ml5_mx、mtp
+                         （含 kernels_ml5_pf.cu 的核函数）、ml5_mx、mtp、vision
+stbl/models/qwen4_exp/
+  kernels_vision.*       写入一个序列里图片各行的核函数，NemoChonk 也用它
 stbl/Makefile            一个 Darwin 分支；Linux 的规则不动
 stbl/backends.py         后端表：CUDA、Metal
-stbl/doctor.py, serve.py macOS 分支
+stbl/doctor.py, serve.py, vision_mem.py
+                         macOS 分支
 ```
 
 核函数部分的提议：
 
 ```
 stbl/metal/ops/*.metal, ops/*.mm                         一次运行会用到的其他共享核函数
-stbl/models/mistral_large5/
-  kernels_vision.metal, *.mm
 ```
 
 Makefile 的 Darwin 分支会收进这些目录里的每个 `.metal` 和 `.mm`。

@@ -204,19 +204,21 @@ size_t mtl_allocated(void) {
 
 // What core/engine_load.cu takes for the memory available, of which it leaves `headroom` free and gives the rest to the expert
 // cache. So that number, less the headroom, is at most: what the system has available, less the headroom; what is left of the
-// working set, less kLater for the buffers allocated after the cache; and the largest buffer, for the cache is one.
-int64_t mtl_cache_memory(int64_t available, int64_t headroom) {
-    constexpr int64_t kLater = 1ll << 30;
+// working set, less `later` for the buffers allocated after the cache; and the largest buffer, for the cache is one.
+// later: 1.5 GiB, of which text takes less than 0.1, and up to 5 GiB of what was asked to be left free. There a vision tower finds its
+// place, which opens with the first image: NemoChonk-Nano's takes 3.4 GiB with its largest image, and run and serve ask for 2 or more.
+int64_t mtl_cache_memory(int64_t available, int64_t headroom, int64_t asked) {
+    const int64_t later = (3ll << 29) + std::clamp<int64_t>(asked, 0, 5ll << 30);
     id<MTLDevice> dev = device();
     if (!dev) return 0;
     std::lock_guard<std::mutex> lk(g_mu);
     if (!g_budget) g_budget = (size_t)dev.recommendedMaxWorkingSetSize;
     const int64_t limit = (int64_t)g_budget, held = (int64_t)std::max(g_total, (size_t)dev.currentAllocatedSize);
-    const int64_t gpu = std::min(limit - held - kLater, (int64_t)dev.maxBufferLength);
+    const int64_t gpu = std::min(limit - held - later, (int64_t)dev.maxBufferLength);
     const double g = 1024.0 * 1024 * 1024;
-    fprintf(stderr, "stbl: %.1f GiB of memory available, %.1f GiB left free (--reserve); Metal: %.1f of %.1f GiB taken, buffers of at most %.1f "
-            "GiB: the expert cache gets at most %.1f GiB\n", available / g, headroom / g, held / g, limit / g, dev.maxBufferLength / g,
-            std::max<int64_t>(0, std::min(available - headroom, gpu)) / g);
+    fprintf(stderr, "stbl: %.1f GiB of memory available, %.1f GiB left free (--reserve); Metal: %.1f of %.1f GiB taken, %.1f GiB left for later, "
+            "buffers of at most %.1f GiB: the expert cache gets at most %.1f GiB\n", available / g, headroom / g, held / g, limit / g, later / g,
+            dev.maxBufferLength / g, std::max<int64_t>(0, std::min(available - headroom, gpu)) / g);
     return std::max<int64_t>(0, std::min(available, gpu + headroom));
 }
 

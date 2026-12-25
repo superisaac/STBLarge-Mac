@@ -157,6 +157,10 @@ kernel void test_math(constant MathArgs &a [[buffer(0)]], uint i [[thread_positi
     case 8: y = tanhf(x); break;
     case 9: y = log1pf(x); break;
     case 14: y = logf(x); break;
+    case 15:  // of a number and of four: the same bits (-1 is no power)
+        y = exp2f(x);
+        if (x == x && any(as_type<uint4>(exp2f(float4(x))) != as_type<uint>(y))) y = -1.f;
+        break;
     // codes: the first 256 or 65,536
     case 10: y = e4m3_value(u); break;
     case 11: y = e8m0(u); break;
@@ -187,6 +191,22 @@ kernel void test_warp(constant WarpArgs &a [[buffer(0)]]) {
     const uint i = blockIdx.x * blockDim.x + threadIdx_x();
     a.warp[i] = warp_sum(a.v[i]), a.most[i] = warp_max(a.v[i]);
     a.block[i] = block_sum(a.v[i], sh), a.block_most[i] = block_max(a.v[i], sh);
+}
+
+// Each SIMD-group: c [8][8] = a [8][32] b [32][8], 8 columns of a and rows of b at a time
+struct MatrixArgs {
+    device float *c;
+    device const float *a, *b;
+};
+kernel void test_matrix(constant MatrixArgs &t [[buffer(0)]]) {
+    const uint i = blockIdx.x * (blockDim.x / 32) + warpIdx;
+    simdgroup_float8x8 a, b, c;
+    for (uint k = 0; k < 32; k += 8) {
+        simdgroup_load(a, t.a + i * 256 + k, 32), simdgroup_load(b, t.b + i * 256 + k * 8, 8);
+        if (k) simdgroup_multiply_accumulate(c, a, b, c);
+        else simdgroup_multiply(c, a, b);
+    }
+    simdgroup_store(c, t.c + i * 64, 8);
 }
 
 // 64-bit integers: the float of each, and the upper half of the product of two

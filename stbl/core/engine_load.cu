@@ -206,7 +206,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         if (vrr > 0) fprintf(stderr, "stbl: %s: %.2f GiB kept out of the expert cache for the vision tower\n", m->recipe->name(), vrr);
         head_gib = head;
 #ifdef __APPLE__
-        avail_kb = mtl_cache_memory((int64_t)(avail_kb << 10), (int64_t)(head * (1LL << 30))) >> 10;  // within Metal's limits
+        avail_kb = mtl_cache_memory((int64_t)(avail_kb << 10), (int64_t)(head * (1LL << 30)), (int64_t)((head - kTurboBaseGiB) * (1LL << 30) -
+                                    ctx * kHostPerPos)) >> 10;  // within Metal's limits
 #endif
         const int64_t room = (int64_t)(avail_kb << 10) - (int64_t)(head * (1LL << 30));
         slots = (int)std::max<int64_t>(0, room / (int64_t)expert_bytes);

@@ -233,6 +233,17 @@ def expf(x):
     return np.where(x > np.float32(88.72283), np.float32(np.inf), np.where(x < np.float32(-87.33654), np.float32(0), y))
 
 
+def exp2f(x):
+    x = np.asarray(x, np.float32)
+    a = np.clip(x, -130, 130)
+    n = np.rint(a)
+    f = a - n
+    y = fma(f, _poly(f, "0x1.4c2054p-13", "0x1.5fc206p-10", "0x1.3b2176p-7", "0x1.c6ada8p-5", "0x1.ebfbe6p-3", "0x1.62e432p-1"), np.float32(1))
+    with np.errstate(over="ignore"):
+        y = np.ldexp(y, np.nan_to_num(n).astype(np.int32))
+    return np.where(x >= 128, np.float32(np.inf), np.where(x < -126, np.float32(0), y))
+
+
 def tanhf(x):
     x = np.asarray(x, np.float32)
     a = np.clip(x, -1, 1)

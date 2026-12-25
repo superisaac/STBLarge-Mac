@@ -3,7 +3,7 @@
 // file and compares over all floats. Metal's own exp and tanh may be 4 and 5 units in the last place off (Metal Shading Language
 // Specification, table 8.1), on each GPU in its own way.
 //
-// CUDA's functions are other functions: its guide allows expf, tanhf and rsqrtf 2 units, log1pf and logf 1, and the bits are not these.
+// CUDA's functions are other functions: its guide allows expf, exp2f, tanhf and rsqrtf 2 units, log1pf and logf 1, and the bits are not these.
 #pragma once
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
@@ -34,6 +34,28 @@ inline float tanhf(float x) {
     p = fma(p, s, -0x1.555532p-2f);
     return a < 0.625f ? fma(x * s, p, x) : copysign(1.f - 2.f / (expf(2.f * a) + 1.f), x);
 }
+
+// (2^f - 1) / f, for |f| <= 1/2. T: float, or a vector
+template <class T>
+inline T exp2_part(T f) {
+    T q = 0x1.4c2054p-13f;
+    q = fma(q, f, T(0x1.5fc206p-10f));
+    q = fma(q, f, T(0x1.3b2176p-7f));
+    q = fma(q, f, T(0x1.c6ada8p-5f));
+    q = fma(q, f, T(0x1.ebfbe6p-3f));
+    return fma(q, f, T(0x1.62e432p-1f));
+}
+// 2^x within 1 unit; 0 where 2^x is below the smallest normal number
+inline float exp2f(float x) {
+    const float n = rint(x), f = x - n, y = fma(f, exp2_part(f), 1.f);
+    return x >= 128.f ? INFINITY : x < -126.f ? 0.f : as_type<float>(as_type<uint>(y) + (uint(int(n)) << 23));
+}
+#ifdef __METAL_VERSION__
+inline float4 exp2f(float4 x) {
+    const float4 n = rint(x), f = x - n, y = fma(f, exp2_part(f), float4(1.f));
+    return select(select(as_type<float4>(as_type<uint4>(y) + (uint4(int4(n)) << 23)), 0.f, x < -126.f), INFINITY, x >= 128.f);
+}
+#endif
 
 // n log 2 + log(1 + f), for -1/4 <= f < 1/2
 inline float log_parts(float n, float f) {

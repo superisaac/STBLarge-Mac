@@ -53,6 +53,11 @@ void stbl_mv_linear(int kind, uint16_t *y, const uint16_t *xb, const uint16_t *w
                     int heads, int hd, cudaStream_t st);
 // Non-causal attention over one image's n rows (head dim 128): o [n][heads 128] (BF16 bits) from the pack [3][heads][n][128].
 void stbl_mv_attention(uint16_t *o, const uint16_t *pack, int n, int heads, cudaStream_t st);
+#ifdef __APPLE__
+// The same for any n: above 4,096 rows it is cut into launches over parts of the keys, because the display waits for a GPU threadgroup that
+// runs long (docs/metal.md, section 3.8). Between them the sums of the rows are in tmp: 520 heads bytes a row, for 64 rows or more at a time.
+void stbl_mv_attention_in(uint16_t *o, const uint16_t *pack, int n, int heads, void *tmp, size_t bytes, cudaStream_t st);
+#endif
 // The patch merger's input: x [hp][wp][dim] (the patch grid, raster) -> y [(hp / m) (wp / m)][dim m^2], block (by, bx)'s row
 // channel-major: y[d m^2 + ky m + kx] = x[(m by + ky) wp + m bx + kx][d] (_merge_patches_by_index / F.unfold's order).
 void stbl_mv_merge(uint16_t *y, const uint16_t *x, int hp, int wp, int dim, int m, cudaStream_t st);

@@ -38,7 +38,7 @@ def check(ok, what):
 
 
 def lib():
-    L = ctypes.CDLL(os.path.join(HERE, "libstbl.so"))
+    L = ctypes.CDLL(os.path.join(HERE, "libstbl-metal.dylib" if sys.platform == "darwin" else "libstbl.so"))
     V, I, P = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p
     sig = {"stbl_mv_open": ([P, P, I], V), "stbl_mv_close": ([V], None),
            "stbl_mv_encode": ([V, V, I, I, V, V, P, I], I), "stbl_mv_need_bytes": ([P, ctypes.c_long, V, P, I], I),

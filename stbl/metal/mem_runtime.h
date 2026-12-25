@@ -34,8 +34,12 @@ size_t mtl_budget(void);     // 0 before the first allocation, when none was set
 size_t mtl_allocated(void);  // the bytes of the live allocations, each in whole pages
 
 // The memory that core/engine_load.cu sizes the expert cache from: it leaves `headroom` of it free and gives the cache the rest.
-// available: what the system has (/proc/meminfo's MemAvailable; metal/proc.cpp).
-int64_t mtl_cache_memory(int64_t available, int64_t headroom);
+// available: what the system has; asked: what of the headroom is not the engine's own (--reserve, and what run and serve add to it).
+int64_t mtl_cache_memory(int64_t available, int64_t headroom, int64_t asked);
+
+// What the system has available, in bytes, or -1: MemAvailable of the /proc/meminfo that metal/proc.cpp writes. vision_mem.py asks for
+// it before it takes memory for an image.
+int64_t mtl_available(void);
 
 #ifdef __cplusplus
 }  // extern "C"

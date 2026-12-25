@@ -1,15 +1,16 @@
 """A small checkpoint for the tests of a whole model (docs/metal.md, step 3.4): the layers of NemoChonk-Nano-95B-A7B in their official
-shapes, with random weights, but few blocks, experts and tokens. It has the files of the release that the engine, `stblarge run` and
-`stblarge serve`, and the reference (ref/run_ref_nemochonk.py) read: params.json, tekken.json, the shards and their index.
+shapes, with random weights, but few blocks, experts and tokens, and a vision tower of few layers. It has the files of the release that
+the engine, `stblarge run` and `stblarge serve`, and the reference (ref/run_ref_nemochonk.py) read: params.json, tekken.json, the shards
+and their index.
 
-    python3 stbl/metal/small_model.py DIR       1.6 GB, in a few seconds; needs numpy
+    python3 stbl/metal/small_model.py DIR       1.9 GB, in a few seconds; needs numpy
 
     import small_model
-    small_model.make(DIR, pattern="M*EMEMEM-", experts=32, vocab=12288, topk=16, seed=1)
+    small_model.make(DIR, pattern="M*EMEMEM-", experts=32, vocab=12288, topk=16, seed=1, tower=2)
 
 pattern: hybrid_layer_pattern, M a GDP mixer, * a sparse attention, each followed by E (MoE), - (dense) or no FFN. The default has each
 kind of block, 3 MoE layers, and an attention that chooses among the positions from the 17th on (dsa.topk, 2048 in the release).
-experts: 20 at least, for the engine ranks that many of a layer (twice those that a token takes).
+experts: 20 at least, for the engine ranks that many of a layer (twice those that a token takes). tower: the vision tower's layers.
 """
 import base64
 import itertools
@@ -52,8 +53,8 @@ class Shard:
 
 
 def tokenizer(vocab):
-    """A tekken.json of `vocab` tokens: the release's special tokens under their ids, its pattern and its model settings (what the tests
-    of the chat format hold of its file), then the 256 bytes, and pairs and triples of them."""
+    """A tekken.json of `vocab` tokens: the release's special tokens under their ids, its pattern, its model settings and its image settings
+    (what the tests of the chat format hold of its file), then the 256 bytes, and pairs and triples of them."""
     with open(os.path.join(RELEASE, "chat_ids.json"), encoding="utf-8") as f:
         fix = json.load(f)
     n = max(fix["special"].values()) + 1
@@ -64,17 +65,17 @@ def tokenizer(vocab):
             "vocab": [{"rank": i, "token_bytes": base64.b64encode(bytes(t)).decode(), "token_str": bytes(t).decode(errors="replace")}
                       for i, t in enumerate(itertools.islice(text, vocab - n))],
             "special_tokens": [{"rank": i, "token_str": t, "is_control": True} for t, i in fix["special"].items()],
-            "model_settings_builder": fix["model_settings_builder"]}
+            "model_settings_builder": fix["model_settings_builder"], "image": fix["image"]}
 
 
-def make(d, pattern="M*EMEMEM-", experts=32, vocab=12288, topk=16, seed=1):
+def make(d, pattern="M*EMEMEM-", experts=32, vocab=12288, topk=16, seed=1, tower=2):
     g = np.random.default_rng(seed)
     with open(os.path.join(RELEASE, "params.json"), encoding="utf-8") as f:
         p = json.load(f)
     D = p["dim"]
     p["n_layers"], p["hybrid_layer_pattern"], p["vocab_size"], p["moe"]["num_experts"] = len(pattern), pattern, vocab, experts
     p["dsa"]["topk"], p["dsa"]["sharing"] = topk, ",".join("full" if c == "*" else "off" for c in pattern)
-    p["mtp"]["dsa"]["topk"] = topk
+    p["mtp"]["dsa"]["topk"], p["vision_encoder"]["num_hidden_layers"] = topk, tower
     os.makedirs(d, exist_ok=True)
     where, shard, files = {}, None, 0
 
@@ -171,6 +172,23 @@ def make(d, pattern="M*EMEMEM-", experts=32, vocab=12288, topk=16, seed=1):
     for name in "mtp_norm_e", "mtp_norm_h", "mtp_norm", "mtp_layers.0.attention_norm", "mtp_layers.0.ffn_norm":
         vector(name + ".weight", D, 1, 0.1)
     mxfp8("mtp_linear", D, 2 * D, 0.6 * np.eye(D, 2 * D, dtype=np.float32))
+    end()
+    begin()  # the vision tower
+    v = p["vision_encoder"]
+    V, inner, patch = v["hidden_size"], v["intermediate_size"], v["patch_size"]
+    shard.put("vision_encoder.patch_conv.weight", bf16(g.standard_normal((V, 3, patch, patch), np.float32) * np.float32((3 * patch**2) ** -0.5)), "BF16")
+    vector("vision_encoder.ln_pre.weight", V, 1, 0.1)
+    for i in range(tower):
+        at = f"vision_encoder.transformer.layers.{i}."
+        for name in "attention_norm", "ffn_norm":
+            vector(at + name + ".weight", V, 1, 0.1)
+        for name, rows, k, size in (("attention.wq", V, V, 2), ("attention.wk", V, V, 1), ("attention.wv", V, V, 1), ("attention.wo", V, V, 1),
+                                    ("feed_forward.w1", inner, V, 1), ("feed_forward.w3", inner, V, 1), ("feed_forward.w2", V, inner, 2)):
+            matrix(at + name, rows, k, size)
+    vector("pre_mm_projector_norm.weight", V, 1, 0.1)
+    matrix("patch_merger.merging_layer", V, v["spatial_merge_size"] ** 2 * V)
+    matrix("vision_language_adapter.w_in", D, V)
+    matrix("vision_language_adapter.w_out", D, D, 1.7)
     end()
     with open(os.path.join(d, "consolidated.safetensors.index.json"), "w", encoding="utf-8") as f:
         json.dump({"metadata": {}, "weight_map": where}, f)

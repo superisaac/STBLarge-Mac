@@ -1,5 +1,5 @@
-"""NemoChonk on Metal (docs/metal.md, steps 3.3, 3.4, 4.1 and 4.2): the engine loads a small checkpoint with the model's layers and random
-weights (small_model.py), and prefills and decodes text with it.
+"""NemoChonk on Metal (docs/metal.md, steps 3.3, 3.4 and 4.1 to 4.3): the engine loads a small checkpoint with the model's layers and
+random weights (small_model.py), and prefills and decodes text and images with it.
 
   reference   the streams after every block, and the logits, against the reference in PyTorch (ref/run_ref_nemochonk.py) on the CPU
   batches     1 to 8 positions at once, rollbacks and a new start, against one position at a time: the same bits
@@ -7,20 +7,26 @@ weights (small_model.py), and prefills and decodes text with it.
   mixed       random programs of all of these, on engines with other settings: every logit has the same bits (step E3a)
   drafter     the draft head's layer against the reference's
   drafts      text with the draft head, by its settings: the same tokens and logits as without
-  draft_states  the draft head's state is the same after steps, passes, prefills and a load
+  draft_states  the draft head's state is the same after steps, passes, prefills and a load, with and without images
+  tower       each stage of the vision tower against the official model's formulas in PyTorch, for images of three sizes
+  images      a text with images that give the embeddings of other tokens has the logits of the text with those, whatever way it is fed
   sessions    a state saved and loaded again, also by an engine with other settings: the same bits from there on; a warmed expert cache
   sampling    serve.py's Sampler picks the same tokens from the GPU's candidates as from the logits
   run         `stblarge run` prints the answer that the engine's logits give, one position after the other
   serve       `stblarge serve`: so do its answers, greedy and sampled, in several conversations by turns, and after a restart
+  pictures    the same for `serve` and `run` with images
   memory      other sizes of the expert cache and of --ctx: the same bits, and the buffers within the limit
 
-  python3 stbl/metal/test_model.py [NAME...]    needs numpy, torch and safetensors
+  python3 stbl/metal/test_model.py [NAME...]    needs numpy, torch and safetensors; pictures also pillow and opencv-python-headless
   STBL_SMALL_MODEL=DIR                          a checkpoint of small_model.py that is there already
 """
+import base64
+import collections
 import contextlib
 import functools
 import http.client
 import importlib.util
+import io
 import json
 import signal
 import socket
@@ -237,6 +243,30 @@ def test_prefill():
         e.close()
 
 
+def wander(e, tokens, logits, stop, g):
+    """Goes on to position `stop` by steps, passes and prefills, as g draws them: how many there were of each, and how many positions got
+    other logits than these"""
+    calls = collections.Counter({"other logits": 0, "steps": 0, "at once": 0, "taken back": 0, "prefills": 0})
+    while (at := lib.stbl_pos(e.m)) < stop:
+        left, kind = len(tokens) - at, g.integers(4)
+        if kind == 0:  # one position after the other
+            n = min(left, int(g.integers(1, 6)))
+            got, calls["steps"] = e.step(tokens[at : at + n])[1], calls["steps"] + n
+        elif kind == 1 and left >= 64:
+            n = int(g.integers(64, min(left, 300) + 1))
+            got, calls["prefills"] = e.prefill(tokens[at : at + n])[1][None], calls["prefills"] + 1
+        else:  # several at once, as a draft is verified: the last ones may be others, which are taken back
+            n = min(left, int(g.integers(1, 9)))
+            more = int(g.integers(0, 9 - n)) if at + 8 <= len(tokens) else 0
+            got = e.step_n(tokens[at : at + n] + [int(t) for t in g.integers(0, 1024, more)])[1][:n]
+            calls["at once"] += 1
+            if more:
+                lib.stbl_rollback(e.m, n)
+                calls["taken back"] += 1
+        calls["other logits"] += int((got.view(np.uint32) != logits[at + n - len(got) : at + n].view(np.uint32)).any(1).sum())
+    return calls
+
+
 def test_mixed(programs=12, seed=6):
     g = np.random.default_rng(seed)
     tokens = [int(t) for t in g.integers(0, 1024, 600)]
@@ -247,30 +277,75 @@ def test_mixed(programs=12, seed=6):
         slots = int(g.integers(65, 450))
         settings = {"STBL_PF_SUB": str(g.integers(8, 257)), "STBL_PREFILL_MAX": str(g.integers(30, 600))}
         e = Engine(len(tokens), slots, **settings)
-        calls, wrong, starts = {"steps": 0, "at once": 0, "taken back": 0, "prefills": 0}, 0, int(g.integers(1, 3))
+        calls, starts = collections.Counter(), int(g.integers(1, 3))
         for start in range(starts):
             lib.stbl_reset(e.m)
-            stop = len(tokens) if start == starts - 1 else int(g.integers(20, 400))
-            while (at := lib.stbl_pos(e.m)) < stop:
-                left, kind = len(tokens) - at, g.integers(4)
-                if kind == 0:  # one position after the other
-                    n = min(left, int(g.integers(1, 6)))
-                    got, calls["steps"] = e.step(tokens[at : at + n])[1], calls["steps"] + n
-                elif kind == 1 and left >= 64:
-                    n = int(g.integers(64, min(left, 300) + 1))
-                    got, calls["prefills"] = e.prefill(tokens[at : at + n])[1][None], calls["prefills"] + 1
-                else:  # several at once, as a draft is verified: the last ones may be others, which are taken back
-                    n = min(left, int(g.integers(1, 9)))
-                    more = int(g.integers(0, 9 - n)) if at + 8 <= len(tokens) else 0
-                    got = e.step_n(tokens[at : at + n] + [int(t) for t in g.integers(0, 1024, more)])[1][:n]
-                    calls["at once"] += 1
-                    if more:
-                        lib.stbl_rollback(e.m, n)
-                        calls["taken back"] += 1
-                wrong += (got.view(np.uint32) != logits[at + n - len(got) : at + n].view(np.uint32)).any(1).sum()
+            calls.update(wander(e, tokens, logits, len(tokens) if start == starts - 1 else int(g.integers(20, 400)), g))
         e.close()
-        say(f"program {k}: {slots} slots, " + ", ".join(f"{a[5:]} {b}" for a, b in settings.items()), wrong == 0,
-            f"{wrong} positions have other logits; " + ", ".join(f"{b} {a}" for a, b in calls.items()))
+        say(f"program {k}: {slots} slots, " + ", ".join(f"{a[5:]} {b}" for a, b in settings.items()), calls["other logits"] == 0,
+            ", ".join(f"{b} {a}" for a, b in calls.items()))
+
+
+def pictured(text, places):
+    """A text with images, each given by its first position, its rows and their length. A row is positions that take their embeddings from
+    the image, then a token. What the images give here are the embeddings of the text's own tokens, so that all must come out as for the text.
+    The text with the rows' last tokens, the tokens as the engine gets them with images, and what gives an engine the images."""
+    import torch
+
+    table = ref_model()[1].ck.get("tok_embeddings.weight").view(torch.int16).numpy().view(np.uint16)
+    text, shown, rows = list(text), list(text), []
+    for at, h, w in places:
+        for row in range(h):
+            shown[at : at + w] = [10] * w  # [IMG]
+            text[at + w] = shown[at + w] = 12 if row < h - 1 else 13  # [IMG_BREAK], [IMG_END]
+            rows.append((at, table[text[at : at + w]]))
+            at += w + 1
+
+    def show(e):
+        err = ctypes.create_string_buffer(512)
+        lib.stbl_qv_mm_cut(e.m, 0)
+        for at, row in rows:
+            if lib.stbl_qv_mm_add(e.m, 3072, 3, 2, 0, 0, at, 1, 1, len(row), row.ctypes.data, err, 512):
+                raise RuntimeError(err.value.decode())
+
+    return text, shown, show
+
+
+def test_images():
+    """The images' positions in the language model"""
+    g, stats = np.random.default_rng(15), (ctypes.c_longlong * 8)()
+    text, shown, show = pictured(g.integers(38, 1024, 600).tolist(), [(3, 1, 1), (9, 2, 5), (40, 12, 9), (163, 4, 70), (450, 5, 3), (590, 1, 9)])
+    e = Engine(600, 300)
+    logits = e.step(text)[1]
+    lib.stbl_reset(e.m)
+    say("the tokens without the images: other logits", (e.step(shown[:12])[1] != logits[:12]).any(1).tolist() == [False] * 3 + [True] * 9)
+    os.environ["STBL_QV_MM_CHECK"] = "1"  # the engine reads each row back that it wrote
+    try:
+        lib.stbl_reset(e.m), show(e)
+        same("with them, one position after the other: the text's", e.step(shown)[1], logits)
+        lib.stbl_qv_mm_stats(e.m, stats)
+        say("  the rows in the engine's streams are the images'", list(stats[2:5]) == [shown.count(10), 0, shown.count(10)], f"{stats[4]} rows, {stats[3]} values differ")
+        lib.stbl_reset(e.m)
+        e.prefill(shown[:100])
+        lib.stbl_qv_mm_done(e.m, 100)  # what the images before it gave is not needed any more
+        same("a prefill that ends in an image, and one from there", e.prefill(shown[100:300])[1][None], logits[299:300])
+        lib.stbl_reset(e.m)
+        try:
+            e.step(shown[:12])
+            what = "taken"
+        except RuntimeError as x:
+            what = str(x)
+        say("the first image again, which the engine does not have any more: refused", "fed without its features" in what, what)
+        for k in range(4):
+            lib.stbl_reset(e.m), show(e)
+            calls = wander(e, shown, logits, 600, g)
+            say(f"program {k}", calls["other logits"] == 0, ", ".join(f"{b} {a}" for a, b in calls.items()))
+        lib.stbl_qv_mm_stats(e.m, stats)
+        say("  the rows in the engine's streams are the images'", stats[3] == 0 and stats[2] == stats[4] > 0, f"{stats[4]} rows, {stats[3]} values differ")
+    finally:
+        del os.environ["STBL_QV_MM_CHECK"]
+    e.close()
+    say("a closed model leaves no buffer of theirs", lib.mtl_allocated() == 0)
 
 
 def with_drafts(e, tokens, logits, stop, prices=None, ask=False):
@@ -380,7 +455,8 @@ def test_draft_states():
     """Whatever way the engine came to a position, the draft head has the same state there. (So has the trunk, or its logits would differ, but
     for old rows in the convolution's rings, which nothing reads again.)"""
     g = np.random.default_rng(13)
-    tokens = [int(t) for t in g.integers(0, 1024, 400)]
+    text, shown, show = pictured(g.integers(0, 1024, 400).tolist(), [(2, 3, 9), (60, 2, 15), (124, 1, 1), (190, 7, 14), (297, 1, 2)])
+    tokens = text
 
     def ended(e):  # the drafts from there, and the state's part for the draft head: of each position 256 BF16 and 132 float, and the newest one's h
         d, s = e.draft(tokens[lib.stbl_pos(e.m)]), e.save()
@@ -399,7 +475,7 @@ def test_draft_states():
 
     def drafts_between(e):
         while (at := lib.stbl_pos(e.m)) < 300:
-            d = e.draft(tokens[at]) if at > 1 and g.integers(3) else [1, 2]
+            d = e.draft(tokens[at]) if at > 1 and tokens[at] != 10 and g.integers(3) else [1, 2]  # (drafts follow a token that the model chose)
             e.step_n(tokens[at : at + 1] + d, False)
             lib.stbl_rollback(e.m, 1)
 
@@ -422,19 +498,101 @@ def test_draft_states():
         e.prefill(tokens[80:300])
 
     first = None
-    for text, way, settings in (("one position after the other", one, {}), ("up to 8 at once, some of them taken back", several, {}),
-                                ("with drafts between", drafts_between, {}), ("by prefills", prefills, {}),
-                                ("by prefills, 8 rows of the draft head at a time", prefills, {"STBL_ML5_MTP_PF": "0"}),
-                                ("by prefills of at most 90 positions, 40 at a time", prefills, {"STBL_PREFILL_MAX": "90", "STBL_PF_SUB": "40"}),
-                                ("from a saved state", loaded, {})):
-        e = Engine(400, 300, STBL_DSPARK="1", **settings)
-        way(e)
-        d, state = ended(e)
-        first = first or (d, state)
-        if way is not one:
-            say(f"300 positions {text}: the same drafts, and the same state of the draft head", d == first[0] and (state == first[1]).all(),
-                f"{d}, {(state != first[1]).sum()} of {len(state)} bytes differ")
-        e.close()
+    for how, way, settings in (("one position after the other", one, {}), ("up to 8 at once, some of them taken back", several, {}),
+                               ("with drafts between", drafts_between, {}), ("by prefills", prefills, {}),
+                               ("by prefills, 8 rows of the draft head at a time", prefills, {"STBL_ML5_MTP_PF": "0"}),
+                               ("by prefills of at most 90 positions, 40 at a time", prefills, {"STBL_PREFILL_MAX": "90", "STBL_PF_SUB": "40"}),
+                               ("from a saved state", loaded, {})):
+        for tokens in text, shown:
+            e = Engine(400, 300, STBL_DSPARK="1", **settings)
+            if tokens is shown:
+                show(e)
+            way(e)
+            d, state = ended(e)
+            first = first or (d, state)
+            say(f"300 positions {how}{', with images' if tokens is shown else ''}: the same drafts, and the same state of the draft head",
+                d == first[0] and (state == first[1]).all(), f"{d}, {(state != first[1]).sum()} of {len(state)} bytes differ")
+            e.close()
+
+
+def ref_tower(px, stages, settings, get):
+    """Each stage of the vision tower, from the engine's before it, by the official model's steps (PixtralForConditionalGeneration in Mistral's
+    vLLM fork, as vision.h describes them): each step in double, its result rounded to BF16."""
+    import torch
+    import torch.nn.functional as F
+
+    def bf(x):
+        return x.to(torch.bfloat16).double()
+
+    def weight(name):
+        return get(name + ".weight").double()
+
+    def linear(x, name):
+        return bf(F.linear(x, weight(name)))
+
+    def norm(x, name, eps=1e-5):
+        return bf(x / torch.sqrt(x.square().mean(-1, keepdim=True) + eps) * weight(name))
+
+    stages = [torch.from_numpy(f32(s)).double() for s in stages]
+    size, heads = settings["patch_size"], settings["num_attention_heads"]
+    x = F.conv2d(torch.from_numpy(f32(px))[None].double(), weight("vision_encoder.patch_conv"), stride=size)[0]
+    h, w = x.shape[1:]
+    yield bf(x.flatten(1).T)
+    yield norm(stages[0], "vision_encoder.ln_pre")
+    turns = settings["rope_theta"] ** (-torch.arange(0, 128, 2).double() / 128)
+    angles = torch.cat([torch.outer(torch.arange(h).double(), turns[::2])[:, None].expand(h, w, 32),
+                        torch.outer(torch.arange(w).double(), turns[1::2])[None].expand(h, w, 32)], -1).reshape(h * w, 64)
+    for i in range(settings["num_hidden_layers"]):
+        at, x = f"vision_encoder.transformer.layers.{i}.", stages[1 + i]
+        n = norm(x, at + "attention_norm")
+        q, k, v = (linear(n, at + "attention." + m).view(h * w, heads, 128).transpose(0, 1) for m in ("wq", "wk", "wv"))
+        q, k = (bf(torch.view_as_real(torch.view_as_complex(a.reshape(heads, h * w, 64, 2)) * torch.polar(torch.ones_like(angles), angles)).flatten(2)) for a in (q, k))
+        x = bf(x + linear(bf(F.scaled_dot_product_attention(q, k, v)).transpose(0, 1).flatten(1), at + "attention.wo"))
+        n = norm(x, at + "ffn_norm")
+        yield bf(x + linear(bf(bf(F.silu(linear(n, at + "feed_forward.w1"))) * linear(n, at + "feed_forward.w3")), at + "feed_forward.w2"))
+    yield norm(stages[-5], "pre_mm_projector_norm")
+    yield linear(F.unfold(stages[-4].T.view(1, -1, h, w), 2, stride=2)[0].T, "patch_merger.merging_layer")
+    yield bf(F.gelu(linear(stages[-3], "vision_language_adapter.w_in"), approximate="tanh"))
+    yield linear(stages[-2], "vision_language_adapter.w_out")
+
+
+def test_tower():
+    """The vision tower: every stage against the official model's formulas, and its memory"""
+    _, model = ref_model()
+    with open(os.path.join(CKPT, "params.json")) as f:
+        settings = json.load(f)["vision_encoder"]
+    V, layers, err, g = settings["hidden_size"], settings["num_hidden_layers"], ctypes.create_string_buffer(512), np.random.default_rng(14)
+    names = ["the patches' projection", "the norm after it", *(f"layer {i}" for i in range(layers)), "the norm before the merger", "the merger", "GELU", "the features"]
+    need, live = (ctypes.c_longlong * 4)(), (ctypes.c_longlong * 4)()
+    held = lib.mtl_allocated()
+    t = lib.stbl_mv_open(CKPT.encode(), err, 512)
+    say("the tower opens", bool(t), err.value.decode())
+    for h, w in (28, 28), (56, 84), (924, 896):  # 4 and 24 patches, and 4,224, whose attention is computed in parts
+        patches, tokens = h * w // 14**2, h * w // 28**2
+        say(f"an image of {w} x {h}", lib.stbl_mv_need_bytes(CKPT.encode(), tokens, need, err, 512) == 0, err.value.decode())
+        px, dump, out = bf16(g.normal(size=(3, h, w))), np.empty(need[3], np.uint16), np.empty((tokens, 3072), np.uint16)
+        did = lib.stbl_mv_encode(t, px.ctypes.data, h, w, out.ctypes.data, dump.ctypes.data, err, 512)
+        lib.stbl_mv_live(live)
+        say("  it is encoded, and its workspace had the size that was told", did == 0 and lib.stbl_mv_last_ws(t) == need[1] and live[0] == need[0],
+            f"{need[1] / 2**20:.1f} MiB {err.value.decode()}")
+        shapes = [(patches, V)] * (layers + 3) + [(tokens, V), (tokens, 3072), (tokens, 3072)]
+        ends = np.cumsum([a * b for a, b in shapes])
+        stages = [part.reshape(s) for part, s in zip(np.split(dump, ends[:-1]), shapes)]
+        # In a layer the roundings of one step tip some of the next one's: with errors of 2^-24 before each of its roundings the reference
+        # itself has other values for 60% of a layer's, and rows up to 0.5% off. The other stages are a step or two.
+        for name, got, want in zip(names, stages, ref_tower(px, stages, settings, model.ck.get)):
+            off, alike = (size(f32(got) - want.numpy()) / size(want.numpy())).max(), (f32(got) == want.numpy()).mean()
+            say(f"  {name}", off < 0.01 if name.startswith("layer") else off < 0.002 and alike > 0.99,
+                f"{alike:.2%} of the values are the same; the rows are at most {off:.2%} off")
+        say("  the features are the last stage", (out == stages[-1]).all())
+        again = np.empty_like(out)
+        lib.stbl_mv_encode(t, px.ctypes.data, h, w, again.ctypes.data, None, err, 512)
+        say("  once more, without the stages: the same", (again == out).all())
+    for h, w in (30, 28), (28, 1568), (0, 28):
+        say(f"an image of {w} x {h} is refused", lib.stbl_mv_encode(t, px.ctypes.data, h, w, out.ctypes.data, None, err, 512) == -1, err.value.decode())
+    lib.stbl_mv_close(t)
+    lib.stbl_mv_live(live)
+    say("a closed tower leaves no buffer", list(live) == [0] * 4 and lib.mtl_allocated() == held, list(live))
 
 
 def test_sessions():
@@ -520,10 +678,10 @@ def frontend():
     return run.Tok(CKPT), model_registry.Format(CKPT)
 
 
-def answer(e, ids, n, end, sampler=None):
+def answer(e, ids, n, end, sampler=None, show=lambda: None):
     """The at most n tokens that follow ids, up to one of `end`: each the most likely one, or the one that serve.py's Sampler draws, by the
-    logits after all those before it, which the engine takes one after the other"""
-    lib.stbl_reset(e.m)
+    logits after all those before it, which the engine takes one after the other. show: gives the engine the images of ids"""
+    lib.stbl_reset(e.m), show()
     logits, out = e.step(ids)[1][-1], []
     while True:
         out.append(int(logits.argmax() if sampler is None else sampler.pick(logits, lib.stbl_pos(e.m))))
@@ -639,6 +797,84 @@ def test_serve():
                 say("  it reads the experts again that it had in its cache", warmed > 0, f"{warmed}")
                 stop()
     e.close()
+
+
+def test_pictures():
+    """The same with images"""
+    from PIL import Image
+
+    tok, chat = frontend()
+    import model_registry
+    import serve
+
+    vision = model_registry.vision_module(CKPT)
+    e, g, text = Engine(1024, 96), np.random.default_rng(16), prompts(17)
+    seen = vision.Images(CKPT, lib, e.m)
+    seen.set_ctx(1024)
+
+    def file(w, h, kind):
+        f = io.BytesIO()
+        Image.fromarray(g.integers(0, 256, (h // 8 + 1, w // 8 + 1, 3), np.uint8)).resize((w, h)).save(f, kind)
+        return f.getvalue()
+
+    def part(data, kind="png"):
+        return {"type": "image_url", "image_url": {"url": f"data:image/{kind};base64," + base64.b64encode(data).decode()}}
+
+    def said(*parts):
+        return {"role": "user", "content": [*parts, {"type": "text", "text": next(text)}]}
+
+    def want(messages, n, sampler=None):  # the tokens of these messages, and the answer to them
+        images = seen.prepare(vision.sources(messages))
+        ids = seen.expand(chat.encode_ids(messages), images)
+
+        def show():
+            seen.sync([])
+            if images:
+                seen.feed(seen.spans(ids, images), images)
+
+        return ids, answer(e, ids, n, tok.eos_ids, sampler, show)
+
+    a, b, c = part(file(300, 200, "PNG")), part(file(90, 41, "JPEG"), "jpeg"), part(file(1700, 500, "PNG"))  # 88, 8 and 55 x 17 positions for features
+    say("what the Mac has available decides whether an image has room", 0 < seen.pool.free() < lib.mtl_available() < os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"),
+        f"{seen.pool.free() / 2**30:.2f} GiB")
+    vision.VM.AVAILABLE, keep = lambda: vision.VM.GUARD + 1024 * 4096 + 2**27, vision.VM.AVAILABLE
+    try:
+        want([said(a)], 1)
+        what = "taken"
+    except ValueError as x:
+        what = str(x)
+    vision.VM.AVAILABLE = keep
+    say("  none for the tower: refused, with the option that makes room", "opening the vision tower" in what and "--reserve" in what, what)
+    for how, settings in ("with the draft head", {}), ("without it", {"STBL_DSPARK": "0"}):
+        with tempfile.TemporaryDirectory(prefix="stbl-test-") as d, server(d, **settings) as (ask, stop):
+            one, two = [said(a)], [{"role": "user", "content": next(text)}]  # two conversations by turns
+            for turn, (messages, T, more) in enumerate(((one, 0, None), (two, 0, None), (one, 0, said()), (two, 1, said(b, a)), (one, 1, said(b)), (two, 0, said()))):
+                messages += [more] if more else []
+                seed = int(g.integers(2**31))
+                ids, tokens = want(messages, 12, serve.Sampler(T, 0, 1, seed) if T else None)
+                _, r = ask("/v1/chat/completions", messages=messages, max_tokens=12, temperature=T, seed=seed, stbl_ids=True)
+                say(f"serve {how}: turn {turn + 1}, T {T}, the answer to a chat of {len(ids)} tokens, {ids.count(10)} of them of images ({r['stbl']['how']})",
+                    r["stbl"]["ids"] == tokens, f"{r['stbl']['ids']}")
+                messages += [{"role": "assistant", "content": r["choices"][0]["message"]["content"] or "a"}]
+            for what, messages in (("in a system message", [{"role": "system", "content": [a]}, said()]), ("that is none", [said(part(b"text"))]),
+                                   ("by its address", [said({"type": "image_url", "image_url": {"url": "https://127.0.0.1/a.png"}})]), ("too long for --ctx", [said(c), said(c)])):
+                status, r = ask("/v1/chat/completions", messages=messages, max_tokens=2)
+                say(f"  an image {what} is refused", status == 400, f"{status} {r.get('error', r)}")
+            status = stop()
+            say("  it ends when it is told to", status == 0, f"exit status {status}")
+    with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
+        path = os.path.join(d, "a picture.png")
+        with open(path, "wb") as f:
+            f.write(base64.b64decode(a["image_url"]["url"].split(",")[1]))
+        tokens = [0]
+        while min(tokens) < 38:  # (as in test_run)
+            message = said(a)
+            ids, tokens = want([message], 24)
+        p = program(d, "run", CKPT, "-p", message["content"][1]["text"], "--image", path, "-n", "24", "--ctx", "1024", "--state-dir", d)
+        out = p.communicate()[0].decode()
+        say(f"run: the answer to a prompt with an image, of {len(ids)} tokens", p.returncode == 0 and out == tok.decode(tokens) + "\n", f"{out!r}, exit status {p.returncode}")
+    seen.close(), e.close()
+    say("a closed tower and model leave no buffer", lib.mtl_allocated() == 0)
 
 
 def test_memory():

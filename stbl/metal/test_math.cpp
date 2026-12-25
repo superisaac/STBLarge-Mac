@@ -78,7 +78,7 @@ void on_all_cores(uint32_t n, F f) {
 
 constexpr double kLeast = 0x1p-126;  // the smallest normal number: to the GPU's operations what is below is 0
 constexpr uint32_t kPiece = 1u << 24;
-constexpr MtlKernel k_math{"test_math"}, k_math3{"test_math3"}, k_integers{"test_integers"}, k_warp{"test_warp"};
+constexpr MtlKernel k_math{"test_math"}, k_math3{"test_math3"}, k_integers{"test_integers"}, k_warp{"test_warp"}, k_matrix{"test_matrix"};
 
 // The GPU computes f of every float. right(x, y, error) says whether the bits y are right for x, and may set how many units in the last
 // place they are off; no more than `allowed` is.
@@ -117,8 +117,11 @@ bool same(uint32_t got, float want, double exact) {
     return exact != exact ? isnan(number(got)) : fabs(exact) < kLeast && !(got & 0x7fffffffu);
 }
 bool same(uint32_t got, float want) { return same(got, want, want); }
+// How many units in the last place y is off. For what is below the normal numbers it must be 0, and infinite for what is above them.
 double units(float y, double exact) {
-    if (!(fabs(exact) >= kLeast) || fabs(exact) >= 0x1p128) return 0;
+    if (exact != exact) return 0;
+    if (fabs(exact) < kLeast) return y == 0 ? 0 : INFINITY;
+    if (fabs(exact) >= 0x1p128) return y == copysign(INFINITY, exact) ? 0 : INFINITY;
     return fabs(y - exact) / scalbn(1.0, ilogb(exact) - 23);
 }
 double normal(float x) { return fabsf(x) < kLeast ? x * 0.0 : x; }  // x as the GPU's operations take it
@@ -169,6 +172,7 @@ void one_argument() {
         if (!(x >= (float)kLeast && x < INFINITY)) return true;
         return error = units(number(y), log((double)x)), same(y, cpu::logf(x));
     });
+    every_float("exp2f, of one number and of four", 15, 1, [](float x, uint32_t y, double &error) { return error = units(number(y), exp2((double)x)), same(y, cpu::exp2f(x)); });
 }
 
 void codes() {
@@ -309,6 +313,42 @@ void warps() {
         bad.empty() ? std::to_string(warps) + " warps" : bad.substr(0, 100));
 }
 
+// The products of 8 x 8 matrices, in which the kernels of the vision tower add (models/mistral_large5/kernels_vision.metal). Metal does not
+// say how these functions round. If this fails on a GPU, the kernels give other bits there, and metal/test_vision_kernels.py fails too.
+void matrices() {
+    constexpr uint32_t n = 1u << 16;
+    Shared<float> a(n * 256), b(n * 256), c(n * 64);
+    on_all_cores(n, [&](unsigned, uint32_t from, uint32_t to) {
+        std::mt19937_64 rng(from + 2);
+        for (uint32_t i = from; i < to; i++) {
+            const int spread = 1 + i % 20;
+            const auto any = [&] { return number(((uint32_t)rng() & 0x807fffffu) | (127 - spread + (uint32_t)(rng() % (2 * spread))) << 23); };
+            float *x = a.cpu + (size_t)i * 256, *y = b.cpu + (size_t)i * 256;
+            for (int k = 0; k < 256; k++) x[k] = any(), y[k] = any();
+            // every other column of b takes back what its first half added: the roundings are left, which show the order
+            for (int k = 0; k < 16; k++)
+                for (int j = 0; j < 8; j++) {
+                    x[j * 32 + k + 16] = x[j * 32 + k];
+                    if (j % 2) y[(k + 16) * 8 + j] = -y[k * 8 + j];
+                }
+        }
+    });
+    launch(k_matrix, n / 4, 128, 0, nullptr, c.gpu, a.gpu, b.gpu);
+    CK(cudaStreamSynchronize(nullptr));
+    std::atomic<uint64_t> wrong{0}, other{0};  // other: the sums that are not what the additions give backwards
+    on_all_cores(n, [&](unsigned, uint32_t from, uint32_t to) {
+        for (uint32_t i = from; i < to; i++)
+            for (int r = 0; r < 64; r++) {
+                const float *x = a.cpu + (size_t)i * 256 + r / 8 * 32, *y = b.cpu + (size_t)i * 256 + r % 8;
+                float s = 0, t = 0;
+                for (int k = 0; k < 32; k++) s = __builtin_fmaf(x[k], y[k * 8], s), t = __builtin_fmaf(x[31 - k], y[(31 - k) * 8], t);
+                wrong += !same(bits(c.cpu[(size_t)i * 64 + r]), s), other += bits(s) != bits(t);
+            }
+    });
+    say("a product of matrices adds its terms with an fma each, in their order", !wrong && other > n * 16,
+        wrong ? std::to_string(wrong) + " wrong" : std::to_string(n * 64) + " sums of 32");
+}
+
 }  // namespace
 
 int main(int, char **argv) {
@@ -320,6 +360,7 @@ int main(int, char **argv) {
         three_arguments();
         integers();
         warps();
+        matrices();
         one_argument();
     } catch (const std::exception &e) {
         say("no exception", false, e.what());

@@ -98,4 +98,8 @@ The checkpoint `mistralai/NemoChonk-Nano-95B-A7B-Preview` takes images. Its imag
   560 image, 311 MiB for 1540 x 1540; free memory dropped 3.3 GiB at the first image through `stblarge serve` on a DGX Spark). If that much is not free when the first image arrives, the expert
   cache lends the rest until the request's images are encoded; if it cannot, the request is a 400 that says what it needs.
 - With `--parallel` above 1 a request with an image is a 400 (the engine keeps the image positions of one sequence).
+- On a Mac (the Metal port, [metal.md](metal.md)) the pixels, the limits and the tower's memory are the same, but the expert cache
+  lends nothing: if that memory is not free when the first image arrives, the request is a 400, and the server needs a larger
+  `--reserve`. Measured on an M2 Max with random weights, the tower opens in 0.8 seconds, and the encode takes 1.7 seconds for a
+  900 x 560 image and 14 seconds for 1540 x 1540. A smaller picture is answered much sooner.
 

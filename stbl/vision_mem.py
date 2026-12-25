@@ -18,10 +18,12 @@ moment. The models' vision_serve.py Images call it:
                   lease) 0 / 1 (part of it taken back later by the engine) / -1; called on the thread that runs the engine (serve
                   holds the engine's lock while it prepares a request's images). A library without these entries lends nothing:
                   a request short of free memory is refused
-MemAvailable is read from /proc/meminfo; where there is none (the Mac's tests), free memory is unlimited unless a test sets
-AVAILABLE."""
+MemAvailable is read from /proc/meminfo, or on a Mac, which has none, from the engine library (metal/proc.cpp); where neither is there
+(the tests' stand-in libraries on a Mac), free memory is unlimited unless a test sets AVAILABLE."""
 import contextlib
+import ctypes
 import os
+import sys
 
 GIB = 1 << 30
 GUARD = int(1.5 * GIB)  # core/memguard.h MgCfg::oom: MemAvailable + SwapFree below this is "about to run out"
@@ -57,7 +59,7 @@ def _meminfo():
     return None
 
 
-AVAILABLE = _meminfo  # the bytes free now; None: unknown (no /proc), taken as unlimited
+AVAILABLE = _meminfo  # the bytes free now; None: unknown (no /proc), taken as unlimited but for a Mac's library (Pool.free)
 
 
 class Lender:
@@ -67,7 +69,6 @@ class Lender:
         self.lib, self.m, self.why = lib, m, None
         self.ok = lib is not None and all(hasattr(lib, f) for f in ("stbl_mem_lendable", "stbl_mem_borrow", "stbl_mem_return"))
         if self.ok:
-            import ctypes
             V, L = ctypes.c_void_p, ctypes.c_int64
             for f, args, res in (("stbl_mem_lendable", [V], L), ("stbl_mem_borrow", [V, L], L), ("stbl_mem_return", [V, L], ctypes.c_int)):
                 fn = getattr(lib, f)
@@ -122,6 +123,10 @@ class Pool:
 
     def free(self):
         a = AVAILABLE()
+        if a is None and sys.platform == "darwin" and hasattr(self.lender.lib, "mtl_available"):
+            f = self.lender.lib.mtl_available
+            f.argtypes, f.restype = [], ctypes.c_int64
+            a = f()
         return None if a is None else a - self.margin()
 
     def kept(self):

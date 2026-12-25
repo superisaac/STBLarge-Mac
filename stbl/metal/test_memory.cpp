@@ -34,7 +34,8 @@ void test_counters() {
     const double avail = vm_stat("Pages free") + vm_stat("Pages speculative") + vm_stat("Pages purgeable") + vm_stat("File-backed pages");
     say("MemAvailable is the free, purgeable and file-backed pages of vm_stat", fabs(s.mem_avail - avail) < 0.05 * avail,
         gib(s.mem_avail) + " and " + gib(avail));
-    say("the engine's reader of it (core/conc.cu) sees the same", fabs((double)conc_mem_available() - s.mem_avail) < 0.05 * avail);
+    say("the engine's reader of it (core/conc.cu) sees the same, and so does vision_mem.py's",
+        fabs((double)conc_mem_available() - s.mem_avail) < 0.05 * avail && fabs((double)mtl_available() - s.mem_avail) < 0.05 * avail);
     say("the free memory is a part of it, and the swap and the faults are counted", s.mem_free > 0 && s.mem_free <= s.mem_avail &&
         s.swap_free >= 0 && s.pswpin >= 0 && s.pswpout >= 0 && s.self_majflt >= 0 && s.t == 1.5);
     say("what macOS does not count is absent", s.psi_some == -1 && s.self_swap == -1 && !fopen("/proc/buddyinfo", "r"));
@@ -70,18 +71,22 @@ void test_cache_memory() {
     const int64_t g = 1ll << 30, head = 4 * g;
     size_t left = 0, ws = 0;
     CK(cudaMemGetInfo(&left, &ws));
-    say("a small system: what it has available decides", mtl_cache_memory(6 * g, head) == 6 * g);
+    const int64_t later = 3 * g / 2;
+    say("a small system: what it has available decides", mtl_cache_memory(6 * g, head, 0) == 6 * g);
     void *big = nullptr;
-    const int64_t largest = mtl_cache_memory(1000 * g, 0);  // the memory is no limit: Metal's
-    say("a large one: Metal's largest buffer or working set does", largest > g && largest <= (int64_t)ws - g, gib(largest) + " of a working set of " + gib(ws));
-    say("the headroom is the system's, not the GPU's", mtl_cache_memory(1000 * g, head) == largest + head);
+    const int64_t largest = mtl_cache_memory(1000 * g, 0, 0);  // the memory is no limit: Metal's
+    say("a large one: Metal's largest buffer or working set does", largest > g && largest <= (int64_t)ws - later, gib(largest) + " of a working set of " + gib(ws));
+    say("the engine's own headroom is the system's, not the GPU's", mtl_cache_memory(1000 * g, head, 0) == largest + head);
     say("that much can be allocated in one buffer", (cudaMalloc)(&big, (size_t)largest) == cudaSuccess, gib(largest));  // (not touched: no memory is taken)
-    say("with 1 GiB and more of the working set left for the buffers after it", mtl_cache_memory(1000 * g, 0) <= (int64_t)ws - largest - g);
+    say("with 1.5 GiB and more of the working set left for the buffers after it", mtl_cache_memory(1000 * g, 0, 0) <= (int64_t)ws - largest - later);
     (cudaFree)(big);
-    mtl_set_budget(3 * g);
-    say("a lower budget lowers it", mtl_cache_memory(1000 * g, 0) <= 2 * g && mtl_cache_memory(1000 * g, 0) > g);
+    mtl_set_budget(9 * g);
+    const int64_t all = mtl_cache_memory(1000 * g, head, 0) - head;
+    say("a lower budget lowers it", all <= 9 * g - later && all > 9 * g - later - g / 4, gib(all) + " of 9");
+    say("what is asked for beyond that headroom is left on the GPU's side too, up to 5 GiB", mtl_cache_memory(1000 * g, head + 2 * g, 2 * g) == all + head &&
+        mtl_cache_memory(1000 * g, head + 20 * g, 20 * g) == all + head + 15 * g && mtl_cache_memory(1000 * g, g, -3 * g) == all + g);
     mtl_set_budget(g / 2);
-    say("and none is left under 1 GiB of it", mtl_cache_memory(1000 * g, 0) == 0);
+    say("and none is left under 1.5 GiB of it", mtl_cache_memory(1000 * g, 0, 0) == 0);
 }
 
 // One allocation: the address the engine holds, the bytes, and whether it is pinned memory

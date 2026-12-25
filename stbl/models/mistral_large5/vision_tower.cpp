@@ -155,6 +155,10 @@ const uint8_t *mv_raw(const StDir &f, const std::string &name, size_t count) {
     if (!x) throw std::runtime_error("vision tower: no tensor " + name);
     if (x->type != DT_BF16 || x->nbytes != count * 2)
         throw std::runtime_error("vision tower: " + name + " is not BF16 of " + std::to_string(count) + " values");
+#ifdef __APPLE__
+    radvisory r = {(off_t)x->offset, (int)x->nbytes};  // else the copy from the mapping makes macOS read it page by page
+    fcntl(f.fd[x->shard], F_RDADVISE, &r);
+#endif
     return f.data(*x);
 }
 const uint16_t *mv_bf16(MvTower &t, const StDir &f, const std::string &name, size_t count) {
@@ -311,7 +315,11 @@ extern "C" int stbl_mv_encode(MvTower *t, const uint16_t *pixels, int H, int W, 
             const MvLayer &l = t->layer[i];
             stbl_mv_rmsnorm(XN, Hs, l.an, P, D, c.eps, st);
             lin(kMvQkv, PK, XN, l.qkv, 3 * D, D, P);
+#ifdef __APPLE__
+            stbl_mv_attention_in(XN, PK, P, c.heads, px, (size_t)(b[2] - b[0]), st);  // (the pixels and the patches have been read)
+#else
             stbl_mv_attention(XN, PK, P, c.heads, st);
+#endif
             lin(kMvRes, Hs, XN, l.wo, D, D, P);
             stbl_mv_rmsnorm(XN, Hs, l.fn, P, D, c.eps, st);
             lin(kMvSwiglu, PK, XN, l.w13, 2 * c.inter, D, P);
