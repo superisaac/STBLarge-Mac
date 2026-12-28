@@ -4,6 +4,7 @@ random weights (small_model.py), and prefills and decodes text and images with i
   reference   the streams after every block, and the logits, against the reference in PyTorch (ref/run_ref_nemochonk.py) on the CPU
   batches     1 to 8 positions at once, rollbacks and a new start, against one position at a time: the same bits
   prefill     the layer-wise prefill, of other lengths, in other passes and pieces, against the same
+  ahead       the same when it reads experts for the next layer, and which ones it reads (step 5.4)
   switches    the same prefills without the GPU's matrix functions, as on a GPU that rounds these in another way, and with both and the
               engine's own comparison (STBL_ML5_PF_XTC, step 5.3)
   mixed       random programs of all of these, on engines with other settings: every logit has the same bits (step E3a)
@@ -18,6 +19,7 @@ random weights (small_model.py), and prefills and decodes text and images with i
   serve       `stblarge serve`: so do its answers, greedy and sampled, in several conversations by turns, and after a restart
   pictures    the same for `serve` and `run` with images
   memory      other sizes of the expert cache and of --ctx: the same bits, and the buffers within the limit
+  calibration what the first load measures of the drive and the GPU, how the next ones use it, and what `stblarge doctor` says of it
 
   python3 stbl/metal/test_model.py [NAME...]    needs numpy, torch and safetensors; pictures also pillow and opencv-python-headless
   STBL_SMALL_MODEL=DIR                          a checkpoint of small_model.py that is there already
@@ -25,15 +27,18 @@ random weights (small_model.py), and prefills and decodes text and images with i
 import base64
 import collections
 import contextlib
+import fcntl
 import functools
 import http.client
 import importlib.util
 import io
+import itertools
 import json
 import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 
 import small_model
@@ -46,10 +51,10 @@ TOKENS = [int(t) for t in np.random.default_rng(3).integers(0, 1024, 48)]
 class Engine:
     """The model, opened with settings (STBL_*) of its own"""
 
-    def __init__(self, ctx=256, slots=65, **settings):
+    def __init__(self, ctx=256, slots=65, path=None, **settings):
         os.environ.update(settings)
         err = ctypes.create_string_buffer(4096)
-        self.m = lib.stbl_open(CKPT.encode(), ctx, slots, err, len(err))
+        self.m = lib.stbl_open((path or CKPT).encode(), ctx, slots, err, len(err))
         for k in settings:
             del os.environ[k]
         if not self.m:
@@ -243,6 +248,56 @@ def test_prefill():
         e = Engine(512, slots, **settings)
         check(f"{text}: a prefill of 500 positions and 8 after it", 500)
         e.close()
+    for slots in 65, 80, 90, 130:  # (test_ahead has more of it)
+        e = Engine(512, slots, STBL_PF_AHEAD="64")
+        for n in 500, 200:
+            lib.stbl_reset(e.m)
+            check(f"reads ahead with a cache of {slots} experts: a prefill of {n} positions and 8 after it", n)
+        e.close()
+
+
+def test_ahead():
+    """From 512 positions on (STBL_PF_AHEAD) a prefill reads the experts that the next layer will likely need while the GPU computes a layer.
+    With many experts and few positions some of these turn out to be of no use."""
+    with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
+        small_model.make(d, "MEMEMEME", experts=128, data=32)
+        tokens, trace = [int(t) for t in np.random.default_rng(4).integers(0, 1024, 108)], os.path.join(d, "trace")
+        settings = {"STBL_TRACE": trace, "STBL_PREFETCH": "0", "STBL_PF_AHEAD": "16", "STBL_PF_MIN": "16"}
+
+        def events(kinds):
+            """What the engine did, in its order: [(kind, layer, expert)]"""
+            with open(trace) as f:
+                return [(k, int(layer), int(x)) for _, k, layer, x in map(str.split, f) if k in kinds]
+
+        e = Engine(256, 512, d, **settings)
+        logits = e.step(tokens)[1]
+        e.close()
+        took, at = [], 0
+        for k, layer, x in events("FHM"):  # position x begins; an expert that it takes was in the cache, or was not
+            if k == "F":
+                at = x
+            else:
+                took.append((at, layer, x))
+        for slots in 300, 400, 460:  # the pool has no room to read ahead, room for 43 experts, and for 88
+            for n in 16, 40, 100:
+                e = Engine(256, slots, d, **settings)
+                last = e.prefill(tokens[:n])[1]
+                same(f"a cache of {slots} experts: a prefill of {n} positions and 8 after it", np.concatenate([last[None], e.step_n(tokens[n : n + 8])[1]]),
+                     logits[n - 1 : n + 8])
+                lib.stbl_reset(e.m)
+                same("  a new start", e.step(tokens)[1], logits)
+                keys, routed = np.empty(512, np.uint64), len({t[1:] for t in took})
+                held = lib.stbl_cache_keys(e.m, keys.ctypes.data, len(keys))
+                say("  after which every slot of the cache is in use", held == min(slots, routed), f"{held} of {slots}, for {routed} experts")
+                e.close()
+                if slots == 300:
+                    continue
+                did = list(itertools.takewhile(lambda v: v[0] != "F", events("DYF")))  # by the prefill: D when a read begins, Y when it has ended
+                first, end = [{v[:2]: i for i, v in order} for order in (reversed(list(enumerate(did))), enumerate(did))]
+                say("  a layer's reads begin before the last one of the layer before it has ended", all(first["D", i + 1] < end["Y", i] for i in range(3)))
+                if slots == 400:  # (43 are fewer than any layer needs, so each has others to read once its routing is known)
+                    of_use = {t[1:] for t in took if t[0] < n}
+                    say("  and none that is of no use begins once that is known", all(did[end["D", i]][1:] in of_use for i in range(4)))
 
 
 def test_switches():
@@ -291,7 +346,7 @@ def test_mixed(programs=12, seed=6):
     e.close()
     for k in range(programs):
         slots = int(g.integers(65, 450))
-        settings = {"STBL_PF_SUB": str(g.integers(8, 257)), "STBL_PREFILL_MAX": str(g.integers(30, 600))}
+        settings = {"STBL_PF_SUB": str(g.integers(8, 257)), "STBL_PREFILL_MAX": str(g.integers(30, 600)), "STBL_PF_AHEAD": str(g.choice([64, 512]))}
         e = Engine(len(tokens), slots, **settings)
         calls, starts = collections.Counter(), int(g.integers(1, 3))
         for start in range(starts):
@@ -919,9 +974,60 @@ def test_memory():
     lib.mtl_set_budget(whole)
 
 
+def test_calibration():
+    with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
+        path, dev = os.path.join(d, "calib.json"), os.stat(CKPT).st_dev
+        env = {**os.environ, "STBL_SMALL_MODEL": CKPT, "STBL_STATE_DIR": d}
+        del env["STBL_CALIB"]
+
+        def load():
+            """Loads the model in another process: what the load says, and calib.json's only entry"""
+            p = subprocess.run([sys.executable, "-c", "import test_model; test_model.Engine().close()"], cwd=os.path.join(STBL, "metal"), env=env,
+                               capture_output=True, text=True)
+            (key, v), = json.load(open(path)).items()
+            return p.stderr, key.split(" | "), v
+
+        log, key, v = load()
+        drives = re.findall(r'"Product Name"\s*=\s*"([^"]*)"', subprocess.run(["ioreg", "-rlw0", "-c", "IOBlockStorageDevice"], capture_output=True, text=True).stdout)
+        number, _, name = key[1].partition(" ")
+        say("the first load measures", "calib measured in" in log and min(v["disk_gbps"], v["t0_ms"], v["b_dev_gbps"], v["wake_us"]) > 0, v)
+        say("  for this host, drive and GPU", key[0] == socket.gethostname() and number == f"{os.major(dev)}:{os.minor(dev)}" and name in drives and len(key) == 3,
+            " | ".join(key[1:]))
+        n = 1
+        while v["provisional"] and n < 4:  # (something else used the drive, or its speed changed: then the next load measures again)
+            (_, _, v), n = load(), n + 1
+        say("  by the drive's own count of bytes nothing else used it", "not readable" not in log and not v["provisional"], f"{n} loads")
+        v.update(disk_gbps=3.21, provisional=0)
+        with open(path, "w") as f:
+            f.write("{\n" + json.dumps(" | ".join(key)) + ": " + json.dumps(v) + "\n}\n")
+        log, _, w = load()
+        say("the next one takes the numbers of the file", "D 3.21 GB/s" in log and "PREFETCH 8," in log and "calib measured" not in log and w == v)
+        out = subprocess.run([sys.executable, os.path.join(STBL, "cli.py"), "doctor", CKPT], env=env, capture_output=True, text=True).stdout
+        say("`stblarge doctor` finds them", re.search(r"read speed.*D 3\.21 GB/s", out) is not None, next((x for x in out.splitlines() if "read speed" in x), out[-300:]))
+        env["STBL_CALIB"], end = "redo", threading.Event()
+
+        def write():  # past the page cache, about 0.4 GB/s
+            fd = os.open(os.path.join(d, "other"), os.O_RDWR | os.O_CREAT)
+            fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+            for i in range(4000):
+                if end.wait(0.002):
+                    break
+                os.pwrite(fd, bytes(1 << 20), (i % 64) << 20)
+            os.close(fd)
+
+        other = threading.Thread(target=write)
+        other.start()
+        log, _, w = load()
+        end.set(), other.join()
+        say("measured again beside a program that writes, the numbers are provisional", "the drive was busy" in log and w["provisional"] == 1, w)
+        del env["STBL_CALIB"]
+        say("  and the next load measures again", "calib redone" in load()[0])
+
+
 if __name__ == "__main__":
     for k in [k for k in os.environ if k.startswith("STBL_")]:
         del os.environ[k]
+    os.environ["STBL_CALIB"] = "0"  # (else each load would write into the user's calib.json)
     with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
         if not CKPT:
             CKPT = d

@@ -37,6 +37,13 @@ template [[host_name("stbl_mem_fill16")]] kernel void stbl_mem_fill<uint4>(const
 template [[host_name("stbl_mem_fill4")]] kernel void stbl_mem_fill<uint>(constant FillArgs &, uint);
 template [[host_name("stbl_mem_fill1")]] kernel void stbl_mem_fill<uchar>(constant FillArgs &, uint);
 
+// One thread that counts, for the GPU to stay on while the host waits for the drive (mtl_host_waits)
+kernel void stbl_count(constant uint &n [[buffer(0)]], device float *out [[buffer(1)]]) {
+    float x = *out;
+    for (uint i = 0; i < n; i++) x = fma(x, 0.5f, 1.f);
+    *out = x;
+}
+
 // Bytes that the CPU passed with the launch: they follow the struct
 struct PutArgs {
     ulong dst, width;

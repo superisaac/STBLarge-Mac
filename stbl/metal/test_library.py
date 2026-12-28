@@ -61,13 +61,13 @@ def main():
         say("a model without Metal kernels is refused, and the error names the ones that run",
             not m and "deepseek_v41" in e and all(t in e for t in ROW["models"]) and "qwen4_exp" not in e, e.replace(d, "DIR"))
 
-    get = "libc = ctypes.CDLL(None); libc.getenv.restype = ctypes.c_char_p\nprint(*[libc.getenv(k) for k in (b'STBL_GRAPH', b'STBL_CALIB')])"
-    for k in ("STBL_GRAPH", "STBL_CALIB"):
+    get = "libc = ctypes.CDLL(None); libc.getenv.restype = ctypes.c_char_p\nprint(*[libc.getenv(k) for k in (b'STBL_GRAPH', b'STBL_URING_PF')])"
+    for k in ("STBL_GRAPH", "STBL_URING_PF"):
         os.environ.pop(k, None)
     out = child(get).splitlines()[-1]
-    say("the switches with another default on macOS are set", out == "b'0' b'0'", out)
-    out = child(get, STBL_CALIB="1").splitlines()[-1]
-    say("and a value that is set already stays", out == "b'0' b'1'", out)
+    say("the switches with another default on macOS are set: no CUDA graphs, 4 prefetched pieces in flight", out == "b'0' b'4'", out)
+    out = child(get, STBL_GRAPH="1", STBL_URING_PF="8").splitlines()[-1]
+    say("and a value that is set already stays", out == "b'1' b'8'", out)
 
     print(f"test_library: {len(FAILED)} failed")
     return 1 if FAILED else 0

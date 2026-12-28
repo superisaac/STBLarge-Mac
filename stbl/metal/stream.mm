@@ -353,6 +353,39 @@ double time_of(const Mark &m) {
     }
 }
 
+// Work for the GPU while it would have none: one thread that counts for 0.3 ms, and another one behind it. They have a queue of their own, so
+// what a stream commits meanwhile runs beside them. They take 1.5 W on an M2 Max.
+void keep_on() {
+    struct Count {
+        std::mutex mu;
+        const MtlPipeline *p = nullptr;
+        id<MTLCommandQueue> queue;
+        id<MTLBuffer> x;
+        id<MTLCommandBuffer> runs[2];
+    };
+    static Count &c = *new Count;
+    const uint32_t n = 10000;
+    std::lock_guard<std::mutex> lk(c.mu);
+    if (!c.p) {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device();
+        c.queue = [dev newCommandQueue], c.x = [dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+        c.p = &own_kernel("stbl_count");
+    }
+    for (id<MTLCommandBuffer> __strong &r : c.runs) {
+        if (r && r.status < MTLCommandBufferStatusCompleted) continue;
+        @autoreleasepool {
+            r = [c.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [r computeCommandEncoder];
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)c.p->pso];
+            [enc setBytes:&n length:sizeof n atIndex:0];
+            [enc setBuffer:c.x offset:0 atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [enc endEncoding];
+            [r commit];
+        }
+    }
+}
+
 }  // namespace
 
 cudaError_t mtl_dispatch(cudaStream_t st, const MtlPipeline &p, const unsigned groups[3], const unsigned threads[3], size_t smem, const void *args,
@@ -375,6 +408,19 @@ void mtl_break_next(cudaStream_t st) {
 }
 
 extern "C" {
+
+// The engine's host waits for the drive, not for the GPU, and calls this again and again meanwhile. On CUDA the launches made so far run by then;
+// here they would begin at the next record, after the reads. And a GPU that had no work for 1 ms switches itself off: the next launch
+// begins 0.5 ms after its commit, not 0.08, and after 3 ms it also runs up to twice as long at first (docs/metal.md, section 3.5).
+void mtl_host_waits(cudaStream_t st) {
+    CUstream_st &s = stream(st);
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (s.cb)
+        @autoreleasepool {
+            commit(s);
+        }
+    if (idle(s) && !g_failed) keep_on();
+}
 
 // ---- streams ----
 

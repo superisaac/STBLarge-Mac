@@ -42,9 +42,13 @@ void pf_alloc(stbl_model *m, PfState &p, int N_, uint8_t *base) {
 }
 
 #ifdef __APPLE__
-// Lowers the positions of a pass to as many as have their buffers in the quarter of the expert cache that pf_borrow takes at most: a Mac's
-// cache can be too small for STBL_PREFILL_MAX of them. How a prompt is cut into passes changes no output.
-void pf_fit(stbl_model *m, PfState &p) {
+// For the small expert cache of a Mac. The positions of a pass: as many as have their buffers in the quarter of the cache that pf_borrow
+// takes at most (how a prompt is cut into passes changes no output). The pool of the experts that are read: up to half of the cache, `pool`
+// slots (STBL_PF_POOL) at most, where a quarter leaves no room to read the next layer's while the GPU computes. A layer's experts still fit
+// beside the two, so take_slot always finds one that the layer at work does not use.
+void pf_fit(stbl_model *m, PfState &p, int pool) {
+    const int slots = m->ec.slots;
+    if (!m->sp) p.pool_n = std::max(p.pool_n, std::min({pool, slots / 2, slots - slots / 4 - m->c.experts - 1}));
     int fits = 1, cap = p.cap;
     while (fits < cap) {
         const int n = (fits + cap + 1) / 2;

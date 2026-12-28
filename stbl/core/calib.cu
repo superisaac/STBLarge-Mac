@@ -30,6 +30,11 @@ std::string calib_key(const stbl_model *m) {
     std::string drive = "?";
     struct stat st;
     if (!m->f.paths.empty() && stat(m->f.paths[0].c_str(), &st) == 0) {
+#ifdef __APPLE__
+        drive = std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
+        uint64_t rd = 0, wr = 0;
+        if (std::string model; mtl_drive(st.st_dev, model, rd, wr) && !model.empty()) drive += " " + model;
+#else
         const unsigned ma = (unsigned)(st.st_dev >> 8) & 0xfff, mi = (unsigned)((st.st_dev & 0xff) | ((st.st_dev >> 12) & 0xfff00));
         drive = std::to_string(ma) + ":" + std::to_string(mi);
         for (const char *sub : {"/device/model", "/../device/model"}) {
@@ -44,6 +49,7 @@ std::string calib_key(const stbl_model *m) {
                 break;
             }
         }
+#endif
     }
     cudaDeviceProp prop;
     std::string gpu = cudaGetDeviceProperties(&prop, 0) == cudaSuccess ? prop.name : "?";
@@ -120,6 +126,14 @@ bool calib_write(const std::string &path, const std::string &key, const Calib &c
 }
 
 // The block device's sectors read and written so far (/proc/diskstats, the line of dev's major:minor); false when not found.
+#ifdef __APPLE__
+bool disk_sectors(dev_t dev, uint64_t &rd, uint64_t &wr) {  // (its driver's counters: metal/proc.cpp)
+    std::string name;
+    const bool ok = mtl_drive(dev, name, rd, wr);
+    rd /= 512, wr /= 512;
+    return ok;
+}
+#else
 bool disk_sectors(dev_t dev, uint64_t &rd, uint64_t &wr) {
     const unsigned ma = (unsigned)(dev >> 8) & 0xfff, mi = (unsigned)((dev & 0xff) | ((dev >> 12) & 0xfff00));
     std::ifstream in("/proc/diskstats");
@@ -135,6 +149,7 @@ bool disk_sectors(dev_t dev, uint64_t &rd, uint64_t &wr) {
     }
     return false;
 }
+#endif
 
 // D and t0 (core/calib.h) from random reads of the main layers' expert segments in the checkpoint's shards (ckpt_seg, ckpt_src:
 // load()'s copy of the tables before a derived store rewrites them; with STBL_F11, which the recipe opens at its LoadStep::kWeights,

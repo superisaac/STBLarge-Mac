@@ -140,6 +140,7 @@ void test_experts(const stbl_model *m, const std::string &when, size_t want) {
 
 stbl_model *load(const std::string &dir, int slots) {
     char err[4096] = "";
+    setenv("STBL_CALIB", "0", 1);  // (else the load would write into the user's calib.json)
     stbl_model *m = stbl_open(dir.c_str(), 256, slots, err, sizeof err);
     if (!m) throw std::runtime_error(err);
     return m;

@@ -17,6 +17,10 @@
 FILE *stbl_fopen(const char *path, const char *mode);
 #define fopen stbl_fopen
 
+// What /proc/diskstats and /sys say of the drive that has a file (metal/proc.cpp): its name, and its bytes read and written so far.
+#include <string>
+bool mtl_drive(dev_t dev, std::string &name, uint64_t &read, uint64_t &written);
+
 // O_DIRECT: macOS has fcntl(fd, F_NOCACHE, 1) after the open instead (core/engine_load.cu, for the experts' descriptors).
 #ifndef O_DIRECT
 #define O_DIRECT 0
@@ -29,6 +33,9 @@ FILE *stbl_fopen(const char *path, const char *mode);
 
 // The memory that core/engine_load.cu sizes the expert cache from: MemAvailable within what Metal allows (metal/mem_runtime.mm).
 extern "C" int64_t mtl_cache_memory(int64_t available, int64_t headroom, int64_t asked);
+
+// For the loops in which the host waits for the drive while the GPU has work or could have some (metal/stream.mm).
+extern "C" void mtl_host_waits(struct CUstream_st *st);
 
 // posix_fadvise, which macOS does not have. POSIX_FADV_DONTNEED: the range's whole pages leave the page cache (written first when
 // they are dirty). The other hints do nothing.

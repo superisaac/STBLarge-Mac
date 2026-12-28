@@ -177,7 +177,7 @@ $(MTL_OUT)/test_kernels.metallib: $(MTL_OUT)/metal/test_kernels.air
 	xcrun -sdk macosx metallib $^ -o $@
 
 libstbl-metal.dylib: $(MTL_OBJS) $(MTL_OUT)/stubs.o libstbl.metallib
-	$(CXX) -shared -install_name @rpath/$@ $(MTL_OBJS) $(MTL_OUT)/stubs.o -framework Metal -framework Foundation -o $@
+	$(CXX) -shared -install_name @rpath/$@ $(MTL_OBJS) $(MTL_OUT)/stubs.o -framework Metal -framework Foundation -framework IOKit -o $@
 
 # the tests that are programs, metal/test_*.cpp. The ones of MTL_LIB_TESTS link the library. The others are linked with its objects
 # except model.o, for they include model.cu to reach what is in its anonymous namespace; the runtime then looks for the kernels
@@ -187,7 +187,7 @@ $(MTL_LIB_TESTS): $(MTL_OUT)/test_%: $(MTL_OUT)/metal/test_%.o libstbl-metal.dyl
 	$(CXX) $< libstbl-metal.dylib -Wl,-rpath,@executable_path/../.. -o $@
 $(MTL_OUT)/test_%: $(MTL_OUT)/metal/test_%.o $(MTL_OBJS) $(MTL_OUT)/stubs.o libstbl.metallib
 	ln -sf ../../libstbl.metallib $(MTL_OUT)/libstbl.metallib
-	$(CXX) $(filter-out $(MTL_OUT)/model.o,$(filter %.o,$^)) -framework Metal -framework Foundation -o $@
+	$(CXX) $(filter-out $(MTL_OUT)/model.o,$(filter %.o,$^)) -framework Metal -framework Foundation -framework IOKit -o $@
 
 clean: clean-metal
 clean-metal:

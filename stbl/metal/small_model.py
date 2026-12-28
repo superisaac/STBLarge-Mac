@@ -6,11 +6,13 @@ and their index.
     python3 stbl/metal/small_model.py DIR       1.9 GB, in a few seconds; needs numpy
 
     import small_model
-    small_model.make(DIR, pattern="M*EMEMEM-", experts=32, vocab=12288, topk=16, seed=1, tower=2)
+    small_model.make(DIR, pattern="M*EMEMEM-", experts=32, vocab=12288, topk=16, seed=1, tower=2, data=None)
 
 pattern: hybrid_layer_pattern, M a GDP mixer, * a sparse attention, each followed by E (MoE), - (dense) or no FFN. The default has each
 kind of block, 3 MoE layers, and an attention that chooses among the positions from the 17th on (dsa.topk, 2048 in the release).
-experts: 20 at least, for the engine ranks that many of a layer (twice those that a token takes). tower: the vision tower's layers.
+experts: 20 at least, for the engine ranks that many of a layer (twice those that a token takes). data: so many of a layer's experts have
+weights of their own, and the others share these, which keeps a checkpoint of many experts small; the engine reads such a file, the
+reference does not. tower: the vision tower's layers.
 """
 import base64
 import itertools
@@ -68,7 +70,7 @@ def tokenizer(vocab):
             "model_settings_builder": fix["model_settings_builder"], "image": fix["image"]}
 
 
-def make(d, pattern="M*EMEMEM-", experts=32, vocab=12288, topk=16, seed=1, tower=2):
+def make(d, pattern="M*EMEMEM-", experts=32, vocab=12288, topk=16, seed=1, tower=2, data=None):
     g = np.random.default_rng(seed)
     with open(os.path.join(RELEASE, "params.json"), encoding="utf-8") as f:
         p = json.load(f)
@@ -127,6 +129,10 @@ def make(d, pattern="M*EMEMEM-", experts=32, vocab=12288, topk=16, seed=1, tower
         vector(at + "router_biases", experts, 0, 0.05)
         for e in range(experts):  # MXFP4: any code is a value, and the scales are the exponents of 2^-6 and 2^-5, or 2^-8 and 2^-7
             for name, rows, k, low in ("w1", 4096, 768, 121), ("w2", 768, 4096, 119):
+                if data and e >= data:
+                    for end in "weight", "weight_scale":
+                        shard.head[at + f"experts.{e}.{name}.{end}"] = shard.head[at + f"experts.{e % data}.{name}.{end}"]
+                    continue
                 shard.put(at + f"experts.{e}.{name}.weight", np.frombuffer(g.bytes(rows * k // 2), np.uint8).reshape(rows, k // 2), "U8")
                 shard.put(at + f"experts.{e}.{name}.weight_scale", g.integers(low, low + 2, (rows, k // 32), np.uint8), "U8")
 

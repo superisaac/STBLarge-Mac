@@ -852,6 +852,9 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     bool sp_done = false;
     if (m->nur_n) CK(cudaEventRecord(m->nur_ev, m->st));  // the GPU is idle once it has passed
     auto svc = [&] {  // STBL_NURSERY: promotions while the host waits (not while the guess runs)
+#ifdef __APPLE__
+        mtl_host_waits(m->st);  // the experts launched so far begin now
+#endif
         if (m->nur_n) nur_service(m, !spf || sp_done ? m->nur_ev : nullptr);
     };
     auto wait_reads = [&](UrWait &w) {

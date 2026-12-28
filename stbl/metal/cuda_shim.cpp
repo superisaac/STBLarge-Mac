@@ -46,10 +46,10 @@ cudaError_t not_supported(const char *call) {
     return g_last = cudaErrorNotSupported;
 }
 
-// The switches whose default is another one here, before anything reads them; a value that the user set stays: there are no CUDA
-// graphs and no kernels yet for the calibration.
+// The switches whose defaults are others here, before anything reads them; a value that the user set stays.
 __attribute__((constructor)) void metal_defaults() {
-    for (const char *name : {"STBL_GRAPH", "STBL_CALIB"}) setenv(name, "0", 0);
+    setenv("STBL_GRAPH", "0", 0);     // there are no CUDA graphs
+    setenv("STBL_URING_PF", "4", 0);  // prefetched pieces in flight: 4 keep an M2 Max's drive busy, and with 8 the pieces that a layer needs wait longer
 }
 
 }  // namespace

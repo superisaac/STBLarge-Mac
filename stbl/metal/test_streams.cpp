@@ -384,6 +384,64 @@ void test_two_streams() {
     CK(cudaFree(x[0])), CK(cudaFree(x[1]));
 }
 
+// mtl_host_waits, which the engine calls while its host waits for the drive
+void test_host_waits() {
+    const uint32_t n = 4096;
+    uint32_t *x = dev<uint32_t>(n);
+    const volatile uint32_t *seen = (const uint32_t *)mtl_gpu_to_cpu((uint64_t)x);
+    cudaStream_t s = new_stream(), other = new_stream();
+    int held = 0, begun = 0;
+    const int rounds = 30;
+    CK(cudaMemset(x, 0, n * 4));
+    for (int k = 0; k < rounds; k++) {
+        const uint32_t before = *seen;
+        mix(s, x, x, 1, 1, 1);  // adds 1
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        held += *seen == before;
+        for (const double t = now(); *seen == before && now() - t < 1;) mtl_host_waits(s);
+        begun += *seen == before + 1;
+    }
+    say("a launch that waits for a record begins when the host waits", held == rounds && begun == rounds, std::to_string(held) + " waited, " + std::to_string(begun) + " began");
+    cudaEvent_t e = new_event();
+    spin(other, 3), CK(cudaEventRecord(e, other)), CK(cudaStreamWaitEvent(s, e));
+    const uint32_t before = *seen;
+    mix(s, x, x, 1, 1, 1);
+    bool early = false;
+    for (const double t = now(); *seen == before && now() - t < 1;) mtl_host_waits(s), early = early || (*seen != before && cudaEventQuery(e) != cudaSuccess);
+    say("but not before what its stream waits for", *seen == before + 1 && !early);
+    {
+        std::atomic<bool> done{false};
+        std::thread host([&] {
+            while (!done) mtl_host_waits(s);
+        });
+        const uint32_t from = *seen, launches = 5000;
+        for (uint32_t k = 0; k < launches; k++) mix(s, x, x, 1, 1, 1);
+        CK(cudaStreamSynchronize(s));
+        done = true, host.join();
+        say("another thread may wait while launches are made", *seen == from + launches, std::to_string(*seen - from) + " of " + std::to_string(launches));
+    }
+
+    // how long a small launch takes after others, after 5 ms in which the GPU had nothing to do, and after 5 ms with the calls
+    enum { kAwake, kIdle, kWaits };
+    std::vector<double> took[3];
+    for (int k = 0; k < 60; k++)
+        for (int how : {kAwake, kIdle, kWaits}) {
+            spin(s, 0.5), CK(cudaStreamSynchronize(s));
+            for (const double t = now(); how != kAwake && now() - t < 5e-3;)
+                if (how == kWaits) mtl_host_waits(s);
+            const double t = now();
+            mix(s, x, x, n, 3, 1);
+            CK(cudaStreamSynchronize(s));
+            took[how].push_back(1e3 * (now() - t));
+        }
+    for (auto &v : took) std::sort(v.begin(), v.end());
+    const double a = took[kAwake][30], i = took[kIdle][30], w = took[kWaits][30];
+    char d[160];
+    snprintf(d, sizeof d, "%.3f ms after work, %.3f after a pause, %.3f after a pause with the calls", a, i, w);
+    say("the GPU stays on while the host waits (if it switches itself off otherwise)", i < 1.5 * a || w < a + 0.4 * (i - a), d);
+    CK(cudaStreamDestroy(s)), CK(cudaStreamDestroy(other)), CK(cudaEventDestroy(e)), CK(cudaFree(x));
+}
+
 void test_refusals() {
     char local[64] = {};
     cudaStream_t s = new_stream();
@@ -423,12 +481,13 @@ int test_failure() {
     say("every later call returns it", cudaStreamSynchronize(s) == a && cudaStreamQuery(t) == a && cudaEventQuery(e) == a && cudaEventSynchronize(e) == a &&
         cudaEventRecord(e, t) == a && cudaMemcpyAsync(x, x + 100, 4, cudaMemcpyDeviceToDevice, t) == a && cudaMemsetAsync(x, 0, 4, s) == a && cudaDeviceSynchronize() == a &&
         cuStreamWriteValue32(s, (CUdeviceptr)x, 1, 0) == CUDA_ERROR_LAUNCH_FAILED && cudaGetLastError() == a && cudaGetLastError() == a);
+    mtl_host_waits(t);
     say("streams and memory can still be given back", cudaStreamDestroy(s) == cudaSuccess && cudaStreamDestroy(t) == cudaSuccess && cudaFree(x) == cudaSuccess);
     return g_failed ? 1 : 0;
 }
 
 // A process of its own that ends in the middle of the work, as run.py does after an error: a stream has a launch that no command buffer
-// was committed with, another is waited for by nobody, and a thread goes on launching.
+// was committed with, another is waited for by nobody, and a thread goes on launching and waiting.
 int test_leaving() {
     const uint32_t n = 4096;
     uint32_t *a = dev<uint32_t>(n), *b = dev<uint32_t>(n);
@@ -442,9 +501,11 @@ int test_leaving() {
             mix(busy, b, b, n, 5, 7);
             CK(cudaEventRecord(e, busy));
             CK(cudaEventSynchronize(e));
+            for (const double t = now(); now() - t < 1e-3;) mtl_host_waits(busy);
         }
     }).detach();
     while (rounds < 3) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::microseconds(600));  // (the thread waits again)
     exit(0);
 }
 
@@ -462,6 +523,7 @@ int main(int argc, char **argv) {
         test_programs();
         test_events();
         test_two_streams();
+        test_host_waits();
         test_refusals();
         const std::string again = "'" + self + "' '" + argv[1] + "' ";
         say("(the last four in a process of their own)", system((again + "failure").c_str()) == 0);

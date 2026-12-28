@@ -424,6 +424,21 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 wjob[e] = pe.second;
                 m->ec.misses++;
             }
+#ifdef __APPLE__
+            {  // the reads ahead of this layer that no position needs and that have not begun: without them the next layer's begin sooner
+                std::lock_guard<std::mutex> lk(rd.mu);
+                for (auto j = rd.qp.begin(); j != rd.qp.end();) {
+                    if ((*j)->layer > il) {
+                        ++j;
+                        continue;
+                    }
+                    const auto it = pooled.find((uint64_t)(*j)->layer << 32 | (uint32_t)(*j)->e);
+                    pool_free.push_back(it->second.first);
+                    pooled.erase(it);
+                    j = rd.qp.erase(j);
+                }
+            }
+#endif
             // after this layer's cached experts were touched: none is evicted
             for (uint64_t key : convert) adopt(key, keep_prev[(uint32_t)key], use_prev[(uint32_t)key]);
             if (p.retain) {  // this layer's share of the spare slots: its read experts with the highest use counts
@@ -487,8 +502,15 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     for (int e = 0; e < E && il + 2 < c.layers; e++)
                         if (!avail() || !queue_read(il + 2, e, true)) break;
                 } else {
+#ifdef __APPLE__  // (the pool slots of this layer are free again when the next one needs them: with them a small pool has room, too)
+                    int back = 0;
+                    for (auto &kv : pooled) back += (int)(kv.first >> 32) == il;
+                    for (int e : o)
+                        if (!cnt[e] || (int)avail() + back <= E || !queue_read(il + 1, e, true)) break;
+#else
                     for (int e : o)
                         if (!cnt[e] || (int)avail() <= E || !queue_read(il + 1, e, true)) break;
+#endif
                 }
             }
             pf_mark(m, p, 6);
