@@ -43,15 +43,14 @@ kernel void head_bound_mx6(constant HeadBoundMx6Args &a [[buffer(0)]]) {
     const int r = gemv_row();
     if (r >= a.rows) return;
     const Bf16Row w = bf16_row(a.w, r, a.k);
-    const Mx6Row q = mx6_row(a.q6, a.rows, a.k, r, laneIdx % 8);
+    const Mx6Row q = mx6_row(a.q6, a.rows, a.k, r, laneIdx / 4);
     float4 d2 = 0.f, w2 = 0.f, q2 = 0.f;
-    for (int t = 0; t < a.k / 128; t++) {
-        float4 x[4];
-        w.values<4>(t * 4, x);
-        const Mx6Codes codes = mx6_codes(q, t);
-        for (int u = 0; u < 4; u++) {
-            const float4 y = mx6_values(codes, u), d = x[u] - y;
-            d2 = fma(d, d, d2), w2 = fma(x[u], x[u], w2), q2 = fma(y, y, q2);
+    for (int t = 0; t < a.k / 32; t += 4) {
+        const Bf16Blocks<4> wb = w.load<4>(t);
+        const Mx6Blocks qb = q.load<4>(t);
+        UNROLL for (int u = 0; u < 4; u++) {
+            const float4 x = wb.get(u), y = qb.get(u), d = x - y;
+            d2 = fma(d, d, d2), w2 = fma(x, x, w2), q2 = fma(y, y, q2);
         }
     }
     const float v = row_bound(d2, w2, q2, a.k / 32 + 5);
@@ -68,9 +67,9 @@ struct GemvMx6Args {
 };
 template <int NC>
 kernel void gemv_mx6(constant GemvMx6Args &a [[buffer(0)]]) {
-    const int r = gemv_row();
-    if (r >= a.rows) return;
-    gemv<NC>(a.y, a.rows, mx6_row(a.q6, a.all, a.k, r, laneIdx % 8), a.x, a.xs, r, a.k, a.n, false);
+    if (gemv_idle(a.rows)) return;
+    const int r = min(gemv_row(), a.rows - 1);
+    gemv<NC>(a.y, a.rows, mx6_row(a.q6, a.all, a.k, r, laneIdx / 4), a.x, a.xs, r, a.k, a.n, false);
 }
 #define MX6(c) template [[host_name("gemv_mx6_" #c)]] kernel void gemv_mx6<c>(constant GemvMx6Args &a [[buffer(0)]]);
-MX6(1) MX6(2) MX6(3) MX6(4)
+MX6(1) MX6(2) MX6(3) MX6(4) MX6(5)

@@ -406,8 +406,12 @@ def product(name, got, w, x, scale=1):
 
 def tests(names):
     """Runs the functions test_* of the module, or those whose names begin with one of the arguments, and ends the program."""
-    for name, f in list(names.items()):
-        if name.startswith("test_") and (len(sys.argv) < 2 or any(name[5:].startswith(a) for a in sys.argv[1:])):
+    all_of_them = {name[5:]: f for name, f in names.items() if name.startswith("test_")}
+    for a in sys.argv[1:]:
+        if not any(name.startswith(a) for name in all_of_them):
+            sys.exit(f"no test begins with {a}: there are {', '.join(all_of_them)}")
+    for name, f in all_of_them.items():
+        if len(sys.argv) < 2 or name.startswith(tuple(sys.argv[1:])):
             f()
     done()
 

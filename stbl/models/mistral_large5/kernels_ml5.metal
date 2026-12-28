@@ -1,6 +1,7 @@
 // NemoChonk-Nano-95B-A7B-Preview's kernels on Metal: those of kernels_ml5.cu, each by the name of its entry point, with its arithmetic
 // and its order of additions (metal/ops/common.h says what differs between the two). kernels_ml5.mm launches them.
-#include "metal/ops/common.h"
+#include "metal/ops/gemv.h"
+#include "metal/ops/row.h"
 
 struct Ml5F3 {  // these four as in kernels.h
     float v[3];
@@ -62,7 +63,7 @@ kernel void ml5_mx_weight(constant MxWeightArgs &a [[buffer(0)]]) {
     a.w[i] = as_type<ushort>(bfloat(e4m3_round(clamp(v / s, -448.f, 448.f)) * s));
 }
 
-// block j: 256 threads over D
+// block j: 256 threads over D (metal/ops/row.h)
 struct ReadArgs {
     device float *out;
     device const float *S;
@@ -71,21 +72,37 @@ struct ReadArgs {
     float eps;
     int D;
 };
+template <bool WIDE>
 kernel void ml5_read(constant ReadArgs &a [[buffer(0)]]) {
     threadgroup float sh[32];
     device const float *s = a.S + (size_t)blockIdx.x * 3 * a.D;
     device float *o = a.out + (size_t)blockIdx.x * a.D;
-    float ss = 0.f;
-    for (int d = threadIdx_x(); d < a.D; d += blockDim.x) {
-        float mix = 0.f;
-        for (int t = 0; t < 3; t++) mix = fma(a.f.v[t], s[(size_t)t * a.D + d], mix);  // products exact (BF16 x BF16)
-        const float x = bf16r(mix);
-        o[d] = x;
-        ss = fma(x, x, ss);
-    }
+    float ss = 0.f, x[kTake], w[kTake];
+    int d = threadIdx_x();
+    do {
+        float v[3][kTake];
+        UNROLL for (int t = 0; t < 3; t++) row_load(v[t], s + t * a.D, d, a.D);
+        row_load(w, a.w, d, a.D);
+        UNROLL for (int i = 0; i < kTake; i++) {
+            float mix = 0.f;
+            UNROLL for (int t = 0; t < 3; t++) mix = fma(a.f.v[t], v[t][i], mix);  // products exact (BF16 x BF16)
+            x[i] = row_has(d, i, a.D) ? bf16r(mix) : 0.f;
+            ss = fma(x[i], x[i], ss);
+        }
+        if (WIDE) row_store(o, d, a.D, x);
+        d += kTake * blockDim.x;
+    } while (WIDE && d < a.D);
     const float r = rsqrtf(block_sum(ss, sh) / (float)a.D + a.eps);
-    for (int d = threadIdx_x(); d < a.D; d += blockDim.x) o[d] = bf16r(o[d] * r * a.w[d]);
+    d = threadIdx_x();
+    do {
+        if (WIDE) row_load(x, o, d, a.D), row_load(w, a.w, d, a.D);
+        UNROLL for (int i = 0; i < kTake; i++) x[i] = bf16r(x[i] * r * w[i]);
+        row_store(o, d, a.D, x);
+        d += kTake * blockDim.x;
+    } while (WIDE && d < a.D);
 }
+template [[host_name("ml5_read")]] kernel void ml5_read<false>(constant ReadArgs &a [[buffer(0)]]);
+template [[host_name("ml5_read_wide")]] kernel void ml5_read<true>(constant ReadArgs &a [[buffer(0)]]);
 
 struct WriteArgs {
     device float *S;
@@ -172,17 +189,17 @@ struct GdpPrepArgs {
     device const int *dv;
 };
 kernel void ml5_gdp_prep(constant GdpPrepArgs &a [[buffer(0)]]) {
-    threadgroup float sh[32];
+    threadgroup float4 sh[32];
     const int h = blockIdx.x, j = blockIdx.y, t = threadIdx_x();
     device float *rec = (a.dv[2] ? a.rec0 : a.rec1) + ((size_t)j * kH + h) * kRec;
     device const float *c = a.conv + (size_t)j * kC;
-    for (int i = 0; i < kN; i++) {
-        const float k = c[kH * kK + (h * kN + i) * kK + t];
-        rec[i * kK + t] = k / sqrt(block_sum(k * k, sh) + 1e-6f);
-        if (t < kV) rec[kN * kK + i * kV + t] = c[kH * kK + kH * kN * kK + (h * kN + i) * kV + t];
-    }
-    const float q = c[h * kK + t];
-    a.qn[((size_t)j * kH + h) * kK + t] = q / sqrt(block_sum(q * q, sh) + 1e-6f) * 0.08838834764831845f;
+    float4 k;  // of the keys and the query, whose sums are made side by side
+    UNROLL for (int i = 0; i < kN; i++) k[i] = c[kH * kK + (h * kN + i) * kK + t];
+    k[kN] = c[h * kK + t];
+    if (t < kV) UNROLL for (int i = 0; i < kN; i++) rec[kN * kK + i * kV + t] = c[kH * kK + kH * kN * kK + (h * kN + i) * kV + t];
+    k = k / sqrt(block_sum(k * k, sh) + 1e-6f);
+    UNROLL for (int i = 0; i < kN; i++) rec[i * kK + t] = k[i];
+    a.qn[((size_t)j * kH + h) * kK + t] = k[kN] * 0.08838834764831845f;
     device const float *ab = a.ab + (size_t)j * a.ldg;
     if (t == 0) {  // g = -exp(A_log) softplus(a + dt_bias) (threshold 20); the decay exp(g)
         const float x = ab[h] + a.dt_bias[h];
@@ -264,21 +281,39 @@ struct LayernormArgs {
     float eps;
     int D;
 };
+template <bool WIDE>
 kernel void ml5_layernorm(constant LayernormArgs &a [[buffer(0)]]) {
     threadgroup float sh[32];
     device const float *xr = a.x + (size_t)blockIdx.x * a.D;
     device float *o = a.out + (size_t)blockIdx.x * a.D;
-    float s = 0.f;
-    for (int d = threadIdx_x(); d < a.D; d += blockDim.x) s += xr[d];
+    float s = 0.f, v = 0.f, x[kTake], w[kTake], b[kTake];
+    int d = threadIdx_x();
+    do {
+        row_load(x, xr, d, a.D), row_load(w, a.w, d, a.D), row_load(b, a.b, d, a.D);
+        UNROLL for (int i = 0; i < kTake; i++) s = row_has(d, i, a.D) ? s + x[i] : s;
+        d += kTake * blockDim.x;
+    } while (WIDE && d < a.D);
     const float mean = block_sum(s, sh) / (float)a.D;
-    float v = 0.f;
-    for (int d = threadIdx_x(); d < a.D; d += blockDim.x) {
-        const float c = xr[d] - mean;
-        v = fma(c, c, v);
-    }
+    d = threadIdx_x();
+    do {
+        if (WIDE) row_load(x, xr, d, a.D);
+        UNROLL for (int i = 0; i < kTake; i++) {
+            x[i] = row_has(d, i, a.D) ? x[i] - mean : 0.f;
+            v = fma(x[i], x[i], v);
+        }
+        d += kTake * blockDim.x;
+    } while (WIDE && d < a.D);
     const float r = rsqrtf(block_sum(v, sh) / (float)a.D + a.eps);
-    for (int d = threadIdx_x(); d < a.D; d += blockDim.x) o[d] = bf16r((xr[d] - mean) * r * a.w[d] + a.b[d]);
+    d = threadIdx_x();
+    do {
+        if (WIDE) row_load(x, xr, d, a.D), row_load(w, a.w, d, a.D), row_load(b, a.b, d, a.D);
+        UNROLL for (int i = 0; i < kTake; i++) x[i] = bf16r((WIDE ? x[i] - mean : x[i]) * r * w[i] + b[i]);
+        row_store(o, d, a.D, x);
+        d += kTake * blockDim.x;
+    } while (WIDE && d < a.D);
 }
+template [[host_name("ml5_layernorm")]] kernel void ml5_layernorm<false>(constant LayernormArgs &a [[buffer(0)]]);
+template [[host_name("ml5_layernorm_wide")]] kernel void ml5_layernorm<true>(constant LayernormArgs &a [[buffer(0)]]);
 
 // block j, 256 threads: k[t] and v[t]
 struct KvWriteArgs {
@@ -311,6 +346,7 @@ struct IdxPostArgs {
 };
 kernel void ml5_idx_post(constant IdxPostArgs &a [[buffer(0)]]) {
     threadgroup float sh[32];
+    threadgroup float4 sh4[32];
     const int j = blockIdx.x, t = threadIdx_x();
     device const float *kw = a.ikw + (size_t)j * (kID + kIH);
     {  // the key: LayerNorm (eps 1e-6), BF16, fp8 with one scale
@@ -323,10 +359,12 @@ kernel void ml5_idx_post(constant IdxPostArgs &a [[buffer(0)]]) {
         row[t] = fp8_code(k, sc);
         if (t == 0) row[kID] = sc;
     }
-    for (int h = 0; h < kIH; h++) {
-        const float x = a.iq[(size_t)j * kIH * kID + h * kID + t];
-        const float sc = pow2_up(block_max(fabs(x), sh));
-        a.iqq[((size_t)j * kIH + h) * kID + t] = fp8_code(x, sc);
+    float4 x;  // of the 4 heads
+    UNROLL for (int h = 0; h < kIH; h++) x[h] = a.iq[(size_t)j * kIH * kID + h * kID + t];
+    const float4 most = block_max(fabs(x), sh4);
+    UNROLL for (int h = 0; h < kIH; h++) {
+        const float sc = pow2_up(most[h]);
+        a.iqq[((size_t)j * kIH + h) * kID + t] = fp8_code(x[h], sc);
         if (t == 0) a.wq[j * kIH + h] = kw[kID + h] * sc * 0.044194173824159216f;
     }
 }
@@ -509,58 +547,52 @@ kernel void ml5_attn(constant AttnArgs &a [[buffer(0)]]) {
     a.out[(size_t)j * kAH * kAD + h * kAD + t] = bf16r(acc);
 }
 
-// NC columns of a matrix at once, 1 or 2, and as many rows, from row r on, which share the reads of the columns. w and s are the matrix's
-// codes and scales, x[c] a column and y[c] its product. The rows have 8 threads, and thread t of them the 32-value blocks b = t, t + 8, ..:
-// what the lanes t, t + 8, t + 16 and t + 24 of a CUDA warp have.
+// A row of a matrix times NC columns at once, 1 or 2. w and s are the matrix's codes and scales, x[c] a column and y[c] its product. A row
+// has 8 threads, and thread g of them the 32-value blocks b = g, g + 8, ..: what the lanes g, g + 8, g + 16 and g + 24 of a CUDA warp have.
+// The threads of a quad have the same blocks of 4 rows. Each loads a quarter of the columns' values and gives it to the others, as in
+// metal/ops/gemv.h (whose rows these are, also after the last one).
 template <int NC>
-inline void xgemv(device const uchar *w, device const uchar *s, int r, int rows, int k, thread device const packed_float4 *const *x,
+inline void xgemv(device const uchar *w, device const uchar *s, int rows, int k, thread device const packed_float4 *const *x,
                   thread device float *const *y) {
-    const int lane = laneIdx % 8, nb = k / 32;
-    const int next = r + 1 < rows;  // (0: the last row has no other one beside it, and is computed twice)
-    device const uchar *wr = w + (size_t)r * (k / 2), *sr = s + (size_t)r * nb;
-    float4 acc[NC][NC];  // [column][row]
-    for (int c = 0; c < NC; c++)
-        for (int i = 0; i < NC; i++) acc[c][i] = 0.f;
-    for (int b = lane; b < nb; b += 8) {
-        uint4 code[NC];
-        uint sc[NC];
-        for (int i = 0; i < NC; i++) code[i] = *(device const packed_uint4 *)(wr + i * next * (k / 2) + b * 16);
-        for (int i = 0; i < NC; i++) sc[i] = sr[i * next * nb + b];
-        float d[NC][NC];
-        for (int c = 0; c < NC; c++)
-            for (int i = 0; i < NC; i++) d[c][i] = 0.f;
-        for (int q = 0; q < 4; q++) {  // 8 values at a time
-            float4 xv[NC][2];
-            for (int c = 0; c < NC; c++) xv[c][0] = x[c][b * 8 + q * 2], xv[c][1] = x[c][b * 8 + q * 2 + 1];
-            for (int i = 0; i < NC; i++) {
-                half2 wv[4];
-                fp4x8(code[i][q], wv);
-                for (int c = 0; c < NC; c++)
-                    for (int e = 0; e < 8; e++) d[c][i] = fma(xv[c][e / 4][e % 4], (float)wv[e % 4][e / 4], d[c][i]);
+    const int g = laneIdx / 4, nb = k / 32, r = min(gemv_row(), rows - 1);
+    device const packed_uint4 *wr = (device const packed_uint4 *)(w + (size_t)r * (k / 2));
+    device const uchar *sr = s + (size_t)r * nb;
+    float4 acc[NC];
+    UNROLL for (int c = 0; c < NC; c++) acc[c] = 0.f;
+    for (int b = g; b < nb; b += 8) {
+        float4 xv[NC][2];
+        EACH(NC, 2) xv[i][j] = x[i][b * 8 + quadIdx * 2 + j];
+        const uint4 code = wr[b];
+        const float scale = e8m0(sr[b]);
+        float d[NC];
+        UNROLL for (int c = 0; c < NC; c++) d[c] = 0.f;
+        UNROLL for (int q = 0; q < 4; q++) {  // 8 values at a time
+            half2 wv[4];
+            fp4x8(code[q], wv);
+            UNROLL for (int c = 0; c < NC; c++) UNROLL for (int h = 0; h < 2; h++) {
+                const float4 v = quad_broadcast(xv[c][h], q);
+                UNROLL for (int e = 0; e < 4; e++) d[c] = fma(v[e], (float)wv[e][h], d[c]);
             }
         }
-        for (int c = 0; c < NC; c++)
-            for (int i = 0; i < NC; i++) acc[c][i][b / 8 % 4] = fma(d[c][i] * 0x1p14f, e8m0(sc[i]), acc[c][i][b / 8 % 4]);
+        UNROLL for (int c = 0; c < NC; c++) acc[c][b / 8 % 4] = fma(d[c] * 0x1p14f, scale, acc[c][b / 8 % 4]);
     }
-    for (int c = 0; c < NC; c++)
-        for (int i = 0; i < NC; i++) {  // warp_sum: the lanes 16 and 8 apart are in one thread
-            float v = (acc[c][i].x + acc[c][i].z) + (acc[c][i].y + acc[c][i].w);
-            v += simd_shuffle_xor(v, 4);
-            v += simd_shuffle_xor(v, 2);
-            v += simd_shuffle_xor(v, 1);
-            if (lane == 0) y[c][r + i * next] = v;
-        }
+    UNROLL for (int c = 0; c < NC; c++) {  // warp_sum: the lanes 16 and 8 apart are in one thread
+        float v = (acc[c].x + acc[c].z) + (acc[c].y + acc[c].w);
+        v += simd_shuffle_xor(v, 16);
+        v += simd_shuffle_xor(v, 8);
+        v += simd_shuffle_xor(v, 4);
+        if (g == 0 && r == gemv_row()) y[c][r] = v;
+    }
 }
 
-// grid (row blocks, columns or pairs of them), 64 threads
+// grid (blocks of 8 rows, columns or pairs of them), 64 threads
 struct XgemvArgs {
     Ml5XArgs m;
     int rows, k;
 };
 template <int NC>
 kernel void ml5_xgemv(constant XgemvArgs &a [[buffer(0)]]) {
-    const int r = (blockIdx.x * (blockDim.x / 8) + threadIdx_x() / 8) * NC;
-    if (r >= a.rows) return;
+    if (gemv_idle(a.rows)) return;
     int mj = 0, g = blockIdx.y;  // of the matrices' pairs of columns the g-th (NC 2), or of the last columns of an odd number (NC 1)
     for (; mj < 15; mj++) {
         const int n = NC == 2 ? a.m.nc[mj] / 2 : a.m.nc[mj] % 2;
@@ -571,20 +603,20 @@ kernel void ml5_xgemv(constant XgemvArgs &a [[buffer(0)]]) {
     device const packed_float4 *x[NC];
     device float *y[NC];
     for (int c = 0; c < NC; c++) x[c] = (device const packed_float4 *)a.m.x[c0 + c], y[c] = a.m.y[c0 + c];
-    xgemv<NC>(a.m.w[mj], a.m.s[mj], r, a.rows, a.k, x, y);
+    xgemv<NC>(a.m.w[mj], a.m.s[mj], a.rows, a.k, x, y);
 }
 template [[host_name("ml5_xgemv_1")]] kernel void ml5_xgemv<1>(constant XgemvArgs &a [[buffer(0)]]);
 template [[host_name("ml5_xgemv_2")]] kernel void ml5_xgemv<2>(constant XgemvArgs &a [[buffer(0)]]);
 
-// The layer-wise prefill's form: grid (row blocks, pairs of columns, expert), 64 threads. An expert with fewer columns than the widest one
-// has blocks without work. Of an odd number of columns the last one is computed twice.
+// The layer-wise prefill's form: grid (blocks of 8 rows, pairs of columns, expert), 64 threads. An expert with fewer columns than the widest
+// one has blocks without work. Of an odd number of columns the last one is computed twice.
 struct XpfArgs {
     Ml5XpfArgs m;
     int rows, k;
 };
 kernel void ml5_xpf(constant XpfArgs &a [[buffer(0)]]) {
-    const int r = (blockIdx.x * (blockDim.x / 8) + threadIdx_x() / 8) * 2, c0 = blockIdx.y * 2, g = blockIdx.z, cnt = a.m.cnt[g];
-    if (r >= a.rows || c0 >= cnt) return;
+    const int c0 = blockIdx.y * 2, g = blockIdx.z, cnt = a.m.cnt[g];
+    if (gemv_idle(a.rows) || c0 >= cnt) return;
     device const packed_float4 *x[2];
     device float *y[2];
     for (int c = 0; c < 2; c++) {
@@ -592,7 +624,7 @@ kernel void ml5_xpf(constant XpfArgs &a [[buffer(0)]]) {
         x[c] = (device const packed_float4 *)(a.m.x + (size_t)(a.m.xrow ? a.m.xrow[q] : q) * a.m.ldx);
         y[c] = a.m.y + (size_t)q * a.m.ldy;
     }
-    xgemv<2>(a.m.w[g], a.m.s[g], r, a.rows, a.k, x, y);
+    xgemv<2>(a.m.w[g], a.m.s[g], a.rows, a.k, x, y);
 }
 
 struct XsumArgs {
@@ -606,7 +638,11 @@ kernel void ml5_xsum(constant XsumArgs &a [[buffer(0)]]) {
     if (i >= a.n * a.dim) return;
     const int j = i / a.dim, d = i % a.dim;
     float acc = 0.f;
-    for (int r = 0; r < a.K; r++) acc = acc + a.w.w[j * a.K + r] * a.eo[((size_t)j * a.K + r) * a.dim + d];
+    for (int r = 0; r < a.K; r += 4) {
+        float x[4];  // (the loads go out together)
+        UNROLL for (int e = 0; e < 4; e++) x[e] = a.eo[((size_t)j * a.K + min(r + e, a.K - 1)) * a.dim + d];
+        UNROLL for (int e = 0; e < 4; e++) acc = r + e < a.K ? acc + a.w.w[j * a.K + min(r + e, a.K - 1)] * x[e] : acc;
+    }
     a.out[i] = acc;
 }
 

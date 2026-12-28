@@ -12,10 +12,10 @@ struct GemvBf16Args {
 };
 template <int NC>
 kernel void gemv_bf16_n(constant GemvBf16Args &a [[buffer(0)]]) {
-    const int r = gemv_row();
-    if (r >= a.rows) return;
+    if (gemv_idle(a.rows)) return;
+    const int r = min(gemv_row(), a.rows - 1);
     device const float *x = a.x + (a.group_rows > 0 ? (size_t)(r / a.group_rows) * a.k : 0);
-    gemv<NC>(a.y, a.ys, bf16_row(a.w, r, a.k), x, a.xs, r, a.k, a.n, a.round_out);
+    gemv<NC>(a.y, a.ys, bf16_row(a.w, r, a.k), x, a.xs, r, a.k, a.n, a.round_out, a.group_rows % 4 == 0);
 }
 #define GEMV(c) template [[host_name("gemv_bf16_" #c)]] kernel void gemv_bf16_n<c>(constant GemvBf16Args &a [[buffer(0)]]);
-GEMV(1) GEMV(2) GEMV(3) GEMV(4) GEMV(5)
+GEMV(1) GEMV(2) GEMV(3) GEMV(4) GEMV(5) GEMV(6) GEMV(7) GEMV(8)

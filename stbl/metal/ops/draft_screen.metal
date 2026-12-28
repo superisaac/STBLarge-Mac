@@ -32,17 +32,17 @@ struct DsBoundArgs {
     int rows, k;
 };
 kernel void ds_bound(constant DsBoundArgs &a [[buffer(0)]]) {
-    const int r = gemv_row(), j = laneIdx % 8;
+    const int r = gemv_row(), j = laneIdx / 4;
     if (r >= a.rows) return;
     const Mx6Row q = mx6_row(a.q6, a.rows, a.k, r, j);
     device const packed_uchar2 *w = (device const packed_uchar2 *)(a.codes + (size_t)r * (a.k / 2)) + j;  // the thread's 4 codes of a block
     float4 d2 = 0.f, a2 = 0.f, b2 = 0.f;
-    for (int t = 0; t < a.k / 128; t++) {
-        const Mx6Codes codes = mx6_codes(q, t);
+    for (int t = 0; t < a.k / 32; t += 4) {
+        const Mx6Blocks b = q.load<4>(t);
         for (int u = 0; u < 4; u++) {
             half2 v[4];
-            fp4x8(as_type<ushort>(uchar2(w[(t * 4 + u) * 8])), v);
-            const float4 x = mx6_values(codes, u), y = float4(v[0].x, v[1].x, v[2].x, v[3].x) * 0x1p14f * e8m0(a.s4[(size_t)r * (a.k / 32) + t * 4 + u]), d = x - y;
+            fp4x8(as_type<ushort>(uchar2(w[(t + u) * 8])), v);
+            const float4 x = b.get(u), y = float4(v[0].x, v[1].x, v[2].x, v[3].x) * 0x1p14f * e8m0(a.s4[(size_t)r * (a.k / 32) + t + u]), d = x - y;
             d2 = fma(d, d, d2), a2 = fma(x, x, a2), b2 = fma(y, y, b2);
         }
     }
@@ -89,7 +89,8 @@ kernel void ds_select(constant DsSelectArgs &a [[buffer(0)]]) {
         }
 }
 
-// The candidates' S, bit for bit those of the whole MXFP6 head (gemv_mx6 and argmax_add): 8 threads for each. rows: all of the copy
+// The candidates' S, bit for bit those of the whole MXFP6 head (gemv_mx6 and argmax_add): 8 threads for each (as in screen_rows). rows: all
+// of the copy
 struct DsRowsArgs {
     device float *val;
     device const uchar *q6;
@@ -101,13 +102,13 @@ struct DsRowsArgs {
 };
 kernel void ds_rows(constant DsRowsArgs &a [[buffer(0)]]) {
     const int cnt = min(*a.count, a.cap);
-    device const packed_float4 *x = (device const packed_float4 *)(a.x + gemv_lane());
-    for (int i = gemv_row(); i < cnt; i += gridDim.x * (blockDim.x / 8)) {
-        const int r = a.cand[i];
-        float4 acc = 0.f;
-        gemv_lanes<1>(mx6_row(a.q6, a.rows, a.k, r, laneIdx % 8), &x, a.k, &acc);
-        const float v = gemv_total(acc);
-        if (gemv_lane() == 0) a.val[i] = v + a.bias[r];
+    const int first[1] = {0};
+    for (int i = gemv_row(); i - (int)quadIdx < cnt; i += gridDim.x * (blockDim.x / 8)) {
+        const int r = a.cand[min(i, cnt - 1)];
+        float4 acc[1] = {0.f};
+        gemv_lanes<1>(mx6_row(a.q6, a.rows, a.k, r, laneIdx / 4), a.x + gemv_lane(), first, a.k, true, acc);
+        const float v = gemv_total(acc[0]);
+        if (gemv_lane() == 0 && i < cnt) a.val[i] = v + a.bias[r];
     }
 }
 

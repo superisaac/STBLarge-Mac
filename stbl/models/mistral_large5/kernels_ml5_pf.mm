@@ -13,7 +13,7 @@ constexpr MtlKernel k_gemm[4] = {{"ml5_gemm_1"}, {"ml5_gemm_2"}, {"ml5_gemm_3"},
 
 extern "C" int stbl_ml5_gemm_mat(float *y, const void *w, const void *exps, const float *x, int ldx, int ldy, int rows, int k, int n, void *room,
                                  size_t bytes, cudaStream_t st) {
-    if (k % 256 || n < kMl5MatCols || !mat_chain(st)) return 0;
+    if (k % 256 || n < (exps ? kMl5MatColsMx : kMl5MatCols) || !mat_chain(st)) return 0;
     const size_t xb = (size_t)GRID(n, 8) * 8 * k * sizeof(float), tile = (size_t)32 * k * 2;
     if (bytes < xb + tile) return 0;
     float *xl = (float *)room;

@@ -71,7 +71,8 @@ kernel void screen_select(constant ScreenSelectArgs &a [[buffer(0)]]) {
         }
 }
 
-// The candidates' values, 8 threads for each; none for a position with more than cap candidates
+// The candidates' values, 8 threads for each (gemv.h: after the last one some threads of its quad make it again); none for a position with
+// more than cap candidates
 struct ScreenRowsArgs {
     device float *val;
     device const bfloat *w;
@@ -82,13 +83,13 @@ struct ScreenRowsArgs {
 };
 kernel void screen_rows(constant ScreenRowsArgs &a [[buffer(0)]]) {
     const int j = blockIdx.y, cnt = a.count[j] > a.cap ? 0 : a.count[j];
-    device const packed_float4 *x = (device const packed_float4 *)(a.x + (size_t)j * a.k + gemv_lane());
-    for (int i = gemv_row(); i < cnt; i += gridDim.x * (blockDim.x / 8)) {
-        const size_t at = (size_t)j * a.cap + i;
-        float4 acc = 0.f;
-        gemv_lanes<1>(bf16_row(a.w, a.cand[at], a.k), &x, a.k, &acc);
-        const float v = gemv_total(acc);
-        if (gemv_lane() == 0) a.val[at] = v;
+    const int first[1] = {0};
+    for (int i = gemv_row(); i - (int)quadIdx < cnt; i += gridDim.x * (blockDim.x / 8)) {
+        const size_t at = (size_t)j * a.cap + min(i, cnt - 1);
+        float4 acc[1] = {0.f};
+        gemv_lanes<1>(bf16_row(a.w, a.cand[at], a.k), a.x + (size_t)j * a.k + gemv_lane(), first, a.k, true, acc);
+        const float v = gemv_total(acc[0]);
+        if (gemv_lane() == 0 && i < cnt) a.val[at] = v;
     }
 }
 

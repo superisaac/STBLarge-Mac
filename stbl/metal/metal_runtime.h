@@ -17,7 +17,8 @@ const char *mtl_device_name(void);
 
 // Runs the canary kernel of a .metallib file (NULL: the loaded one). 0: the results are IEEE's; else the sum of 1 (a multiply and an add in
 // one statement were fused), 2 (in two statements), 4 (a sum was reassociated), 8 (a division is not correctly rounded), 16 (exp is
-// not the precise function): the file was built with other flags than MTL_FLAGS of the Makefile. -1: it did not run, err says why.
+// not the precise function): the file was built with other flags than MTL_FLAGS of the Makefile; and of 32 (a quad is not 4 lanes in a row).
+// -1: it did not run, err says why.
 int mtl_canary(const char *metallib, char *err, int errlen);
 
 #ifdef __cplusplus

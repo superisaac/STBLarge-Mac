@@ -18,9 +18,6 @@ bool mat_chain(cudaStream_t st);
 #else
 #include "metal/ops/common.h"
 
-#define UNROLL _Pragma("clang loop unroll(full)")  // (a loop over matrices that stays one has them in memory, not in registers)
-#define EACH(m, n) UNROLL for (int i = 0; i < m; i++) UNROLL for (int j = 0; j < n; j++)
-
 // a += b: with the identity as the other factor there is one rounding. (Metal has no function that adds two matrices.)
 inline void mat_add(thread simdgroup_float8x8 &a, simdgroup_float8x8 b) { simdgroup_multiply_accumulate(a, b, simdgroup_float8x8(1.f), a); }
 

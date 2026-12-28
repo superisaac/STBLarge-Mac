@@ -34,7 +34,7 @@ struct Mx8Values {
     device const uchar *w, *exps;
     int k;
     bfloat4 value(size_t r, uint c) const {
-        return bfloat4(e4m3x4(as_type<uint>(uchar4(((device const packed_uchar4 *)(w + r * k))[c]))) * e8m0(exps[r * (k / 32) + c / 8]));
+        return bfloat4(mxfp8x4(as_type<uint>(uchar4(((device const packed_uchar4 *)(w + r * k))[c])), exps[r * (k / 32) + c / 8]));
     }
 };
 template <class W>

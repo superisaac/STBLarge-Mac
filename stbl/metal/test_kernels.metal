@@ -165,8 +165,8 @@ kernel void test_math(constant MathArgs &a [[buffer(0)]], uint i [[thread_positi
     case 10: y = e4m3_value(u); break;
     case 11: y = e8m0(u); break;
     case 12: y = float(as_type<bfloat>(ushort(u))); break;
-    // the first 1024: code u % 256 as byte u / 256 of a word whose other bytes are other codes
-    case 13: y = e4m3x4((u & 0xff) << (u >> 8 & 3) * 8 | (u * 0x9e3779b1u & ~(0xffu << (u >> 8 & 3) * 8)))[u >> 8 & 3]; break;
+    // the first 2^18: code u % 256 as byte u / 256 % 4 of a word whose other bytes are other codes, with the exponent u / 1024
+    case 13: y = mxfp8x4((u & 0xff) << (u >> 8 & 3) * 8 | (u * 0x9e3779b1u & ~(0xffu << (u >> 8 & 3) * 8)), u >> 10)[u >> 8 & 3]; break;
     }
     a.y[i] = as_type<uint>(y);
 }

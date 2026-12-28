@@ -5,7 +5,8 @@
 
 namespace {
 constexpr MtlKernel k_mx_pack{"ml5_mx_pack"}, k_mx_gemv_s{"ml5_mx_gemv_strided"};
-constexpr MtlKernel k_mx_gemv[5] = {{"ml5_mx_gemv_1"}, {"ml5_mx_gemv_2"}, {"ml5_mx_gemv_3"}, {"ml5_mx_gemv_4"}, {"ml5_mx_gemv_5"}};
+constexpr MtlKernel k_mx_gemv[8] = {{"ml5_mx_gemv_1"}, {"ml5_mx_gemv_2"}, {"ml5_mx_gemv_3"}, {"ml5_mx_gemv_4"},
+                                    {"ml5_mx_gemv_5"}, {"ml5_mx_gemv_6"}, {"ml5_mx_gemv_7"}, {"ml5_mx_gemv_8"}};
 }  // namespace
 
 extern "C" {

@@ -27,30 +27,39 @@ id<MTLLibrary> load(id<MTLDevice> dev, NSString *path, std::string &why) {
     return lib;
 }
 
-constexpr int kPairs = 64;
+constexpr int kPairs = 64, kQuadThreads = 256;
 
-// The canary kernel of lib: the bits of mtl_canary, or -1.
+// The canary kernels of lib: the bits of mtl_canary, or -1.
 int canary(id<MTLDevice> dev, id<MTLLibrary> lib, std::string &why) {
     NSError *e = nil;
-    id<MTLFunction> f = [lib newFunctionWithName:@"stbl_metal_canary"];
-    id<MTLComputePipelineState> pso = f ? [dev newComputePipelineStateWithFunction:f error:&e] : nil;
-    if (!pso) return why = f ? "the canary kernel: " + text(e) : "no kernel stbl_metal_canary in the library", -1;
+    id<MTLComputePipelineState> made[2];
+    NSString *const names[2] = {@"stbl_metal_canary", @"stbl_metal_quads"};
+    for (int i = 0; i < 2; i++) {
+        id<MTLFunction> f = [lib newFunctionWithName:names[i]];
+        made[i] = f ? [dev newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (!made[i]) return why = f ? "the canary kernel: " + text(e) : "no kernel " + std::string(names[i].UTF8String) + " in the library", -1;
+    }
     id<MTLBuffer> in = [dev newBufferWithLength:(5 + 2 * kPairs) * sizeof(float) options:MTLResourceStorageModeShared];
     id<MTLBuffer> out = [dev newBufferWithLength:(3 + 3 * kPairs) * sizeof(float) options:MTLResourceStorageModeShared];
-    if (!in || !out) return why = "no memory for the canary kernel", -1;
+    id<MTLBuffer> quads = [dev newBufferWithLength:kQuadThreads * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    if (!in || !out || !quads) return why = "no memory for the canary kernel", -1;
     float *x = (float *)in.contents, *y = (float *)out.contents;
     // 4097^2 = 16785409 rounds to 16785408, so the unfused sum is 0 and the fused one 1; 2^25 + 1 rounds to 2^25
     const float abc[5] = {4097.f, 4097.f, -16785408.f, 33554432.f, 1.f};
     memcpy(x, abc, sizeof abc);
     for (int i = 0; i < kPairs; i++) x[5 + 2 * i] = -3.f + 0.09371f * (float)i, x[6 + 2 * i] = 0.7f + 0.1313f * (float)i;
     for (int i = 0; i < 3 + 3 * kPairs; i++) y[i] = -1.f;
+    memset(quads.contents, 0xff, quads.length);
     id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    [enc setComputePipelineState:pso];
+    [enc setComputePipelineState:made[0]];
     [enc setBuffer:in offset:0 atIndex:0];
     [enc setBuffer:out offset:0 atIndex:1];
     [enc setBytes:&kPairs length:sizeof kPairs atIndex:2];
     [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [enc setComputePipelineState:made[1]];
+    [enc setBuffer:quads offset:0 atIndex:0];
+    [enc dispatchThreads:MTLSizeMake(kQuadThreads, 1, 1) threadsPerThreadgroup:MTLSizeMake(kQuadThreads, 1, 1)];
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -61,6 +70,8 @@ int canary(id<MTLDevice> dev, id<MTLLibrary> lib, std::string &why) {
         if (y[3 + 3 * i] != q) bad |= 8;
         if (y[4 + 3 * i] != y[5 + 3 * i]) bad |= 16;
     }
+    for (int i = 0; i < kQuadThreads; i++)
+        if (((const uint32_t *)quads.contents)[i]) bad |= 32;
     return bad;
 }
 
@@ -73,7 +84,8 @@ bool start() {
     g_library = load(g_device, [dir stringByAppendingPathComponent:@"libstbl.metallib"], g_why);
     if (!g_library) return g_why = "the kernels did not load (make -C stbl builds them): " + g_why, false;
     const int bad = canary(g_device, g_library, g_why);
-    if (bad > 0)
+    if (bad > 0 && bad & 32) g_why = "the 4 threads of a quad are not neighbours in a SIMD-group on this GPU, and the kernels of this port need that (metal/ops/gemv.h)";
+    else if (bad > 0)
         g_why = "the kernels were built with other floating-point flags than stbl/Makefile's (canary " + std::to_string(bad) + "): make -C stbl clean, then make -C stbl";
     if (bad) return g_library = nil, false;
     g_name = g_device.name.UTF8String;

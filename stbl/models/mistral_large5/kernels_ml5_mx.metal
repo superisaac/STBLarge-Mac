@@ -3,7 +3,7 @@
 #include "metal/ops/gemv.h"
 
 // The codes and exponents of served values v ([rows][k], BF16) of scales qs ([rows][k / 32] fp32 powers of two); bad counts the
-// values that code x 2^e does not give back bit for bit.
+// values that code x 2^e, as the products compute it, does not give back bit for bit.
 struct MxPackArgs {
     device uchar *codes, *exps;
     device const ushort *v;
@@ -21,25 +21,28 @@ kernel void ml5_mx_pack(constant MxPackArgs &a [[buffer(0)]]) {
     const uint q = e4m3_code(e4m3_round(clamp(x / s, -448.f, 448.f)));
     a.codes[i] = uchar(q);
     if (c % 32 == 0) a.exps[r * (a.k / 32) + c / 32] = e;
-    if (as_type<uint>(e4m3_value(q) * e8m0(e)) != as_type<uint>(x)) atomic_fetch_add_explicit(a.bad, 1u, memory_order_relaxed);
+    if (as_type<uint>(mxfp8x4(q, e).x) != as_type<uint>(x)) atomic_fetch_add_explicit(a.bad, 1u, memory_order_relaxed);
 }
 
 // The products (metal/ops/gemv.h): each weight becomes its exact fp32 value, code x 2^e, before the fma.
+struct Mx8Blocks {
+    uint v[4];
+    uchar4 e;
+    float4 get(int u) const { return mxfp8x4(v[u], e[u]); }
+};
 struct Mx8Row {
+    enum { kBlocks = 4 };
     device const packed_uchar4 *w;
     device const uchar *exps;
     template <int U>
-    void values(int t, thread float4 *wv) const {
-        uint v[U], e[U];
-        for (int u = 0; u < U; u++) v[u] = as_type<uint>(uchar4(w[(t + u) * 8]));
-        if (U == 4) {  // one load for the 4 exponents
-            const uchar4 q = *(device const packed_uchar4 *)(exps + t);
-            for (int u = 0; u < U; u++) e[u] = q[u];
-        } else {
-            for (int u = 0; u < U; u++) e[u] = exps[t + u];
-        }
-        for (int u = 0; u < U; u++) wv[u] = e4m3x4(v[u]) * e8m0(e[u]);
+    Mx8Blocks load(int t) const {
+        static_assert(U == 4, "one load for the exponents of 4 blocks");
+        Mx8Blocks b;
+        UNROLL for (int u = 0; u < 4; u++) b.v[u] = as_type<uint>(uchar4(w[(t + u) * 8]));
+        b.e = *(device const packed_uchar4 *)(exps + t);
+        return b;
     }
+    float4 one(int t) const { return mxfp8x4(as_type<uint>(uchar4(w[t * 8])), exps[t]); }
 };
 struct MxGemvArgs {
     device float *y;
@@ -49,13 +52,13 @@ struct MxGemvArgs {
 };
 template <int NC>
 kernel void ml5_mx_gemv(constant MxGemvArgs &a [[buffer(0)]]) {
-    const int r = gemv_row();
-    if (r >= a.rows) return;
+    if (gemv_idle(a.rows)) return;
+    const int r = min(gemv_row(), a.rows - 1);
     const Mx8Row w{(device const packed_uchar4 *)(a.w + (size_t)r * a.k + gemv_lane()), a.exps + (size_t)r * (a.k / 32)};
     gemv<NC>(a.y, a.ldy, w, a.x, a.ldx, r, a.k, a.n, true);
 }
 #define MXV(c) template [[host_name("ml5_mx_gemv_" #c)]] kernel void ml5_mx_gemv<c>(constant MxGemvArgs &a [[buffer(0)]]);
-MXV(1) MXV(2) MXV(3) MXV(4) MXV(5)
+MXV(1) MXV(2) MXV(3) MXV(4) MXV(5) MXV(6) MXV(7) MXV(8)
 
 // The same products, strided (a warp a row, lane l the values i = l, l + 32, ..); n <= 8 columns.
 struct MxGemvSArgs {

@@ -5,10 +5,10 @@
 
 namespace {
 constexpr MtlKernel k_quant_mx6{"quant_mx6"}, k_head_bound_mx6{"head_bound_mx6"};
-constexpr MtlKernel k_gemv_mx6[4] = {{"gemv_mx6_1"}, {"gemv_mx6_2"}, {"gemv_mx6_3"}, {"gemv_mx6_4"}};
+constexpr MtlKernel k_gemv_mx6[5] = {{"gemv_mx6_1"}, {"gemv_mx6_2"}, {"gemv_mx6_3"}, {"gemv_mx6_4"}, {"gemv_mx6_5"}};
 
 int gemv_mx6(float *y, const void *q6, const float *x, size_t xs, int rows, int all, int k, int n, cudaStream_t st) {
-    const int nc = n == 5 ? 3 : gemv_tile(n);  // (a tile of 5 takes longer than two of 3)
+    const int nc = gemv_tile(n, 5);  // (a tile of 7 or 8 takes longer than two of 4)
     launch(k_gemv_mx6[nc - 1], dim3(GRID(rows, 8), GRID(n, nc)), 64, 0, st, y, (const uint8_t *)q6, x, xs, rows, all, k, n);
     return 1;
 }

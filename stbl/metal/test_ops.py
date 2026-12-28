@@ -6,7 +6,8 @@ from harness import *
 
 
 def test_gemv():
-    for r, k, ns in ((1, 32, (1, 8)), (3, 96, (1, 2, 3)), (72, 3072, range(1, 9)), (130, 768, range(1, 9)), (18528, 64, (1, 3)), (7, 12288, (1, 5))):
+    for r, k, ns in ((1, 32, (1, 8)), (3, 96, (1, 2, 3)), (6, 416, range(1, 9)), (72, 3072, range(1, 9)), (130, 768, range(1, 9)), (18528, 64, (1, 3)),
+                     (7, 12288, (1, 5))):
         w, x = take_back(values(r, k)), twice(floats(8, k))
         dw, dx = dev(bf16(w)), dev(x)
         want = dots(w, x)
@@ -30,18 +31,20 @@ def test_gemv():
     sync()
     same("gemv_bf16_n, 101 values from column to column, none of the addresses a multiple of 4", y, dots(w, x))
     same("gemv_bf16", one, dots(w, x)[0])
-    # each 8 rows with their own part of the columns
-    w, x = take_back(values(44, 64)), twice(values(12, 64)).reshape(2, 6 * 64)
-    y = room((2, 44))
-    lib.stbl_gemv_bf16_n(y, dev(bf16(w)), dev(x), 6 * 64, 44, 64, 0, 8, 2, None)
-    sync()
-    same("gemv_bf16_n, groups of 8 rows", y, np.concatenate([dots(w[g : g + 8], x[:, g * 8 :][:, :64]) for g in range(0, 44, 8)], 1))
+    # each few rows with their own part of the columns (in groups of 3 or 6 the threads of a quad have different ones)
+    for k, group in (64, 8), (416, 4), (416, 3), (64, 6):
+        parts = (44 + group - 1) // group
+        w, x = take_back(values(44, k)), twice(values(2 * parts, k)).reshape(2, parts * k)
+        y = room((2, 44))
+        lib.stbl_gemv_bf16_n(y, dev(bf16(w)), dev(x), parts * k, 44, k, 0, group, 2, None)
+        sync()
+        same(f"gemv_bf16_n, {k} values, groups of {group} rows", y, np.concatenate([dots(w[g * group :][:group], x[:, g * k :][:, :k]) for g in range(parts)], 1))
     say("gemv_multi leaves the launches to its caller", lib.stbl_gemv_multi(0, 2, None, None, None, None, None, None, 64, 64, 1, None) == 0)
 
 
 def test_strided():
     """The prefill's products: any number of columns, which lie apart in x and in y"""
-    for r, k, n, group in ((130, 3072, 37, 0), (512, 96, 256, 0), (3, 64, 6, 0), (1, 32, 1, 0), (44, 64, 11, 8)):
+    for r, k, n, group in ((130, 3072, 37, 0), (512, 96, 256, 0), (3, 64, 6, 0), (1, 32, 1, 0), (44, 64, 11, 8), (45, 416, 9, 0), (45, 416, 17, 6)):
         parts = (r + group - 1) // group if group else 1
         w, x = take_back(values(r, k)), np.concatenate([twice(floats(n, k)) for _ in range(parts)] + [np.full((n, 5), 1e3, np.float32)], 1)
         want = np.concatenate([dots(w[g * group :][: group or r], x[:, g * k :][:, :k]) for g in range(parts)], 1)

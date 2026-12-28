@@ -3,8 +3,9 @@
 // scale, the exponent of a power of two.
 //
 // The codes and scales are CUDA's. Their places in the copy are not, nor is the order in which the products are added: this one is the
-// BF16 head's (gemv.h), so that a row has 8 threads which read x side by side. On an M2 Max 4 columns take 3.9 ms so and 6.5 ms in CUDA's
-// order, for 262,144 rows of 3072 values. Only the kernels that include this file know the places.
+// BF16 head's (gemv.h), so that a row has 8 threads which read x side by side. On an M2 Max 4 columns take 2.6 ms for 262,144 rows of 3072
+// values; in CUDA's order an earlier form of this kernel took 1.7 times as long as in this one. Only the kernels that include this file
+// know the places.
 //
 // A copy of `all` rows of k values, k a multiple of 128, has three planes: lo [all][k / 2] bytes, the low 4 bits of each code; hi
 // [all][k / 4], its sign and the high bit of its exponent; the scales [all][k / 32]. Value 128 t + 32 u + 4 j + e of a row (u < 4, j < 8,
@@ -15,46 +16,36 @@
 #pragma once
 #include "metal/ops/gemv.h"
 
-struct Mx6Row {  // of one thread j
+struct Mx6Blocks {  // 4 of them
+    uint2 lo;
+    uint hi;
+    float4 scale;  // times 2^14
+    float4 get(int u) const {
+        constexpr uint kLow = 0x07800780u, kHigh = 0x88008800u;
+        const uint w = lo[u / 2], a = u % 2 ? w >> 1 : w << 7, b = u % 2 ? w >> 5 : w << 3;
+        const half2 p = as_type<half2>((a & kLow) | (hi << (11 - u) & kHigh)), q = as_type<half2>((b & kLow) | (hi << (3 - u) & kHigh));
+        return float4(half4(p, q)) * scale[u];
+    }
+};
+struct Mx6Row {  // of one thread j (gemv.h's gemv() takes it as its weights)
+    enum { kBlocks = 4 };
     device const packed_uint2 *lo;
     device const uint *hi;
     device const packed_uchar4 *scale;
+    template <int U>
+    Mx6Blocks load(int t) const {
+        static_assert(U == 4, "a thread's words hold the values of 4 blocks");
+        return {lo[t * 2], hi[t * 2], as_type<float4>((uint4(uchar4(scale[t / 4])) + 14) << 23)};
+    }
+    float4 one(int t) const { return load<4>(t / 4 * 4).get(t % 4); }
 };
 inline Mx6Row mx6_row(device const uchar *q6, int all, int k, size_t r, int j) {
     const size_t rk = (size_t)all * k;
     return {(device const packed_uint2 *)(q6 + r * (k / 2)) + j, (device const uint *)(q6 + rk / 2 + r * (k / 4)) + j,
             (device const packed_uchar4 *)(q6 + rk / 2 + rk / 4 + r * (k / 32))};
 }
-
-struct Mx6Codes {
-    uint2 lo;
-    uint hi;
-    float4 scale;  // times 2^14
-};
-inline Mx6Codes mx6_codes(Mx6Row w, int t) { return {w.lo[t * 8], w.hi[t * 8], as_type<float4>((uint4(uchar4(w.scale[t])) + 14) << 23)}; }
-// The thread's 4 values of block u
-inline float4 mx6_values(Mx6Codes c, int u) {
-    constexpr uint kLow = 0x07800780u, kHigh = 0x88008800u;
-    const uint w = c.lo[u / 2], a = u % 2 ? w >> 1 : w << 7, b = u % 2 ? w >> 5 : w << 3;
-    const half2 p = as_type<half2>((a & kLow) | (c.hi << (11 - u) & kHigh)), q = as_type<half2>((b & kLow) | (c.hi << (3 - u) & kHigh));
-    return float4(half4(p, q)) * c.scale[u];
-}
 // Value i of row r
-inline float mx6_value(device const uchar *q6, int all, int k, size_t r, int i) {
-    return mx6_values(mx6_codes(mx6_row(q6, all, k, r, i / 4 % 8), i / 128), i / 32 % 4)[i % 4];
-}
-
-// gemv.h's gemv() with these weights
-template <int NC>
-inline void gemv_lanes(Mx6Row w, thread device const packed_float4 *const *x, int k, thread float4 *acc) {
-    for (int t = 0; t < k / 128; t++) {
-        const Mx6Codes codes = mx6_codes(w, t);
-        for (int u = 0; u < 4; u++) {
-            const float4 wv = mx6_values(codes, u);
-            for (int c = 0; c < NC; c++) acc[c] = fma(float4(x[c][(t * 4 + u) * 8]), wv, acc[c]);
-        }
-    }
-}
+inline float mx6_value(device const uchar *q6, int all, int k, size_t r, int i) { return mx6_row(q6, all, k, r, i / 4 % 8).one(i / 32)[i % 4]; }
 
 // For a row whose copy differs by d from it, of the sums of squares of d, of the row a and of the copy b, each thread with its 4 lanes':
 // |d| + gamma (|a| + |b|), or a little more, gamma = n u / (1 - n u), u = 2^-24, n the roundings that a product goes through at most. CUDA

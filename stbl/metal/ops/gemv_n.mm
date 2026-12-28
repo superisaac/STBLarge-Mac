@@ -6,7 +6,8 @@
 #include "metal/launch.h"
 
 namespace {
-constexpr MtlKernel k_gemv_bf16[5] = {{"gemv_bf16_1"}, {"gemv_bf16_2"}, {"gemv_bf16_3"}, {"gemv_bf16_4"}, {"gemv_bf16_5"}};
+constexpr MtlKernel k_gemv_bf16[8] = {{"gemv_bf16_1"}, {"gemv_bf16_2"}, {"gemv_bf16_3"}, {"gemv_bf16_4"},
+                                      {"gemv_bf16_5"}, {"gemv_bf16_6"}, {"gemv_bf16_7"}, {"gemv_bf16_8"}};
 
 void gemv_bf16(const char *name, float *y, size_t ys, const void *w, const float *x, size_t xs, int rows, int k, int round_out, int group_rows, int n,
                cudaStream_t st) {

@@ -611,8 +611,14 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         else xo.act(mid, m->moe_g + q0 * c.inter, m->moe_u + q0 * c.inter, onout ? nullptr : wq, cnt, c.swiglu_limit, c.inter, fq, m->st);
     };
     auto run_set = [&](const std::vector<int> &us, int phase = 3, const std::vector<int> *qb = nullptr) {
+#ifdef __APPLE__  // an expert of two matrices has one of them in a launch, so that twice as many experts fit
+        const int most = kMxBatch / NM;
+        for (size_t u0 = 0; u0 < us.size(); u0 += most) {
+            const int ne = (int)std::min<size_t>(most, us.size() - u0);
+#else
         for (size_t u0 = 0; u0 < us.size(); u0 += kMxBatch / 2) {
             const int ne = (int)std::min<size_t>(kMxBatch / 2, us.size() - u0);
+#endif
             std::vector<const void *> w(NM * ne), wd(ne);
             std::vector<int> nc(NM * ne);
             std::vector<const float *> x(NM * ne * 8), xd(ne * 8);

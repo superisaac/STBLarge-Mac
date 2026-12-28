@@ -176,9 +176,9 @@ void one_argument() {
 }
 
 void codes() {
-    Shared<uint32_t> y(65536);
-    const auto run = [&](int f) {
-        launch(k_math, 256, 256, 0, nullptr, y.gpu, 0u, f);
+    Shared<uint32_t> y(1 << 18);
+    const auto run = [&](int f, unsigned n = 65536) {
+        launch(k_math, n / 256, 256, 0, nullptr, y.gpu, 0u, f);
         CK(cudaStreamSynchronize(nullptr));
     };
     run(10);
@@ -190,10 +190,12 @@ void codes() {
     }
     say("e4m3_value of the 256 codes", bad.empty(), bad);
     std::vector<uint32_t> value(y.cpu, y.cpu + 256);
-    run(13);
-    for (int i = 0; i < 1024; i++)
-        if (y.cpu[i] != value[i % 256]) bad += " " + std::to_string(i);
-    say("e4m3x4 of each code in each of its 4 places", bad.empty(), bad.substr(0, 60));
+    run(13, 1 << 18);
+    for (int i = 1 << 10; i < 247 << 10; i++) {
+        const double v = ldexp((double)number(value[i % 256]), (i >> 10) - 127);
+        if (!same(y.cpu[i], (float)v, v)) bad += " " + std::to_string(i);
+    }
+    say("mxfp8x4 of each code in each of its 4 places, times 2^-126 to 2^119", bad.empty(), bad.substr(0, 60));
     run(11);
     for (int c = 0; c < 256; c++)
         if (number(y.cpu[c]) != (float)(c ? ldexp(1.0, c - 127) : 0.0)) bad += " " + std::to_string(c);  // (255: infinity)

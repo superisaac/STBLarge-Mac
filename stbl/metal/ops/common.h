@@ -14,8 +14,13 @@ uint3 blockDim [[threads_per_threadgroup]];
 uint3 gridDim [[threadgroups_per_grid]];
 uint warpIdx [[simdgroup_index_in_threadgroup]];
 uint laneIdx [[thread_index_in_simdgroup]];
+uint quadIdx [[thread_index_in_quadgroup]];  // laneIdx % 4: a quad is 4 lanes in a row, which the library asks the GPU when it loads (metal/canary.metal)
 inline int threadIdx_x() { return (int)(warpIdx * 32 + laneIdx); }
 inline void syncthreads() { threadgroup_barrier(mem_flags::mem_threadgroup); }
+
+// For loops over the elements of an array: one that stays a loop has the array in memory, not in registers.
+#define UNROLL _Pragma("clang loop unroll(full)")
+#define EACH(m, n) UNROLL for (int i = 0; i < m; i++) UNROLL for (int j = 0; j < n; j++)
 
 inline float rsqrtf(float x) { return rsqrt(x); }  // correctly rounded (Metal Shading Language Specification, table 8.1)
 
@@ -34,22 +39,28 @@ inline T warp_sum(T v) {
 inline float warp_max(float v) { return simd_max(v); }
 
 // The sum over a block of whole warps: each one's warp_sum, then those in their order, from 0. Every thread gets it, and the largest
-// value from block_max. sh: a float for each warp.
-inline float block_sum(float v, threadgroup float *sh) {
+// value from block_max. T: float, or a vector for several at once. sh: a T for each warp.
+template <class T>
+inline T block_sum(T v, threadgroup T *sh) {
     v = warp_sum(v);
     syncthreads();
     if (laneIdx == 0) sh[warpIdx] = v;
     syncthreads();
-    float t = 0.f;
-    for (uint i = 0; i < blockDim.x / 32; i++) t += sh[i];
+    T t = 0.f;
+    for (uint i = 0, n = blockDim.x / 32; i < n; i += 4) {
+        T s[4];  // (the loads go out together)
+        UNROLL for (uint e = 0; e < 4; e++) s[e] = sh[min(i + e, n - 1)];
+        UNROLL for (uint e = 0; e < 4; e++) t = i + e < n ? t + s[e] : t;
+    }
     return t;
 }
-inline float block_max(float v, threadgroup float *sh) {
-    v = warp_max(v);
+template <class T>
+inline T block_max(T v, threadgroup T *sh) {
+    v = simd_max(v);
     syncthreads();
     if (laneIdx == 0) sh[warpIdx] = v;
     syncthreads();
-    float t = sh[0];
+    T t = sh[0];
     for (uint i = 1; i < blockDim.x / 32; i++) t = max(t, sh[i]);
     return t;
 }
@@ -60,10 +71,11 @@ inline float pow2_ceil(float t) { return as_type<float>((as_type<uint>(t) + 0x7f
 
 // The value of an E4M3 code: as a half its bits mean 2^-8 of it, subnormal numbers too. (The NaN codes 0x7f and 0xff give +-480.)
 inline float e4m3_value(uint c) { return float(as_type<half>(ushort((c & 0x7f) << 7 | (c & 0x80) << 8))) * 256.f; }
-// The values of the 4 codes in a word, the lowest byte's first
-inline float4 e4m3x4(uint v) {
-    const half2 a = as_type<half2>((v & 0x007f007fu) << 7 | (v & 0x00800080u) << 8), b = as_type<half2>((v & 0x7f007f00u) >> 1 | (v & 0x80008000u));
-    return float4(half4(a.x, b.x, a.y, b.y)) * 256.f;
+// 4 MXFP8 values: the codes in a word, the lowest byte's first, times 2^(e - 127). With one multiplication for both powers of two, so only for e
+// from 1 to 246. (An addition moves the signs of two codes a bit further than the one shift moves their other bits: shifts are slow, see fp4x8.)
+inline float4 mxfp8x4(uint v, uint e) {
+    const half2 a = as_type<half2>(((v & 0x00ff00ffu) + (v & 0x00800080u)) << 7), b = as_type<half2>((v & 0x7f007f00u) >> 1 | (v & 0x80008000u));
+    return float4(half4(a.x, b.x, a.y, b.y)) * as_type<float>((e + 8) << 23);
 }
 
 // The values of the 8 E2M1 codes of a word, the lowest bits' first, times 2^-14: value i is w[i % 4][i / 4]. With the sign at bit 15 and

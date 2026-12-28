@@ -124,6 +124,10 @@ def test_weight():
         d, e = room((r, k), np.uint8), room((r, k // 32), np.uint8)
         bad = lib.stbl_ml5_mx_pack(d, e, dev(bf16(np.full((r, k), 1.5))), dev(np.ones((r, k // 32), np.float32)), r, k, None)
         same(f"mx_pack, {r} x {k}", d, np.full((r, k), 0x3C, np.uint8))
+    for e in 246, 247:  # the products take scales of up to 2^119 (mxfp8x4 in metal/ops/common.h); with a larger one the engine is to keep the BF16 weights
+        s = np.full((2, 3), 2.0 ** (e - 127), np.float32)
+        bad = lib.stbl_ml5_mx_pack(room((2, 96), np.uint8), room((2, 3), np.uint8), dev(bf16(np.repeat(s, 32, 1) * 1.5)), dev(s), 2, 96, None)
+        say(f"mx_pack, scales of 2^{e - 127}", bad == (0 if e == 246 else 192), f"{bad} of 192 values not given back")
 
 
 def mx_matrix(r, k):
@@ -137,7 +141,7 @@ def mx_matrix(r, k):
 
 
 def test_products():
-    for r, k, ns in ((1, 32, (1, 8)), (5, 96, (1, 2, 3)), (72, 3072, range(1, 9)), (130, 4096, (1, 4)), (3072, 64, (1, 2))):
+    for r, k, ns in ((1, 32, (1, 8)), (5, 96, (1, 2, 3)), (6, 224, range(1, 9)), (72, 3072, range(1, 9)), (130, 4096, (1, 4)), (3072, 64, (1, 2))):
         codes, exps, w = mx_matrix(r, k)
         x = twice(mx_qdq(values(8, k)) if r % 2 else floats(8, k))  # (the model's are MXFP8)
         dc, de, dw, dx = dev(codes), dev(exps), dev(bf16(w)), dev(x)
@@ -172,7 +176,7 @@ def clean(m):
 
 def test_gemm_mat():
     """The prefill's products on SIMD-group matrices, with room for the copies of the columns and of some tiles of 32 rows at a time"""
-    for r, k, n, tiles in ((132, 3072, 57, 5), (64, 256, 256, 1), (33, 768, 32, 1), (100, 1024, 104, 3), (1, 256, 35, 1), (40, 6144, 75, 9)):
+    for r, k, n, tiles in ((132, 3072, 89, 5), (64, 256, 268, 1), (33, 768, 64, 1), (100, 1024, 104, 3), (1, 256, 67, 1), (40, 6144, 83, 9), (33, 768, 48, 1)):
         codes, exps, w = mx_matrix(r, k)
         x, (a, b) = twice(floats(n, k)), paired()
         x.reshape(n, -1, 32)[..., b] = x.reshape(n, -1, 32)[..., a]
@@ -183,7 +187,7 @@ def test_gemm_mat():
         want[:, :r] = bf16r(dots(w, x))
         x = np.concatenate([x, np.full((n, 32), 1e3, np.float32)], 1)
         copies = room(((n + 7) // 8 * 8 * k * 4 + tiles * 64 * k,), np.uint8)
-        for name, weights in ("MXFP8", (dev(codes), dev(exps))), ("BF16", (dev(bf16(w)), None)):
+        for name, weights in (("MXFP8", (dev(codes), dev(exps))), ("BF16", (dev(bf16(w)), None)))[: 1 + (n >= 64)]:
             y = room((n, r + 3))
             did = lib.stbl_ml5_gemm_mat(y, *weights, dev(x), k + 32, r + 3, r, k, n, copies, copies.np.size, None)
             sync()
@@ -192,8 +196,9 @@ def test_gemm_mat():
             clean(copies)
         product("  in double", y.np[:, :r], w, x[:, :k], 1 + HALF)
     w, x, y, copies = dev(np.zeros((32, 512), np.uint16)), dev((64, 512)), room((64, 32)), room((64 * 256 * 4 + 64 * 256,), np.uint8)
-    for name, k, n, short in ("31 columns", 256, 31, 0), ("rows of 96 values", 96, 64, 0), ("a byte of room too few", 256, 64, 1):
-        say(f"gemm_mat, {name}: left to the other kernels", lib.stbl_ml5_gemm_mat(y, w, None, x, k, 32, 32, k, n, copies, copies.np.size - short, None) == 0)
+    for name, e, k, n, short in (("63 columns", None, 256, 63, 0), ("47 of MXFP8 weights", w, 256, 47, 0), ("rows of 96 values", None, 96, 64, 0),
+                                 ("a byte of room too few", None, 256, 64, 1)):
+        say(f"gemm_mat, {name}: left to the other kernels", lib.stbl_ml5_gemm_mat(y, w, e, x, k, 32, 32, k, n, copies, copies.np.size - short, None) == 0)
     sync()
     same("  which find the output as it was", y, np.full((64, 32), room(1).np[0]))
 
@@ -722,7 +727,7 @@ def relative(name, out, want):
 
 
 def test_read():
-    for d, n in ((D, 7), (96, 3)):
+    for d, n in ((D, 7), (96, 3), (3500, 2)):
         S, f, w = np.stack([rows(n, d) for _ in range(3)], 1), values(3, lo=-1, hi=1), values(d, lo=-2, hi=2)
         out = room((n, d))
         lib.stbl_ml5_read(out, dev(S), f3(f), dev(w), 1e-5, d, n, None)
@@ -772,7 +777,7 @@ def centred(x):
 
 
 def test_layernorm():
-    for d, n in ((D, 7), (300, 3)):
+    for d, n in ((D, 7), (300, 3), (3500, 2)):
         x, w, b = rows(n, d), values(d, lo=-2, hi=2), values(d, lo=-4, hi=0)
         out = room((n, d))
         lib.stbl_ml5_layernorm(out, dev(x), dev(w), dev(b), 1e-6, d, n, None)
@@ -797,7 +802,7 @@ def test_layernorm():
 
 
 def test_rmsn():
-    for d, n in ((D, 7), (768, 6), (4096, 1), (300, 3)):
+    for d, n in ((D, 7), (768, 6), (4096, 1), (300, 3), (3500, 2)):
         a, b, c = (rows(n, d) + rng.standard_normal((n, d)).astype(np.float32) * 1e-3 for _ in range(3))  # (not BF16: rin rounds them)
         w = values(d, lo=-2, hi=2)
         x, wide = dev(np.concatenate([a, b], 1)), 2 * d
