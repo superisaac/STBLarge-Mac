@@ -499,19 +499,21 @@ def index_scores(ik, iqq, wq):
 
 
 def index(ctx, n):
-    """Index keys, and the queries of n positions. Of the keys some are there twice, and some give the score 0."""
+    """Index keys, and the queries of n positions. Of the keys some are there twice, and some give the score 0; to every fifth position all do."""
     codes = np.delete(np.arange(256), (127, 255))
     ik, iqq = np.zeros((ctx, IROW), np.float32), E4M3[rng.choice(codes, (n, IH, ID))]
     ik[:, :ID] = E4M3[rng.choice(codes, (ctx, ID))]
     ik[:, ID] = np.exp2(rng.integers(-12, -4, ctx))
     ik[ctx // 5 :: 7] = ik[: len(ik[ctx // 5 :: 7])]
     ik[3::11, :ID] = 0
-    return ik, iqq, values(n, IH, lo=-12, hi=-4)
+    wq = values(n, IH, lo=-12, hi=-4)
+    wq[4::5] = 0
+    return ik, iqq, wq
 
 
 def test_idx_select():
-    ctx = 5000
-    for topk, p, j0, n in ((2048, 2045, 0, 6), (2048, 4990, 3, 7), (64, 60, 0, 40), (1, 0, 1, 3), (1000, 4999, 0, 1), (4999, 4998, 0, 2)):
+    for ctx, topk, p, j0, n in ((5000, 2048, 2045, 0, 6), (5000, 2048, 4990, 3, 7), (5000, 64, 60, 0, 40), (5000, 1, 0, 1, 3), (5000, 1000, 4999, 0, 1),
+                                (5000, 4999, 4998, 0, 2), (20011, 2048, 20000, 0, 11), (600, 300, 290, 0, 140), (140003, 2048, 140000, 0, 3)):
         ik, iqq, wq = index(ctx, n)
         sc, sel = room((n, ctx)), room((n, topk), np.int32)
         want, keys = sc.np.copy(), sel.np.copy()
@@ -532,9 +534,11 @@ def test_idx_select():
         same(f"idx_select, the best {topk} keys for {n} positions from {p + j0}: the scores", sc, want)
         same(f"  the keys ({ties} times equal scores on both sides of the limit)", sel, keys)
         sc.np[...] = room(sc.np.shape).np
+        lib.mtl_matrices_off(1)
         lib.stbl_ml5_idx_score_t(sc, dev(ik), dev(iqq), dev(wq), words(p, 9, 9), j0, topk, ctx, n, None)
+        lib.mtl_matrices_off(0)
         sync()
-        same("  idx_score_t", sc, want)
+        same("  the scores without the matrix functions", sc, want)
     d = np.maximum(np.einsum("nhi,ki->nhk", iqq.astype(np.float64), ik[:, :ID].astype(np.float64)), 0)
     size = np.einsum("nhi,ki->nhk", np.abs(iqq).astype(np.float64), np.abs(ik[:, :ID]).astype(np.float64))
     near("  in double: the scores", s, np.einsum("nh,nhk->nk", wq.astype(np.float64), d) * ik[:, ID], 2.0**-19,
@@ -574,18 +578,34 @@ def cache(ctx, rows):
 
 
 def test_attn():
+    """By three launches on SIMD-group matrices, and by the one launch that serves for few keys and without the matrix functions"""
     ctx, ldq = 5000, AH * AD + 2 * AD
-    for topk, p, n in ((2048, 0, 6), (2048, 255, 3), (2048, 2046, 4), (2048, 4990, 2), (64, 62, 9), (43, 3000, 40)):
+    for topk, p, n in ((2048, 0, 40), (2048, 255, 3), (2048, 2046, 4), (2048, 4990, 2), (64, 62, 9), (43, 3000, 40), (2048, 60, 8), (2048, 1000, 1)):
         sel = np.sort(np.stack([rng.permutation(min(p + j + 1, ctx))[:topk] if p + j >= topk else np.zeros(topk, np.int64) for j in range(n)]), 1)
         rows = [sel[j] if p + j >= topk else np.arange(p + j + 1) for j in range(n)]
-        kv, q, out = cache(ctx, rows[-1]), values(n, ldq, lo=-6, hi=2), room((n, AH, AD))
-        q[::2] *= np.float32(1.1)  # (not BF16: the products are not exact)
-        (lib.stbl_ml5_attn_mh if n % 2 else lib.stbl_ml5_attn)(out, dev(q), ldq, dev(kv), dev(sel.astype(np.int32)), words(p, 9, 9), topk, n, None)
+        kv, q = cache(ctx, rows[-1]), values(n, ldq, lo=-6, hi=2)
+        for mat in True, False:
+            out = room((n, AH, AD))
+            if not mat: q[::2] *= np.float32(1.1)  # (not BF16, so that the products are not exact: the matrices take BF16 queries only)
+            lib.mtl_matrices_off(not mat)
+            (lib.stbl_ml5_attn_mh if mat else lib.stbl_ml5_attn)(out, dev(q), ldq, dev(kv), dev(sel.astype(np.int32)), words(p, 9, 9), topk, n, None)
+            lib.mtl_matrices_off(0)
+            sync()
+            part = [(q[j, : AH * AD].reshape(AH, AD), f32(kv[rows[j], :AD]), f32(kv[rows[j], AD:])) for j in range(n)]
+            same(f"attn{'_mh' if mat else ''}, {n} positions from {p}, at most {topk} keys", out, np.stack([bf16r(attention(*x)) for x in part]))
+            want, size = (np.stack(x) for x in zip(*(attention64(*x) for x in part)))
+            near("  in double", out, want, 1, HALF * np.abs(want) + 2.0**-17 * size)
+    # which of the two stbl_ml5_attn takes: queries that are no BF16 values tell them apart
+    kv, q = cache(ctx, np.arange(200)), values(1, ldq, lo=-6, hi=2) * np.float32(1.1)
+    for topk, off, plain in (174, 0, True), (175, 0, False), (175, 1, True):
+        out = room((1, AH, AD))
+        lib.mtl_matrices_off(off)
+        lib.stbl_ml5_attn(out, dev(q), ldq, dev(kv), None, words(topk - 1, 9, 9), topk, 1, None)
+        lib.mtl_matrices_off(0)
         sync()
-        part = [(q[j, : AH * AD].reshape(AH, AD), f32(kv[rows[j], :AD]), f32(kv[rows[j], AD:])) for j in range(n)]
-        same(f"attn, {n} positions from {p}, at most {topk} keys", out, np.stack([bf16r(attention(*x)) for x in part]))
-        want, size = (np.stack(x) for x in zip(*(attention64(*x) for x in part)))
-        near("  in double", out, want, 1, HALF * np.abs(want) + 2.0**-17 * size)
+        want = bf16r(attention(q[0, : AH * AD].reshape(AH, AD), f32(kv[:topk, :AD]), f32(kv[:topk, AD:])))
+        say(f"attn, 1 position with {topk} keys{', no matrix functions' if off else ''}: by {'one launch' if plain else 'three'}",
+            (out.np.view(np.uint32) == want.view(np.uint32)).all() == plain)
 
 
 # ---- the routed experts ----

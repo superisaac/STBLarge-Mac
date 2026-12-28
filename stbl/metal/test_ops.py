@@ -59,9 +59,9 @@ def test_strided():
 
 def test_matrices():
     n = lib.mtl_matrices(0, None)
-    say("the GPU's matrix functions add as the prefill's kernels need it (metal/ops/matrix.h)", n == 0, f"{n} of 65536 elements are others")
+    say("the GPU's matrix functions add as the kernels need it (metal/ops/matrix.h)", n == 0, f"{n} of 98304 elements are others")
     n = lib.mtl_matrices(1, None)
-    say("  and the comparison sees another order", n > 65536 // 8, f"{n} are others")
+    say("  and the comparison sees another order", n > 98304 // 8, f"{n} are others")
 
 
 def test_embed():

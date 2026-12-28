@@ -92,6 +92,10 @@ struct Ml5State : RecipeState {
     std::vector<int> tokens;    // the last forward's tokens, the prefill pass's (the MTP draft head's inputs: mtp.cu)
     std::vector<int> pf_tokens;
     FILE *dump = nullptr;  // STBL_ML5_DUMP (diagnostic): each block's streams after it, position 0 of one-position forwards
+#ifdef __APPLE__
+    const int *words = nullptr;  // the device words that ml5_words wrote last, and their first position
+    int words_pos = 0;
+#endif
     double dense_bytes = 0;  // the trunk's resident weights (load.cu ml5_weights): what a forward reads besides the routed experts
     std::vector<std::string> env_keep;  // the draft rule's defaults this load set (load.cu ml5_rule_defaults), unset when it is freed
     ~Ml5State() override {

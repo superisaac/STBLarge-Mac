@@ -1,18 +1,25 @@
 // Launches the kernels of kernels_ml5.metal: the C functions at the end of kernels_ml5.cu and of kernels_ml5_pf.cu, on macOS
-// (metal/launch.h).
+// (metal/launch.h). Two of the second are in kernels_ml5_pf.mm.
+#include <algorithm>
+
 #include "../../kernels.h"  // stbl/kernels.h (not this directory's kernels.h): stbl_pf_strided
 #include "metal/launch.h"
+#include "metal/ops/matrix.h"
 #include "metal/ops/row.h"
+#include "metal/stream.h"
 #include "models/mistral_large5/kernels.h"
 
 namespace {
 constexpr MtlKernel k_mx_weight{"ml5_mx_weight"}, k_write{"ml5_write"}, k_qdq{"ml5_qdq"}, k_act{"ml5_act"},
     k_add{"ml5_add"}, k_gdp_conv{"ml5_gdp_conv"}, k_gdp_prep{"ml5_gdp_prep"}, k_gdp_rec{"ml5_gdp_rec"}, k_gdp_rec_pf{"ml5_gdp_rec_pf"},
-    k_gdp_out{"ml5_gdp_out"}, k_kv_write{"ml5_kv_write"}, k_idx_post{"ml5_idx_post"}, k_idx_score{"ml5_idx_score"}, k_idx_topk{"ml5_idx_topk"},
-    k_attn{"ml5_attn"}, k_xsum{"ml5_xsum"}, k_xpf{"ml5_xpf"}, k_pf_scatter{"ml5_pf_scatter"}, k_xsum_pre{"ml5_xsum_pre"};
+    k_gdp_out{"ml5_gdp_out"}, k_kv_write{"ml5_kv_write"}, k_idx_post{"ml5_idx_post"},
+    k_idx_hist{"ml5_idx_hist"}, k_idx_count{"ml5_idx_count"}, k_idx_write{"ml5_idx_write"}, k_attn{"ml5_attn"}, k_xsum{"ml5_xsum"},
+    k_xpf{"ml5_xpf"}, k_pf_scatter{"ml5_pf_scatter"}, k_xsum_pre{"ml5_xsum_pre"};
 constexpr MtlKernel k_xgemv[2] = {{"ml5_xgemv_1"}, {"ml5_xgemv_2"}};
 constexpr MtlKernel k_read[2] = {{"ml5_read"}, {"ml5_read_wide"}}, k_layernorm[2] = {{"ml5_layernorm"}, {"ml5_layernorm_wide"}};
 constexpr int kH = 24, kK = 128, kV = 64, kC = 16896, kAH = 16, kAD = 256, kID = 128;  // as in kernels_ml5.metal
+constexpr int kTopkBlocks = 1024, kTopkWork = 3 * 2048 + 8 + 2 * kTopkBlocks;
+constexpr int kTopkRows = 128;  // the most positions at a time: 4 MiB of `work`
 }  // namespace
 
 extern "C" {
@@ -72,22 +79,27 @@ void stbl_ml5_idx_select(int *sel, float *sc, const float *ik, const float *iqq,
 void stbl_ml5_idx_select_at(int *sel, float *sc, const float *ik, const float *iqq, const float *wq, const int *dv, int j0, int topk,
                             int ctx, int n, cudaStream_t st) {
     if (ctx <= topk) return;  // never more keys than topk
+    if (GRID(ctx, 4096) > kTopkBlocks) throw std::runtime_error("stbl_ml5_idx_select: more than 4194304 positions");
     stbl_ml5_idx_score_t(sc, ik, iqq, wq, dv, j0, topk, ctx, n, st);
-    launch(k_idx_topk, n, 1024, 0, st, sel, sc, dv, j0, topk, ctx);
+    for (int j = 0; j < n; j += kTopkRows) {
+        const int m = std::min(kTopkRows, n - j);
+        const size_t bytes = (size_t)m * kTopkWork * 4;
+        unsigned *work = (unsigned *)mtl_scratch(st, bytes);
+        if (cudaError_t e = cudaMemsetAsync(work, 0, bytes, st)) throw std::runtime_error(std::string("stbl_ml5_idx_select: ") + cudaGetErrorString(e));
+        const auto run = [&](const MtlKernel &k, int round) {
+            launch(k, dim3(GRID(ctx, 4096), m), 1024, 0, st, sel + (size_t)j * topk, sc + (size_t)j * ctx, work, dv, j0 + j, topk, ctx, round);
+        };
+        for (int round = 0; round < 3; round++) run(k_idx_hist, round);
+        run(k_idx_count, 0), run(k_idx_write, 0);
+    }
 }
 void stbl_ml5_attn(float *out, const float *q, int ldq, const uint16_t *kv, const int *sel, const int *dv, int topk, int n,
                    cudaStream_t st) {
     if (topk > 2048) throw std::runtime_error("stbl_ml5_attn: top k above 2048");
+    // One launch is faster than the other's three up to some 175 keys for 1 position, 100 for 4 and 60 for 8. (While there are fewer keys than its top k,
+    // ml5_attn in recipe.cu gives their number for topk.)
+    if (topk * (n + 3) >= 700 && mat_chain(st)) return stbl_ml5_attn_mh(out, q, ldq, kv, sel, dv, topk, n, st);
     launch(k_attn, dim3(kAH, n), 256, 0, st, out, q, ldq, kv, sel, dv, topk);
-}
-// CUDA has two more kernels for 32 positions or more (kernels_ml5_pf.cu), with the same outputs. Here one serves any number of them.
-void stbl_ml5_attn_mh(float *out, const float *q, int ldq, const uint16_t *kv, const int *sel, const int *dv, int topk, int n,
-                      cudaStream_t st) {
-    stbl_ml5_attn(out, q, ldq, kv, sel, dv, topk, n, st);
-}
-void stbl_ml5_idx_score_t(float *sc, const float *ik, const float *iqq, const float *wq, const int *dv, int j0, int topk, int ctx, int n,
-                          cudaStream_t st) {
-    launch(k_idx_score, dim3(GRID(ctx, 128), n), 128, 0, st, sc, ik, iqq, wq, dv, j0, topk, ctx);
 }
 void stbl_ml5_xgemv(const Ml5XArgs &a, int nm, int rows, int k, cudaStream_t st) {
     if (k % 32 || nm > kMl5XMats) throw std::runtime_error("stbl_ml5_xgemv: unexpected shape");

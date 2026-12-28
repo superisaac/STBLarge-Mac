@@ -12,6 +12,10 @@ constexpr size_t kMtlArgs = 4096;  // the most bytes of a launch's arguments (se
 cudaError_t mtl_dispatch(cudaStream_t st, const MtlPipeline &p, const unsigned groups[3], const unsigned threads[3], size_t smem, const void *args,
                          size_t bytes);
 
+// Device memory of the stream's own, at least `bytes`, in which the launches of one call hand values on to each other: what is in it counts until
+// the next call of this for the stream. (Like the launches on a stream, one thread's at a time.)
+void *mtl_scratch(cudaStream_t st, size_t bytes);
+
 // Why the GPU's work failed, or null: the first failure stays, and every later call on a stream or an event returns
 // cudaErrorLaunchFailure, whose text (cudaGetErrorString) this is.
 const char *mtl_failure();

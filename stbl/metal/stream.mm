@@ -63,6 +63,8 @@ struct CUstream_st {
     std::vector<const char *> kernels;
     std::vector<id<MTLSharedEvent>> waits;
     bool broken = false;
+    void *scratch = nullptr;    // mtl_scratch
+    size_t scratch_bytes = 0;
 };
 
 struct CUevent_st {
@@ -396,6 +398,17 @@ cudaError_t mtl_dispatch(cudaStream_t st, const MtlPipeline &p, const unsigned g
     return encode(s, p, groups, threads, smem, args, bytes);
 }
 
+void *mtl_scratch(cudaStream_t st, size_t bytes) {
+    CUstream_st &s = stream(st);
+    if (bytes > s.scratch_bytes) {
+        cudaFree(s.scratch);  // (it waits for the launches that use it)
+        s.scratch = nullptr, s.scratch_bytes = 0;
+        if (cudaError_t e = cudaMalloc(&s.scratch, bytes)) throw std::runtime_error(std::string("a stream's scratch memory: ") + cudaGetErrorString(e));
+        s.scratch_bytes = bytes;
+    }
+    return s.scratch;
+}
+
 const char *mtl_failure() {
     if (!g_failed.load(std::memory_order_acquire)) return nullptr;
     std::lock_guard<std::mutex> lk(g_mu);
@@ -430,6 +443,7 @@ cudaError_t cudaStreamCreateWithPriority(cudaStream_t *st, unsigned flags, int) 
 cudaError_t cudaStreamDestroy(cudaStream_t st) {
     if (!st) return cudaErrorInvalidResourceHandle;
     finish(*st);
+    cudaFree(st->scratch);
     {
         std::lock_guard<std::mutex> lk(st->mu);
         @autoreleasepool {

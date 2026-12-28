@@ -3,10 +3,13 @@
 
 #include <stdio.h>
 
+#include <atomic>
+
 #include "metal/launch.h"
 
 namespace {
 constexpr MtlKernel k_matrices{"mtl_matrices"};
+std::atomic<bool> g_off{false};
 }  // namespace
 
 extern "C" int mtl_matrices(int backwards, cudaStream_t st) {
@@ -27,9 +30,11 @@ bool mat_chain(cudaStream_t st) {
     static const bool ok = [&] {
         const int wrong = mtl_matrices(0, st);
         if (wrong)
-            fprintf(stderr, "stbl: this GPU's matrix functions round in another way than the decode's kernels (%d of %d elements): the prefill does without them\n",
-                    wrong, (int)kMatChecks);
+            fprintf(stderr, "stbl: this GPU's matrix functions round in another way than fma (%d of %d elements): the prefill and the attention"
+                    " do without them\n", wrong, (int)kMatChecks);
         return !wrong;
     }();
-    return ok;
+    return ok && !g_off;
 }
+
+extern "C" void mtl_matrices_off(int off) { g_off = off != 0; }

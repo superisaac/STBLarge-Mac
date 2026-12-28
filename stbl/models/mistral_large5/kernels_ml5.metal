@@ -406,7 +406,7 @@ inline uint4 ord_keys(device const uint *s, int i, int N) {
             if (i + e < N) u[e] = s[i + e];
     return select(u | 0x80000000u, ~u, (u & 0x80000000u) != 0);
 }
-// The sum of m over a block, and over its threads before this one (integers, so in any order). sh: an int for each warp.
+// The sum of m over a block of 32 warps, and over its threads before this one (integers, so in any order). sh: an int for each warp.
 struct Count {
     int before, all;
 };
@@ -416,76 +416,119 @@ inline Count block_count(int m, threadgroup int *sh) {
     syncthreads();
     if (laneIdx == 0) sh[warpIdx] = m;
     syncthreads();
-    for (uint i = 0; i < blockDim.x / 32; i++) {
-        if (i == warpIdx) c.before += c.all;
-        c.all += sh[i];
-    }
+    const int v = sh[laneIdx];  // of warp laneIdx
+    c.all = simd_sum(v), c.before += simd_sum(laneIdx < warpIdx ? v : 0);
     return c;
 }
 
-// block j, 1024 threads: the topk largest scores' keys in ascending order (ties at the boundary: the lower keys)
+// The topk largest scores' keys in ascending order (ties at the boundary: the lower keys), for the positions with more than topk keys. Grid (blocks
+// of 4096 keys, positions), 1024 threads with 4 keys each; CUDA has one block for all keys. What a block hands on to the others is in `work`,
+// whose histograms begin as zeros.
+//   ml5_idx_hist, round 0, 1 and 2: 11, 11 and 10 more bits of thr, the topk-th largest key. The blocks count how often each value of these bits
+//     is there among the keys that begin with the bits already known. The next launch finds it in their sums.
+//   ml5_idx_count: each block's keys above thr, and those equal to it.
+//   ml5_idx_write: a block knows from the counts of the blocks before it where its keys belong.
 struct IdxTopkArgs {
     device int *sel;
     device const float *sc;
+    device uint *work;  // [positions][kTopkWork]
     device const int *dv;
-    int j0, topk, ctx;
+    int j0, topk, ctx, round;
 };
-kernel void ml5_idx_topk(constant IdxTopkArgs &a [[buffer(0)]]) {
+constexpr constant int kBins = 2048, kTopkBlocks = 1024;  // (at most 4 Mi keys)
+constexpr constant int kTopkFound = 3 * kBins, kTopkCount = kTopkFound + 8, kTopkWork = kTopkCount + 2 * kTopkBlocks;
+constant int kTopkShift[3] = {21, 10, 0}, kTopkBins[3] = {2048, 2048, 1024};
+
+// thr's bits that are known before a round, and how many of the keys that begin with them are among the topk: what the launch before found before its
+// own round (at w + kTopkFound), and the histogram of that round
+struct TopkFound {
+    uint thr;
+    int left;
+};
+inline TopkFound topk_found(constant IdxTopkArgs &a, device uint *w, int round, threadgroup int *sh, threadgroup int *at) {
+    TopkFound f = {0, a.topk};
+    if (round == 0) return f;
+    device uint *kept = w + kTopkFound;
+    if (round > 1) f = {kept[2 * round - 2], (int)kept[2 * round - 1]};
+    // the values from the largest down, two a thread: the one that takes the count to `left` or past it
+    device const uint *hist = w + (round - 1) * kBins;
+    const int d = kTopkBins[round - 1] - 1 - 2 * threadIdx_x(), h1 = d > 0 ? hist[d] : 0, h0 = d > 0 ? hist[d - 1] : 0;
+    const int before = block_count(h1 + h0, sh).before;
+    if (before < f.left && before + h1 + h0 >= f.left) {
+        const bool first = before + h1 >= f.left;
+        at[0] = first ? d : d - 1, at[1] = f.left - before - (first ? 0 : h1);
+    }
+    syncthreads();
+    f.thr |= (uint)at[0] << kTopkShift[round - 1], f.left = at[1];
+    if (blockIdx.x == 0 && threadIdx_x() == 0) kept[2 * round] = f.thr, kept[2 * round + 1] = f.left;
+    return f;
+}
+// A block's place: false: it has no keys, or its position no more than topk
+struct TopkPlace {
+    int j, N, first;  // the position, its keys, the thread's first
+};
+inline bool topk_place(constant IdxTopkArgs &a, thread TopkPlace &p) {
+    p.j = blockIdx.y, p.N = a.dv[0] + a.j0 + p.j + 1, p.first = blockIdx.x * 4096 + threadIdx_x() * 4;
+    return p.N > a.topk && (int)blockIdx.x * 4096 < p.N;
+}
+inline uint4 topk_keys(constant IdxTopkArgs &a, TopkPlace p) { return ord_keys((device const uint *)(a.sc + (size_t)p.j * a.ctx), p.first, p.N); }
+// Of 4 keys those above thr and those equal to it. (Those past the last are 0, and so is thr if it is the lowest key: they do not count.)
+inline int2 topk_counts(uint4 k, uint thr, TopkPlace p) {
+    int2 n = 0;
+    UNROLL for (int e = 0; e < 4; e++) n += p.first + e < p.N ? int2(k[e] > thr, k[e] == thr) : 0;
+    return n;
+}
+
+kernel void ml5_idx_hist(constant IdxTopkArgs &a [[buffer(0)]]) {
+    threadgroup int sh[32], at[2];
+    threadgroup atomic_uint hist[kBins];
+    TopkPlace p;
+    if (!topk_place(a, p)) return;
+    const int r = a.round, t = threadIdx_x();
+    device uint *w = a.work + (size_t)p.j * kTopkWork;
+    const uint thr = topk_found(a, w, r, sh, at).thr;
+    for (int e = 0; e < 2; e++) atomic_store_explicit(hist + t * 2 + e, 0, memory_order_relaxed);
+    syncthreads();
+    const uint4 k = topk_keys(a, p);
+    for (int e = 0; e < 4; e++)
+        if (p.first + e < p.N && (r == 0 || k[e] >> kTopkShift[r - 1] == thr >> kTopkShift[r - 1]))
+            atomic_fetch_add_explicit(hist + (k[e] >> kTopkShift[r] & (kTopkBins[r] - 1)), 1, memory_order_relaxed);
+    syncthreads();
+    for (int e = 0; e < 2; e++)
+        if (const uint n = atomic_load_explicit(hist + t * 2 + e, memory_order_relaxed))
+            atomic_fetch_add_explicit((device atomic_uint *)(w + r * kBins + t * 2 + e), n, memory_order_relaxed);
+}
+
+kernel void ml5_idx_count(constant IdxTopkArgs &a [[buffer(0)]]) {
+    threadgroup int sh[32], at[2];
+    TopkPlace p;
+    if (!topk_place(a, p)) return;
+    device uint *w = a.work + (size_t)p.j * kTopkWork;
+    const int2 n = topk_counts(topk_keys(a, p), topk_found(a, w, 3, sh, at).thr, p);
+    const int gt = block_count(n[0], sh).all, eq = block_count(n[1], sh).all;
+    if (threadIdx_x() == 0) w[kTopkCount + 2 * blockIdx.x] = gt, w[kTopkCount + 2 * blockIdx.x + 1] = eq;
+}
+
+kernel void ml5_idx_write(constant IdxTopkArgs &a [[buffer(0)]]) {
     threadgroup int sh[32];
-    threadgroup int4 sh4[32][4];
-    threadgroup uint next;
-    const int j = blockIdx.x, N = a.dv[0] + a.j0 + j + 1, t = threadIdx_x();
-    if (N <= a.topk) return;
-    device const uint *s = (device const uint *)(a.sc + (size_t)j * a.ctx);
-    // The largest thr with at least topk keys >= thr: the topk-th largest. Four of its bits at a time, for each reads all the scores.
-    uint thr = 0;
-    for (int b = 28; b >= 0; b -= 4) {
-        int4 m[4] = {};  // of digit d the keys >= thr + (d << b)
-        for (int i = t * 4; i < N; i += 4096) {
-            const uint4 k = ord_keys(s, i, N);
-            for (int d = 0; d < 4; d++) {
-                const uint4 c = thr + ((uint4(0, 1, 2, 3) + 4 * d) << b);
-                m[d] += int4(k.x >= c) + int4(k.y >= c) + int4(k.z >= c) + int4(k.w >= c);
-            }
-        }
-        for (int d = 0; d < 4; d++) m[d] = simd_sum(m[d]);
-        syncthreads();
-        if (laneIdx < 4) sh4[warpIdx][laneIdx] = m[laneIdx];
-        syncthreads();
-        if (warpIdx == 0) {
-            int digits = 0;
-            for (int d = 0; d < 4; d++) {
-                const int4 enough = int4(simd_sum(sh4[laneIdx][d]) >= a.topk);
-                digits += enough.x + enough.y + enough.z + enough.w;
-            }
-            if (laneIdx == 0) next = thr + ((uint)(digits - 1) << b);
-        }
-        syncthreads();
-        thr = next;
-    }
-    // each thread a contiguous chunk: counts of keys above thr and equal to it, scanned, then written in key order
-    const int per = (N + 4095) / 4096 * 4, lo = t * per, hi = min(N, lo + per);
-    int gt = 0, eq = 0;
-    for (int i = lo; i < hi; i += 4) {
-        const uint4 k = ord_keys(s, i, N);
-        const int4 g = int4(k > thr), e = int4(k == thr);
-        gt += g.x + g.y + g.z + g.w, eq += e.x + e.y + e.z + e.w;
-    }
-    const Count g = block_count(gt, sh), e = block_count(eq, sh);
-    const int need = a.topk - g.all;
-    int g0 = g.before, e0 = e.before;
+    TopkPlace p;
+    if (!topk_place(a, p)) return;
+    device const uint *w = a.work + (size_t)p.j * kTopkWork, *count = w + kTopkCount;
+    const uint thr = w[kTopkFound + 6], t = threadIdx_x();
+    const int need = w[kTopkFound + 7];  // of the keys equal to thr
+    const uint4 k = topk_keys(a, p);
+    const int2 n = topk_counts(k, thr, p);
+    int g0 = block_count(t < blockIdx.x ? count[2 * t] : 0, sh).all, e0 = block_count(t < blockIdx.x ? count[2 * t + 1] : 0, sh).all;
+    g0 += block_count(n[0], sh).before, e0 += block_count(n[1], sh).before;
     // the output's order: ascending key; slot of key i = (keys above thr before i) + (ties taken before i)
-    device int *sel = a.sel + (size_t)j * a.topk;
-    for (int i = lo; i < hi; i += 4) {
-        const uint4 k = ord_keys(s, i, N);
-        for (int u = 0; u < 4 && i + u < N; u++) {
-            if (k[u] > thr) {
-                sel[g0 + min(e0, need)] = i + u;
-                g0++;
-            } else if (k[u] == thr) {
-                if (e0 < need) sel[g0 + e0] = i + u;
-                e0++;
-            }
+    device int *sel = a.sel + (size_t)p.j * a.topk;
+    for (int e = 0; e < 4 && p.first + e < p.N; e++) {
+        if (k[e] > thr) {
+            sel[g0 + min(e0, need)] = p.first + e;
+            g0++;
+        } else if (k[e] == thr) {
+            if (e0 < need) sel[g0 + e0] = p.first + e;
+            e0++;
         }
     }
 }

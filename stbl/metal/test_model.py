@@ -5,8 +5,10 @@ random weights (small_model.py), and prefills and decodes text and images with i
   batches     1 to 8 positions at once, rollbacks and a new start, against one position at a time: the same bits
   prefill     the layer-wise prefill, of other lengths, in other passes and pieces, against the same
   ahead       the same when it reads experts for the next layer, and which ones it reads (step 5.4)
-  switches    the same prefills without the GPU's matrix functions, as on a GPU that rounds these in another way, and with both and the
-              engine's own comparison (STBL_ML5_PF_XTC, step 5.3)
+  long        an attention with the release's 2,048 keys, for few of them and past the position from which on it chooses them, with and
+              without the GPU's matrix functions (step 5.2)
+  switches    `prefill` without the GPU's matrix functions, as on a GPU that rounds these in another way, and with both kernels for the
+              experts and the engine's own comparison (STBL_ML5_PF_XTC, step 5.3)
   mixed       random programs of all of these, on engines with other settings: every logit has the same bits (step E3a)
   drafter     the draft head's layer against the reference's
   drafts      text with the draft head, by its settings: the same tokens and logits as without
@@ -256,6 +258,43 @@ def test_prefill():
         e.close()
 
 
+def test_long():
+    """The checkpoint once more, but its attention has the release's 2,048 keys (dsa.topk)"""
+    tokens = [int(t) for t in np.random.default_rng(5).integers(0, 1024, 2100)]
+    with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
+        for name in os.listdir(CKPT):
+            if name != "params.json":
+                os.symlink(os.path.join(os.path.abspath(CKPT), name), os.path.join(d, name))
+        with open(os.path.join(CKPT, "params.json"), encoding="utf-8") as f:
+            p = json.load(f)
+        p["dsa"]["topk"] = p["mtp"]["dsa"]["topk"] = 2048
+        with open(os.path.join(d, "params.json"), "w", encoding="utf-8") as f:
+            json.dump(p, f)
+        for sub, whole in ("256", 2052), ("100", 2060):  # (one of the prefill's pieces has positions on both sides of the limit)
+            e = Engine(2112, 450, d, STBL_PF_SUB=sub)
+            lib.mtl_matrices_off(1)
+            few = e.step(tokens[:200])[1]
+            lib.stbl_reset(e.m)
+            e.prefill(tokens[:2040])
+            state = e.save()
+            many = e.step(tokens[2040:2072])[1]
+            lib.mtl_matrices_off(0)
+            for n in 1, 3, 8:  # (from 64 keys on for 8 positions, and from 175 on for one, the attention takes the matrix functions)
+                lib.stbl_reset(e.m)
+                parts = [e.step_n(tokens[i : min(i + n, 200)]) for i in range(0, 200, n)]
+                same(f"the first 200 positions, {n} at once", np.concatenate([p[1] for p in parts]), few)
+            for n in 1, 3, 5, 8:
+                lib.stbl_reset(e.m)
+                e.load(state)
+                parts = [e.step_n(tokens[i : min(i + n, 2072)]) for i in range(2040, 2072, n)]
+                same(f"past 2,048 positions, {n} at once", np.concatenate([p[1] for p in parts]), many)
+            lib.stbl_reset(e.m)
+            last = e.prefill(tokens[:whole])[1]
+            same(f"a prefill of {whole}, {sub} positions at a time, and 8 after it", np.concatenate([last[None], e.step_n(tokens[whole : whole + 8])[1]]),
+                 many[whole - 2041 : whole - 2032])
+            e.close()
+
+
 def test_ahead():
     """From 512 positions on (STBL_PF_AHEAD) a prefill reads the experts that the next layer will likely need while the GPU computes a layer.
     With many experts and few positions some of these turn out to be of no use."""
@@ -302,10 +341,11 @@ def test_ahead():
 
 def test_switches():
     for xtc, how in ("0", "without the GPU's matrix functions"), ("2", "with the experts' products made in both ways"):
-        p = subprocess.run([sys.executable, "-c", "import test_model\ntest_model.tests(vars(test_model))", "prefill"], cwd=os.path.join(STBL, "metal"),
+        run = f"import test_model\ntest_model.lib.mtl_matrices_off({int(xtc == '0')})\ntest_model.tests(vars(test_model))"
+        p = subprocess.run([sys.executable, "-c", run, "prefill"], cwd=os.path.join(STBL, "metal"),
                            env={**os.environ, "STBL_SMALL_MODEL": CKPT, "STBL_ML5_PF_XTC": xtc}, capture_output=True, text=True)
         bad = [line for line in p.stdout.splitlines() if not line.startswith("ok  ")][:-1]
-        say(f"the tests of `prefill` {how}", p.returncode == 0 and not bad, "\n".join(bad) or f"exit status {p.returncode}")
+        say(f"the prefill's tests {how}", p.returncode == 0 and not bad, "\n".join(bad) or f"exit status {p.returncode}")
         found = [tuple(map(int, line)) for line in re.findall(r"differing outputs: w1 (\d+) of (\d+), w2 (\d+) of (\d+)", p.stderr)]
         if xtc == "2":
             n = [sum(line) for line in zip(*found)]

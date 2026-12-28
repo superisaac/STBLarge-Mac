@@ -5,21 +5,29 @@
 //
 // This needs simdgroup_multiply_accumulate(c, a, b, c) to be the chain c = fma(a[i][k], b[k][j], c), k = 0 .. 7. On an M2 Max it is, but
 // the specification does not say how the function rounds. mat_chain() asks the GPU, and a launcher takes these kernels only if it is so.
+// The factors are float, half or bfloat matrices, the sums float (matrix.metal has the pairs that the kernels use).
 #pragma once
 #ifndef __METAL_VERSION__
 #include <cuda_runtime.h>
 
 // How many elements of the GPU's matrix products are not what the chain gives, of kMatChecks (matrix.metal). backwards: the chain from
 // k = 7 to 0 instead, whose sums are others: a test that the comparison sees the order.
-enum { kMatChecks = 64 * 4 * 64 * 4 };
+enum { kMatForms = 6, kMatChecks = 64 * 4 * 64 * kMatForms };
 extern "C" int mtl_matrices(int backwards, cudaStream_t st);
 // Whether it is none: found out at the first call, which waits for st; a line on stderr if not
 bool mat_chain(cudaStream_t st);
+// For the tests: with off = 1 mat_chain() says no, as on a GPU whose functions round in another way.
+extern "C" void mtl_matrices_off(int off);
 #else
 #include "metal/ops/common.h"
 
-// a += b: with the identity as the other factor there is one rounding. (Metal has no function that adds two matrices.)
-inline void mat_add(thread simdgroup_float8x8 &a, simdgroup_float8x8 b) { simdgroup_multiply_accumulate(a, b, simdgroup_float8x8(1.f), a); }
+// a += b. Metal's specification has no function for it. Its header lets one at a matrix's elements, thread_elements(): an addition by them takes 3
+// cycles. With a header that does not, b times the identity is added, which rounds once too and takes 20.
+template <class M>
+inline auto mat_add_as(thread M &a, M b, int) -> decltype(void(a.thread_elements() += b.thread_elements())) { a.thread_elements() += b.thread_elements(); }
+template <class M>
+inline void mat_add_as(thread M &a, M b, long) { simdgroup_multiply_accumulate(a, b, M(1.f), a); }
+inline void mat_add(thread simdgroup_float8x8 &a, simdgroup_float8x8 b) { mat_add_as(a, b, 0); }
 
 // The lanes' sums of a tile of M x N matrices added as warp_sum does. The block has 4 warps and goes through P parts, 2, 4 or 8. In each
 // part warp w brings n, the sum of the lanes whose number is mat_lane<P>(part, w) modulo 4 P, added in warp_sum's order too. The 4 warps'

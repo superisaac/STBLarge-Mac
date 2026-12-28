@@ -130,6 +130,9 @@ void ml5_words(stbl_model *m, int *dv, int pos, int fold) {
     CU(cuStreamWriteValue32((CUstream)m->st, (CUdeviceptr)dv, (uint32_t)pos, CU_STREAM_WRITE_VALUE_DEFAULT));
     CU(cuStreamWriteValue32((CUstream)m->st, (CUdeviceptr)(dv + 1), (uint32_t)fold, CU_STREAM_WRITE_VALUE_DEFAULT));
     CU(cuStreamWriteValue32((CUstream)m->st, (CUdeviceptr)(dv + 2), (uint32_t)m->rec_par, CU_STREAM_WRITE_VALUE_DEFAULT));
+#ifdef __APPLE__
+    ml5_of(m)->words = dv, ml5_of(m)->words_pos = pos;
+#endif
 }
 
 // A sequence's first forward or prefill pass (position 0): the GDP recurrent states and convolution rings from zero, not from the
@@ -202,6 +205,14 @@ void ml5_attn(stbl_model *m, Ml5Work &w, const Ml5Block &B, int n) {
     ml5_gemv(m, w, w.iq, B.iqb, w.xq, IQ, c.D, n, B.iqb_e);
     ml5_gemv(m, w, w.ikwo, B.ikw, w.xa, c.iD + c.iH, c.D, n);
     stbl_ml5_idx_post(B.ik, w.iqq, w.wq, w.iq, w.ikwo, B.ikn_w, B.ikn_b, w.dv, n, m->st);
+#ifdef __APPLE__
+    // Nothing captures a graph here, so the launches may depend on the position. As long as the last one has no more than topk keys, each has
+    // all of its own: there is nothing to select, and the attention's kernel is chosen by their number.
+    const int keys = s.words == w.dv ? s.words_pos + n : c.topk + 1;
+    if (keys <= c.topk) {
+        stbl_ml5_attn(w.ao, w.aq, QKV, B.kv, w.sel, w.dv, keys, n, m->st);
+    } else {
+#endif
     if (!w.pf) {
         stbl_ml5_idx_select(w.sel, w.isc, B.ik, w.iqq, w.wq, w.dv, c.topk, m->ctx, n, m->st);
     } else {
@@ -212,6 +223,9 @@ void ml5_attn(stbl_model *m, Ml5Work &w, const Ml5Block &B, int n) {
         }
     }
     stbl_ml5_attn(w.ao, w.aq, QKV, B.kv, w.sel, w.dv, c.topk, n, m->st);
+#ifdef __APPLE__
+    }
+#endif
     stbl_ml5_qdq(w.xq, w.ao, n * Q, m->st);
     ml5_gemv(m, w, w.u, B.awo, w.xq, c.D, Q, n, B.awo_e);
 }

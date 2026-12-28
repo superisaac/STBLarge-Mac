@@ -442,6 +442,37 @@ void test_host_waits() {
     CK(cudaStreamDestroy(s)), CK(cudaStreamDestroy(other)), CK(cudaEventDestroy(e)), CK(cudaFree(x));
 }
 
+// mtl_scratch: memory of a stream's own, in which a few launches hand values on
+void test_scratch() {
+    const uint32_t n = 4096;
+    uint32_t *x = dev<uint32_t>(n), *y = dev<uint32_t>(2 * n);
+    std::vector<uint32_t> v(n), want(2 * n), got(2 * n);
+    for (uint32_t i = 0; i < n; i++) v[i] = i * 7 + 1;
+    CK(cudaMemcpy(x, v.data(), n * 4, cudaMemcpyHostToDevice));
+    const size_t before = mtl_allocated();
+    cudaStream_t s = new_stream(), t = new_stream();
+    cudaEvent_t used = new_event();
+    void *last = nullptr;
+    for (int k = 0; k < 2; k++) {  // the second time more of it, while the launches that use the first are waiting for the GPU
+        const size_t bytes = k ? 3u << 20 : n * 4;
+        last = mtl_scratch(s, bytes);
+        if (k) say("a stream's scratch memory is not given back while launches use it", cudaEventQuery(used) == cudaSuccess);
+        if (mtl_allocated() < before + bytes) return say("  and has the size that was asked for", false);
+        uint32_t *a = (uint32_t *)last + bytes / 4 - n;  // the end of it
+        spin(s, 4);
+        mix(s, a, x, n, 3, 5 + k), mix(s, y + k * n, a, n, 7, 1);
+        CK(cudaEventRecord(used, s));
+        cpu_mix(want.data() + k * n, v.data(), n, 3, 5 + k), cpu_mix(want.data() + k * n, want.data() + k * n, n, 7, 1);
+    }
+    CK(cudaStreamSynchronize(s));
+    CK(cudaMemcpy(got.data(), y, 2 * n * 4, cudaMemcpyDeviceToHost));
+    say("  hands values on, also while it grows", got == want);
+    say("  is the same until more is asked for, and another stream's is another", mtl_scratch(s, 100) == last && mtl_scratch(s, 3u << 20) == last && mtl_scratch(t, 100) != last);
+    CK(cudaStreamDestroy(s)), CK(cudaStreamDestroy(t)), CK(cudaEventDestroy(used));
+    say("  and goes with the stream", mtl_allocated() == before, std::to_string(mtl_allocated() - before) + " bytes left");
+    CK(cudaFree(x)), CK(cudaFree(y));
+}
+
 void test_refusals() {
     char local[64] = {};
     cudaStream_t s = new_stream();
@@ -524,6 +555,7 @@ int main(int argc, char **argv) {
         test_events();
         test_two_streams();
         test_host_waits();
+        test_scratch();
         test_refusals();
         const std::string again = "'" + self + "' '" + argv[1] + "' ";
         say("(the last four in a process of their own)", system((again + "failure").c_str()) == 0);
