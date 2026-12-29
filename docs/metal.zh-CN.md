@@ -352,7 +352,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 7 项都已完成。每一项是什么，怎么检查过：
 
 1. **构建。** 在 Mac 上 `make -C stbl` 构建出 `libstbl-metal.dylib` 和 `libstbl.metallib`，目标文件在 `stbl/build/metal`。主机端是 CUDA 库里每个不含设备代码的单元，按 C++ 对着 `metal/shim` 编译。没有 Metal 版本的入口（步骤 5.3 之后 127 个）是一个抛出带自己名字的错误的函数（`metal/gen_stubs.sh`），其他任何未定义的符号都会让链接失败。`metal/test_library.py` 检查：库加载时每个符号都有着落，`stbl.h` 的 69 个函数都有定义，遇到不支持的模型会拒绝，报错里写明支持哪些。`make` 在 Linux 上执行的命令与移植前的相同（按 Linux 系统做 `make -n`，逐字比较）。
-2. **`doctor`。** 在 Mac 上它检查 macOS 版本与芯片、内存、页大小、Metal 工具链、库、Python 包、读速度；给了模型时，还检查它的文件，以及其中一个能否用 `F_NOCACHE` 打开。状态沿用 `docs/doctor.md` 的，该文档有 macOS 小节。GPU family 和 Metal 的工作集还没有放进去。
+2. **`doctor`。** 在 Mac 上它检查 macOS 版本与芯片、GPU（它的 family、Metal 的工作集和最大的 buffer）、内存、页大小、Metal 工具链、库能否带着自己的核函数启动 GPU、Python 包、读速度；给了模型时，还检查它的文件，以及其中一个能否用 `F_NOCACHE` 打开。状态沿用 `docs/doctor.md` 的，该文档有 macOS 小节。`run` 和 `serve` 在下载模型之前也先让库启动一次，因为缺核函数文件、或者 GPU 运行不了它们时，库照样能加载（`metal/test_canary.py`）。
 3. 第 5.3 节的**读盘模块**。`metal/test_reader.cpp` 把 1 字节到 2 MiB 的随机块逐字节与文件对比：请求、预取和后台读一起进行，提升、取消和放弃的任务，读到文件末尾的短读，错误，以及完成数超过环容量的情形。它还检查这些读不进页缓存。在第 3.4 节的 48 GiB 文件上，引擎的读盘模块在 4 到 32 个读在途时是 6.12 到 6.15 GiB/s（`test_reader speed FILE`），与直接用 `pread` 的速度相当。
 4. 第 5.4 节的**内存估算**，由 `metal/test_memory.cpp` 检查：计数器对照 `vm_stat`，以及每一条限制。步骤 3.4 的小模型用它在几种限制下载入过；限制不留余地时，载入会被拒绝。
 5. **POSIX 方面的缺口。** 带 `POSIX_FADV_DONTNEED` 的 `posix_fadvise` 会丢掉文件的页（对它们的映射做带 `MS_INVALIDATE` 的 `msync`；`metal/test_memory.cpp`），`O_DIRECT` 和 `MAP_POPULATE` 是 0，`cpu_set_t` 和 `statx` 什么也不做（`metal/shim/darwin_compat.h`），`serve.py` 和 `scripts/bench_suite.py` 读 macOS 的计数器。

@@ -5,6 +5,7 @@ fields. A second backend is a row added here (as a contributor adds one). No GPU
 (python3 stbl/test_backends.py)."""
 
 import contextlib
+import ctypes
 import io
 import json
 import os
@@ -236,10 +237,39 @@ os.rename(bad, os.path.join(TMP, "bad", "libstbl-vulkan.so"))
 s = stop(os.path.join(TMP, "bad", "libstbl-vulkan.so"))
 check("check: a Vulkan library that does not load, its device here: build it again", "build it again on this machine, with make -C" in (s or "")
       and "/vk lib" in s, s)
+e = doctor.Host().lib_error(os.path.join(TMP, "bad", "libstbl-vulkan.so"))
+check("doctor's own look at it: it does not load, and why", (e or "").startswith("does not load (") and "libstbl-vulkan.so" in e, e)
 backends.BACKENDS[:] = [CUDA]
 os.environ.clear()
 os.environ.update(ENV)
 backends.nvidia_smi.cache_clear()
+
+
+class MetalLib:
+    """A Metal library that loads; mtl_init answers why it does not start (nothing: it does)."""
+
+    def __init__(self, why):
+        self.why = why
+
+    def mtl_init(self, err, n):
+        err.value = self.why
+        return -1 if self.why else 0
+
+
+real = ctypes.CDLL
+try:
+    ctypes.CDLL = lambda name: MetalLib(b"the kernels did not load: stand-in")
+    s = stop("/x/libstbl-metal.dylib")
+    check("check: a library that loads and does not start: a stop that says why, before a download", "libstbl-metal.dylib does not start: the "
+          "kernels did not load: stand-in (nothing was downloaded" in (s or ""), s)
+    ctypes.CDLL = lambda name: MetalLib(b"")
+    s = stop("/x/libstbl-metal.dylib")
+    check("check: one that starts: no stop", s is None, s)
+    ctypes.CDLL = lambda name: object()
+    s = stop("/x/libstbl.so")
+    check("check: a library that has nothing to start (CUDA's): no stop", s is None, s)
+finally:
+    ctypes.CDLL = real
 
 # ---- stblarge doctor: the engine line, the picked backend's own lines
 

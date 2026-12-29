@@ -273,11 +273,21 @@ def choose(lib=None, backend=None, model=None):
     return p.lib
 
 
+def start(lib):
+    """Loads the engine library (OSError: it does not load). Metal's loads without a GPU and without its kernels, a file beside it, so it is
+    asked to start them too (metal/metal_runtime.h: mtl_init): the reason why it did not, or None."""
+    init = getattr(ctypes.CDLL(lib), "mtl_init", None)
+    why = ctypes.create_string_buffer(1024)
+    return why.value.decode(errors="replace") if init and init(why, len(why)) else None
+
+
 def check(lib, backend=None):
-    """Before a model is fetched, converted or loaded: the engine library is there and loads; else why, and what to do
+    """Before a model is fetched, converted or loaded: the engine library is there, loads and starts; else why, and what to do
     (SystemExit), in the words of its backend (row_of)."""
     try:
-        ctypes.CDLL(lib)
+        why = start(lib)
+        if why:
+            sys.exit(f"stblarge: the engine library {lib} does not start: {why} (nothing was downloaded or loaded). More: stblarge doctor")
     except OSError as e:
         b, tree = row_of(lib, backend), os.path.dirname(os.path.abspath(lib))
         build = b["build"].format(stbl=tree)

@@ -14,7 +14,7 @@ A repo id is looked for only where it already is on this machine, as `stblarge r
 
 It changes nothing on the machine. It writes no file, changes no setting, needs no root, and uses no network. To look, it reads files under `/proc` and the state directory, opens and closes one io_uring and one `O_DIRECT` descriptor, loads the engine library that `stblarge run` would use and the driver's `libcuda`, and runs `nvidia-smi`. The read speed comes from the engine's own calibration file. The doctor does not measure the drive.
 
-On Linux it checks the io_uring and NVIDIA driver details. On macOS (Apple Silicon) it checks the macOS version, the chip, the available RAM, the page size, the Metal toolchain, and whether the checkpoint opens with `F_NOCACHE`. On another system it says so and exits with status 2.
+On Linux it checks the io_uring and NVIDIA driver details. On macOS (Apple Silicon) it checks the macOS version, the chip, the GPU, the available RAM, the page size, the Metal toolchain, and whether the checkpoint opens with `F_NOCACHE`. There it also asks Metal for the GPU, and the engine library starts it with two small test kernels. On another system it says so and exits with status 2.
 
 ## The checks
 
@@ -44,12 +44,14 @@ On macOS (Apple Silicon, Metal backend) the Linux-specific checks are replaced:
 | Check | What it looks at | When it is not met |
 |---|---|---|
 | macOS | The macOS version and chip from `sysctl machdep.cpu.brand_string` | FAIL below macOS 15, the first with Metal's residency sets, which the engine uses. |
+| GPU | The GPU that Metal names, and its family; Metal's working set, which the weights, the buffers and the expert cache share; its largest buffer, for the cache is one | FAIL with no GPU, or one below Apple's family 7 (M1), as a virtual machine may have. |
 | RAM | Total from `sysctl hw.memsize`; available (the free, purgeable and file-backed pages) from `vm_stat` | FAIL when less than the engine's headroom is available. |
 | page size | The kernel's page size (16 KiB on Apple Silicon) | FAIL only with `STBL_UPLOAD_STAGE=0` (same threshold as Linux). |
 | Metal toolchain | `xcrun metal --version`, the compiler of the kernels | FAIL, or a note when the kernels are built already. The fix is Xcode from the App Store, for its Command Line Tools have no Metal compiler, and since Xcode 26 also `xcodebuild -downloadComponent MetalToolchain`. |
+| engine library | The picked library loads, and starts the GPU with its kernels (`stbl/libstbl.metallib`) | FAIL. The fix is `make -C stbl`, on this machine, unless it is the GPU that fails. |
 | F_NOCACHE reads | The first checkpoint shard opens with `F_NOCACHE` (bypass the page cache on reads) | warn. Expert reads go through the page cache. Keep the checkpoint on a local APFS or HFS+ volume. |
 
-The `io_uring`, `locked memory`, `GPU`, `memory` and `direct reads` checks are Linux-only and do not appear on macOS.
+The `io_uring`, `locked memory`, `memory` and `direct reads` checks are Linux-only and do not appear on macOS.
 
 ## Exit status
 

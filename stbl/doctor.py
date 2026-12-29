@@ -2,7 +2,7 @@
 files under /proc, /sys and the state directory, opens and closes one io_uring and one O_DIRECT descriptor, loads the engine
 library and the driver's libcuda, and runs nvidia-smi; it writes nothing, needs no root and uses no network. A check that is
 not met prints the command that fixes it, for the user to run. On macOS it reads sysctl and vm_stat, opens one F_NOCACHE
-descriptor, and runs xcrun metal --version.
+descriptor, runs xcrun metal --version, asks Metal for its GPU, and has the engine library start it with two small test kernels.
 
   stblarge doctor [MODEL] [--json]
 
@@ -31,6 +31,7 @@ K_STAGE = K_PIECE + 2 * K_ALIGN + K_PIECE // 16 + 2 * K_ALIGN
 URING_SETUP, CAP_IPC_LOCK = 425, 14  # io_uring_setup's system call number (every architecture); capability(7)
 MIN_CC = (9, 0)  # stbl/Makefile:3-4: the kernels need sm_90 or later
 TURBO_BASE_GIB, HOST_PER_POS, CTX = 4.0, 4096, 32768  # core/engine_types.h:44; cli.py: --ctx's default
+MIN_APPLE = 7  # metal/metal_runtime.mm: the M1's GPU family (docs/metal.md, Phase 0 item 6)
 
 
 def atoi(s):
@@ -102,11 +103,12 @@ class Host:
             return None
 
     def lib_error(self, lib):
+        """What is wrong with the engine library, or None."""
         try:
-            ctypes.CDLL(lib)
-            return None
+            why = backends.start(lib)
         except OSError as e:
-            return str(e)
+            return f"does not load ({e})"
+        return why and f"does not start ({why})"
 
     def o_direct(self, path):
         """0 when path opens with O_DIRECT (closed at once), else its errno."""
@@ -165,6 +167,29 @@ class Host:
             return r.stdout.strip() or None if r.returncode == 0 else None
         except (OSError, subprocess.TimeoutExpired):
             return None
+
+    def metal_gpu(self):
+        """(name, its newest Apple GPU family, Metal's working set, its largest buffer; in bytes) of the GPU, or a reason string. Through the
+        Objective-C runtime, for the engine library may not be built yet."""
+        ptr = ctypes.c_void_p
+        try:
+            mtl, objc = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal"), ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+            mtl.MTLCreateSystemDefaultDevice.restype = ptr
+            objc.sel_registerName.restype, objc.sel_registerName.argtypes = ptr, [ctypes.c_char_p]
+        except (OSError, AttributeError) as e:
+            return f"Metal: {e}"
+
+        def send(obj, name, result, *args):
+            call = ctypes.CFUNCTYPE(result, ptr, ptr, *map(type, args))(("objc_msgSend", objc))
+            return call(obj, objc.sel_registerName(name), *args)
+
+        gpu = mtl.MTLCreateSystemDefaultDevice()
+        if not gpu:
+            return "Metal finds no GPU"
+        name = send(send(gpu, b"name", ptr), b"UTF8String", ctypes.c_char_p).decode()
+        # (MTLGPUFamilyApple1 is 1001, and each later family one more)
+        family = max((n for n in range(1, 40) if send(gpu, b"supportsFamily:", ctypes.c_bool, ctypes.c_long(1000 + n))), default=0)
+        return name, family, send(gpu, b"recommendedMaxWorkingSetSize", ctypes.c_uint64), send(gpu, b"maxBufferLength", ctypes.c_ulong)
 
     def metal_memsize(self):
         """Total RAM in bytes from sysctl hw.memsize, or None."""
@@ -332,7 +357,7 @@ class Doctor:
         self.add("ok", "GPU", now + (f"; CUDA toolkit {tk} in {home}" if tk else ""))
 
     def metal(self):
-        """macOS (Metal backend) machine checks: the macOS version and chip, the available RAM, the page size, and the
+        """macOS (Metal backend) machine checks: the macOS version and chip, the GPU, the available RAM, the page size, and the
         Metal toolchain. Called from backends._metal_doctor, which is the Metal row's doctor (Phase 1 step 1.2)."""
         version = self.h.macos()
         now = f"macOS {version}, {self.h.chip() or self.h.system()[2]}"
@@ -341,6 +366,20 @@ class Doctor:
                      "docs/metal.md, Phase 0 item 6: Metal's residency sets came with macOS 15")
         else:
             self.add("ok", "macOS", now)
+
+        gpu = self.h.metal_gpu()
+        if isinstance(gpu, str):
+            self.add("FAIL", "GPU", gpu, None, "stbl/metal/metal_runtime.mm: MTLCreateSystemDefaultDevice")
+        else:
+            name, family, most, buffer = gpu
+            now = f"{name}, Apple GPU family {family}"
+            if family < MIN_APPLE:
+                self.add("FAIL", "GPU", now + f": the kernels need family {MIN_APPLE} (M1) or later",
+                         "a Mac with Apple silicon, not a virtual machine on it",
+                         "docs/metal.md, Phase 0 item 6: sums and matrix products within a SIMD-group")
+            else:
+                self.add("ok", "GPU", now + f". Metal lets a program use {gib(most)}: the weights, the buffers and the expert cache together. "
+                         f"The cache is one buffer, of {gib(buffer)} at most")
 
         total = self.h.metal_memsize()
         avail = self.h.metal_avail_bytes()
@@ -383,7 +422,7 @@ class Doctor:
 
     def engine(self, model=None):
         """The picked backend's GPU line and machine checks (its row's doctor; none picked: those of the backends whose device
-        is here, else of the first), then which engine library run and serve use (backends.pick) and whether it loads."""
+        is here, else of the first), then which engine library run and serve use (backends.pick) and whether it loads and starts."""
         p = backends.pick(model=model, env=self.h.env, where=self.h.where, system=self.h.system()[0], probe=self.h.probe, look=True)
         for b in [p.row] if p.row else [b for b in p.rows if p.hw(b)[0]] or p.rows[:1]:
             b["doctor"](self)
@@ -393,7 +432,9 @@ class Doctor:
         lib, build = p.lib, p.row["build"].format(stbl=p.where)
         e = self.h.lib_error(lib)
         if e:
-            return self.add("FAIL", "engine library", f"{lib} does not load ({e})", f"{build} (on this machine)", "stbl/backends.py: check")
+            gpu = any(r["check"] == "GPU" and r["status"] == "FAIL" for r in self.rows)  # (then another build would not start either)
+            return self.add("FAIL", "engine library", f"{lib} {e}", None if gpu and "does not start" in e else f"{build} (on this machine)",
+                            "stbl/backends.py: check")
         self.add("ok", "engine library", lib)
 
     def memory(self):

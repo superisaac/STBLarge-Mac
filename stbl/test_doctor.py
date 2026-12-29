@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -63,12 +64,14 @@ class Fake(doctor.Host):
         mac_avail   = 10 * 2**30
         xcrun_metal = "Apple metal version 32000.360.0 (metalfe-32000.360.0)"
         macos, chip = "15.0", "Apple M2 Max"
+        mac_gpu = ("Apple M2 Max", 8, 26800603136, 20100448256)  # (name, family, working set, largest buffer)
         self.a = {"sys": ("Linux", "6.17.0-test", "aarch64"), "page": 4096, "memlock": (-1, -1), "uring": 0,
                   "smi": [("NVIDIA GB10", "12.1", "580.178.04")], "cudav": 13000, "lib_error": None, "odirect": 0,
                   "py": (3, 12, 3), "pkgs": {"tokenizers": "0.22.2", "numpy": "2.5.3", "huggingface_hub": "0.36.2", "torch": "2.15.0",
                                              "transformers": "4.57.6", "sympy": "1.14.0", "safetensors": "0.8.0", "pillow": "12.3.0"},
                   "host": "spark-test", "user": "someone",
                   "mac_memsize": mac_memsize, "mac_avail": mac_avail, "xcrun_metal": xcrun_metal, "f_nocache": 0, "macos": macos, "chip": chip,
+                  "mac_gpu": mac_gpu,
                   **kw}
 
     def system(self): return self.a["sys"]
@@ -90,6 +93,7 @@ class Fake(doctor.Host):
     def group(self, gid): return "iouring"
     def macos(self): return self.a["macos"]
     def chip(self): return self.a["chip"]
+    def metal_gpu(self): return self.a["mac_gpu"]
     def metal_memsize(self): return self.a["mac_memsize"]
     def metal_avail_bytes(self): return self.a["mac_avail"]
     def xcrun_metal_ver(self): return self.a["xcrun_metal"]
@@ -233,7 +237,7 @@ check("STBL_BACKEND=cuda: picked, said", c == 0 and r["engine"]["now"].endswith(
 c, r, _ = rows(Fake("vkenv", env={"STBL_BACKEND": "vulkan"}))
 check("STBL_BACKEND of no backend here: FAIL, not another", c == 2 and r["engine"]["status"] == "FAIL" and "no such backend" in r["engine"]["now"]
       and "engine library" not in r, r["engine"])
-c, r, _ = rows(Fake("badlib", lib_error="libcudart.so.13: cannot open shared object file"))
+c, r, _ = rows(Fake("badlib", lib_error="does not load (libcudart.so.13: cannot open shared object file)"))
 check("library does not load: FAIL with the loader's words", c == 2 and "libcudart" in r["engine library"]["now"], r["engine library"])
 
 c, r, _ = rows(Fake("mem3", files={"proc/meminfo": MEMINFO.format(t=121 * 2**20, a=3 * 2**20)}))
@@ -295,6 +299,22 @@ def mac(name, kernels=False, **kw):
     return rows(h)[:2]
 
 
+c, r = mac("macgpu", kernels=True)
+check("macOS: the GPU, its family, Metal's working set and its largest buffer", c == 0 and r["GPU"]["status"] == "ok"
+      and all(x in r["GPU"]["now"] for x in ("Apple M2 Max", "family 8", "use 25.0 GiB", "one buffer, of 18.7 GiB")), r["GPU"])
+c, r = mac("macm1", mac_gpu=("Apple M1", 7, 5726623061, 4294967296))
+check("the M1's family is enough", c == 0 and r["GPU"]["status"] == "ok", r["GPU"])
+with open(os.path.join(HERE, "metal", "metal_runtime.mm")) as f:
+    low = re.findall(r"supportsFamily:MTLGPUFamilyApple(\d+)\]", f.read())
+check("and the lowest one that the library starts with", low == [str(doctor.MIN_APPLE)], low)
+c, r = mac("macvm", mac_gpu=("Apple Paravirtual device", 5, 4 * GIB, 2 * GIB), lib_error="does not start (not a GPU of Apple's family 7)")
+check("a virtual machine's GPU of family 5: FAIL, and no build of the library helps", c == 2 and r["GPU"]["status"] == "FAIL"
+      and "need family 7 (M1)" in r["GPU"]["now"] and r["engine library"]["status"] == "FAIL" and "fix" not in r["engine library"], r)
+c, r = mac("macnogpu", mac_gpu="Metal finds no GPU")
+check("no GPU: FAIL", c == 2 and r["GPU"]["status"] == "FAIL" and r["GPU"]["now"] == "Metal finds no GPU", r["GPU"])
+c, r = mac("macnokern", lib_error="does not start (the kernels did not load)")
+check("the library without its kernels: FAIL, to build it", c == 2 and r["GPU"]["status"] == "ok" and r["engine library"]["status"] == "FAIL"
+      and "does not start" in r["engine library"]["now"] and "libstbl-metal.dylib" in r["engine library"]["fix"], r["engine library"])
 c, r = mac("macold", macos="14.7.1")
 check("macOS 14: FAIL, the lowest is 15", c == 2 and r["macOS"]["status"] == "FAIL" and "needs macOS 15" in r["macOS"]["now"], r["macOS"])
 only_clt = 'xcrun metal exited 72: xcrun: error: unable to find utility "metal", not a developer tool or in PATH'
@@ -307,6 +327,10 @@ c, r = mac("maccomp", xcrun_metal="xcrun metal exited 1: error: error: cannot ex
            "-downloadComponent MetalToolchain")
 check("Xcode without its Metal toolchain: the command that downloads it", c == 2
       and r["Metal toolchain"]["fix"] == "xcodebuild -downloadComponent MetalToolchain", r["Metal toolchain"])
+if sys.platform == "darwin":
+    g = doctor.Host().metal_gpu()
+    check("this Mac's own GPU: its name, its family and two sizes, or why there is none", isinstance(g, str) and g
+          or bool(g[0]) and 0 < g[1] < 39 and 0 < g[2] <= doctor.Host().metal_memsize() and g[3] > 0, g)
 c, text = run(doctor.Host())
 _sysname = os.uname().sysname
 _known = _sysname in ("Linux", "Darwin")  # backends.BACKENDS covers both now
