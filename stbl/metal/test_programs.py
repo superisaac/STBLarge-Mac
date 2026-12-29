@@ -26,7 +26,8 @@ def main():
         sys.exit(f"test_programs: the build failed\n{r.stdout[-2000:]}{r.stderr[-6000:]}")
     failed = []
     for n in names:
-        with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
+        # (a name that Spotlight skips: it reads new files into the page cache, where the reader's test looks)
+        with tempfile.TemporaryDirectory(prefix="stbl-test-", suffix=".noindex") as d:
             if n == "weights":
                 import small_model  # (needs numpy)
 

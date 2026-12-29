@@ -183,8 +183,9 @@ void test_requests(const std::vector<File> &files) {
     }
 }
 
-// Another program may read the files meanwhile: a virus scanner reads the first and the last MiB of new ones. So pages are looked for up to
-// five times. The reader's own would be there each time.
+// Other programs may read the files meanwhile: Spotlight reads the first and the last MiB of new ones where it makes its index (so not in
+// the directory that test_programs.py gives), and something reads the first page of a few. So pages are looked for up to five times. The
+// reader's own would be there each time.
 void test_page_cache(const std::vector<File> &files) {
     std::mt19937_64 rng(2);
     size_t before = 0, after = 0;
