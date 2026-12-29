@@ -8,7 +8,7 @@ STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Met
 | 阶段 | 内容 | 规模 | 状态 |
 |---|---|---|---|
 | 0 | 用测量把待决的问题定下来 | M | 0.1 和 0.10 已有答案，只差要用内存更大的 Mac 才能测的部分；0.6 已有答案，只差在更旧的 macOS 上测试；0.2、0.3、0.5、0.7 和 0.8 已有答案；0.9b 的协议已写好，但 issue 还没有发；其他预研还没做 |
-| 1 | 不带 GPU 的 Mac 主机端：构建、`doctor`、读盘模块、内存估算 | M | 步骤 1.1 到 1.7 已完成。退出标准 E1 还差 `scripts/cmp_build.sh`，它要有 CUDA 工具链 |
+| 1 | 不带 GPU 的 Mac 主机端：构建、`doctor`、读盘模块、内存估算 | M | 步骤 1.1 到 1.7 已完成。退出标准 E1 还差 `scripts/cmp_build.sh`，它要有 CUDA 工具链；CUDA 构建的输入与 `main` 上相同，这一点已经查过 |
 | 2 | Metal 上的 CUDA runtime（shim） | M | 已完成 |
 | 3 | NemoChonk 的解码与预填，结果正确 | L | 步骤 3.1a 到 3.1g、3.3、3.4、E3a 和 3.2 的 CPU 一侧已完成；其他步骤还没做 |
 | 4 | Mac 上的 `run` 与 `serve` | M | 步骤 4.1 到 4.3 已完成；步骤 4.4 还没做 |
@@ -48,7 +48,7 @@ S、M、L 只用来在各阶段之间比较大小，不是日期。各阶段的�
 | Same weights（权重不变） | Mac 读发布版的精确比特，在着色器里解码 MXFP4、MXFP8 和 E8M0。第一版移植不为 Metal 重新量化或重新打包。 |
 | Existing kernels stay as they are（已有核函数保持原样） | 不编辑任何 `.cu` 核函数文件。Metal 核函数是它们旁边的新文件。主机端文件里带的设备代码，在 macOS 上用条件编译去掉（阶段 1 第 6 项）。 |
 | Same output（输出不变） | Mac 没法在同一硬件上和 `main` 比。CONTRIBUTING 规定这时附上什么：只附本分支的原始数据。本计划自己加了两项检查：Metal 能不能给出与 CUDA 相同的比特（阶段 0 第 4 项），以及与技术报告第 5.6 节所述的官方实现做对比（第 7 节）。 |
-| Not slower, same measurement（不更慢，测法不变） | CUDA 构建必须不变：维护者会把构建出的库与 `main` 的逐函数对比，`scripts/cmp_build.sh` 就是干这个的脚本。macOS 上的速度检查有不用 root 的冷启动，也有了协议，还要等它的 issue（阶段 0 第 9 项）。 |
+| Not slower, same measurement（不更慢，测法不变） | CUDA 构建必须不变：维护者会把构建出的库与 `main` 的逐函数对比，`scripts/cmp_build.sh` 就是干这个的脚本。`stbl/metal/test_cuda_build.py` 在 Mac 上检查这个构建的输入没有变。macOS 上的速度检查有不用 root 的冷启动，也有了协议，还要等它的 issue（阶段 0 第 9 项）。 |
 | No machine-specific numbers, nothing needs root（不写死与机器相关的数，不需要 root） | 缓存大小来自引擎载入时的测量。调过的常数要写明是在哪台 Mac 上调的。不改 `iogpu.wired_limit_mb`（设置 sysctl 要 root）。 |
 | Model-specific code stays with its model（模型专有代码跟着模型走） | M1 的 Metal 核函数放在 `stbl/models/mistral_large5/`，共享的放在 `stbl/metal/`。 |
 | No renames（不改名） | C 入口、选项、环境变量和日志行的名字都不变。macOS 的库是单独一个文件 `libstbl-metal.dylib`，由 `stbl/backends.py` 的后端表给出。 |
@@ -363,7 +363,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 7 项都已完成。每一项是什么，怎么检查过：
 
-1. **构建。** 在 Mac 上 `make -C stbl` 构建出 `libstbl-metal.dylib` 和 `libstbl.metallib`，目标文件在 `stbl/build/metal`。主机端是 CUDA 库里每个不含设备代码的单元，按 C++ 对着 `metal/shim` 编译。没有 Metal 版本的入口（步骤 5.5 之后 126 个）是一个抛出带自己名字的错误的函数（`metal/gen_stubs.sh`），其他任何未定义的符号都会让链接失败。`metal/test_library.py` 检查：库加载时每个符号都有着落，`stbl.h` 的 69 个函数都有定义，遇到不支持的模型会拒绝，报错里写明支持哪些。`make` 在 Linux 上执行的命令与移植前的相同（按 Linux 系统做 `make -n`，逐字比较）。
+1. **构建。** 在 Mac 上 `make -C stbl` 构建出 `libstbl-metal.dylib` 和 `libstbl.metallib`，目标文件在 `stbl/build/metal`。主机端是 CUDA 库里每个不含设备代码的单元，按 C++ 对着 `metal/shim` 编译。没有 Metal 版本的入口（步骤 5.5 之后 126 个）是一个抛出带自己名字的错误的函数（`metal/gen_stubs.sh`），其他任何未定义的符号都会让链接失败。`metal/test_library.py` 检查：库加载时每个符号都有着落，`stbl.h` 的 69 个函数都有定义，遇到不支持的模型会拒绝，报错里写明支持哪些。CUDA 构建的输入与移植前相同：`metal/test_cuda_build.py` 把 `make` 在 Linux 上执行的命令（按 Linux 系统做 `make -n`），以及这些命令读取的 388 个文件的内容，与 `main` 的对比。其中 370 个没有改动，16 个去掉 `__APPLE__` 块后相同，另外两个只差一处注释或一个空行。这些块会推移行号，但没有一个文件用到行号。这个测试不需要 CUDA 工具链。
 2. **`doctor`。** 在 Mac 上它检查 macOS 版本与芯片、GPU（它的 family、Metal 的工作集和最大的 buffer）、内存、页大小、Metal 工具链、库能否带着自己的核函数启动 GPU、Python 包、读速度；给了模型时，还检查它的文件，以及其中一个能否用 `F_NOCACHE` 打开。状态沿用 `docs/doctor.md` 的，该文档有 macOS 小节。`run` 和 `serve` 在下载模型之前也先让库启动一次，因为缺核函数文件、或者 GPU 运行不了它们时，库照样能加载（`metal/test_canary.py`）。
 3. 第 5.3 节的**读盘模块**。`metal/test_reader.cpp` 把 1 字节到 2 MiB 的随机块逐字节与文件对比：请求、预取和后台读一起进行，提升、取消和放弃的任务，读到文件末尾的短读，错误，以及完成数超过环容量的情形。它还检查这些读不进页缓存。在第 3.4 节的 48 GiB 文件上，引擎的读盘模块在 4 到 32 个读在途时是 6.12 到 6.15 GiB/s（`test_reader speed FILE`），与直接用 `pread` 的速度相当。
 4. 第 5.4 节的**内存估算**，由 `metal/test_memory.cpp` 检查：计数器对照 `vm_stat`，以及每一条限制。步骤 3.4 的小模型用它在几种限制下载入过；限制不留余地时，载入会被拒绝。
@@ -373,7 +373,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 写成程序的测试（`metal/test_*.cpp`）由 `python3 stbl/metal/test_programs.py` 构建并运行。
 
-*退出标准：* Mac 上的 `stblarge doctor` 给出结论。`stblarge list` 能用。CONTRIBUTING 里仅 CPU 的测试全部通过（21 个，macOS 26.6.2，Python 3.14.6）。读盘模块的测试通过。还没做的：用 `scripts/cmp_build.sh` 把 Linux 构建与 `main` 的构建对比。
+*退出标准：* Mac 上的 `stblarge doctor` 给出结论。`stblarge list` 能用。CONTRIBUTING 里仅 CPU 的测试全部通过（21 个，macOS 26.6.2，Python 3.14.6）。读盘模块的测试通过。还没做的：用 `scripts/cmp_build.sh` 把 Linux 构建与 `main` 的构建对比。它的输入相同（第 1 项），所以预计没有差别。
 
 ### 阶段 2：Metal 上的 CUDA runtime（M）
 
@@ -702,7 +702,7 @@ flowchart LR
 | Mac 构建与它自己比 | 同样的位置，预填、验证和解码给出相同的比特，不管批怎么分；保存再载入的状态也一样；`run` 和 `serve` 的回答就是这些比特给出的 token，对图片也是（`metal/test_model.py`）。 | Mac |
 | Mac 与官方实现比 | `scripts/compare.py`，用阶段 0 第 9 项的参考文件：第一个不同的 token，以及每一步 logits 的最大差和 KL 散度。结果拿官方实现自己与自己的差异来衡量（技术报告第 5.6 节）。分支的原始 `SAMPLE.ids.json` 和 `SAMPLE.json` 作为附件，这是 CONTRIBUTING 对 `main` 在该硬件上跑不了的情形所要求的。prompt 用 `scripts/prompts_train.json`，不用那 13 个样本。 | Mac，参考数据要用 DGX Spark |
 | Mac 与 `main` 比 | 如果阶段 0 第 4 项以比特一致告终：同样的 prompt 在 DGX Spark 和 Mac 上各跑一遍，logits 逐位比较。 | Mac 和 DGX Spark |
-| CUDA 构建 | `scripts/cmp_build.sh`：改动前后，主机端代码逐条指令对比，每个核函数的 SASS 也逐个对比。 | 有 CUDA 工具链的地方；这个脚本不需要 GPU |
+| CUDA 构建 | `metal/test_cuda_build.py`：make 在 Linux 上执行的命令，以及它们读取的文件，与 `main` 的对比。`scripts/cmp_build.sh`：改动前后，主机端代码逐条指令对比，每个核函数的 SASS 也逐个对比。 | 前者 Mac；后者要有 CUDA 工具链，不需要 GPU |
 | Python 一侧 | CONTRIBUTING 里仅 CPU 的测试。 | Mac |
 | 速度 | README 里的速度检查，用 macOS 协议。 | Mac |
 | 用户的路径 | 一份全新的克隆，按 README 的步骤，一次 `stblarge run`。 | Mac |
