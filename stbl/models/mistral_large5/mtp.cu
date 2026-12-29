@@ -51,6 +51,10 @@ class Ml5Mtp final : public Drafter {
     float *shared = nullptr, *rsum = nullptr, *routed = nullptr, *out = nullptr, *prev = nullptr, *hprev = nullptr, *zero = nullptr;
     uint16_t *row_d = nullptr;
     uint8_t *row_h = nullptr;
+#ifdef __APPLE__
+    int *id_h = nullptr;  // (behind route_ev[1]) the drafted token of the context, when it is not prev_tok yet
+    bool id_due = false;
+#endif
     uint64_t hits = 0, misses = 0;
     // STBL_ML5_MTP_TRACE (diagnostic): every layer call's rows, as trace_rows writes them; rtok: the rows' tokens, prev_tok: the
     // draft context's
@@ -73,7 +77,11 @@ class Ml5Mtp final : public Drafter {
     // token's embedding into row j of emb (the token kept for the trace)
     void embed_row(stbl_model *m, int token, int j) {
         rtok[j] = token;
+#ifdef __APPLE__
+        embed_host(m, token, emb + (size_t)j * m->c.dim, j);
+#else
         embed_host(m, token, emb + (size_t)j * m->c.dim);
+#endif
     }
     // the carry's position: in the carry's last word too (its state entry)
     void carry_at(stbl_model *m, int p) {
@@ -81,6 +89,17 @@ class Ml5Mtp final : public Drafter {
         const int32_t w = p;
         CK(cudaMemcpyAsync(carry + m->c.dim, &w, 4, cudaMemcpyHostToDevice, m->st));  // pageable: staged before the call returns
     }
+#ifdef __APPLE__
+    // The kernel reads the pinned row itself, and row_h has kMaxPos rows: of a call's rows only the first (r 0) waits for the stream.
+    void embed_host(stbl_model *m, int token, float *dst, int r = 0) {
+        const int D = m->c.dim;
+        if (m->emb.fd[0] < 0) return stbl_embed(dst, m->embed, token, D, 1, m->st);
+        if (r == 0) CK(cudaStreamSynchronize(m->st));
+        uint8_t *h = row_h + (size_t)r * D * 2;
+        if (!row_read(m->emb, (uint64_t)token, h)) throw std::runtime_error("embedding row read failed");
+        stbl_embed(dst, h, 0, D, 1, m->st);
+    }
+#else
     void embed_host(stbl_model *m, int token, float *dst) {
         const int D = m->c.dim;
         if (m->emb.fd[0] < 0) return stbl_embed(dst, m->embed, token, D, 1, m->st);
@@ -89,6 +108,7 @@ class Ml5Mtp final : public Drafter {
         CK(cudaMemcpyAsync(row_d, row_h, (size_t)D * 2, cudaMemcpyHostToDevice, m->st));
         stbl_embed(dst, row_d, 0, D, 1, m->st);
     }
+#endif
 
     void on_final_hidden(stbl_model *m, int n) override {
         CK(cudaMemcpyAsync(hfin, m->xn, (size_t)n * m->c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
@@ -123,6 +143,16 @@ class Ml5Mtp final : public Drafter {
         if (carry_pos < 0 || carry_pos != m->pos - 1) throw std::runtime_error("mtp: no final hidden state of the newest position");
     }
     void features(stbl_model *m, int n) override { CK(cudaStreamSynchronize(m->st)); }
+#ifdef __APPLE__
+    // The context's embedding is made in head_input, in one command buffer with the layer that reads it. Made here it would have one of its
+    // own, for which the core waits: a round trip more for each draft, also after the last one, whose embedding nothing reads.
+    void ctx_token(stbl_model *m, int token) override { prev_tok = token, id_due = false; }
+    void ctx_draft(stbl_model *m, const int *dev_id) override {
+        CK(cudaMemcpyAsync(id_h, dev_id, sizeof *id_h, cudaMemcpyDeviceToHost, m->st));
+        CK(cudaEventRecord(m->route_ev[1], m->st));
+        id_due = true;
+    }
+#else
     void ctx_token(stbl_model *m, int token) override { prev_tok = token, embed_host(m, token, prev); }
     void ctx_draft(stbl_model *m, const int *dev_id) override {
         if (m->emb.fd[0] < 0 && !trace) return stbl_embed_dev(prev, m->embed, dev_id, m->c.dim, m->st);
@@ -132,6 +162,7 @@ class Ml5Mtp final : public Drafter {
         prev_tok = id;
         embed_host(m, id, prev);
     }
+#endif
     const float *bias(stbl_model *m) override { return zero; }
     float confidence(int k, const float *ctx) const override { return 0.f; }
     void head_input(stbl_model *m, int k) override;
@@ -160,10 +191,23 @@ void Ml5Mtp::layer(stbl_model *m, int n, int p0, int kind) {
     stbl_ml5_rmsn(cat + D, 2 * D, hin, D, norm_h, eps, D, n, rin, m->st);
     stbl_ml5_qdq(catq, cat, n * 2 * D, m->st);
     ml5_gemv(m, w, x, lin, catq, D, 2 * D, n, lin_e);
+#ifdef __APPLE__
+    // The router and the latent input first, as in the trunk (Ml5Recipe::front): the GPU has the attention and the shared expert to compute
+    // while the host routes. route_h and route_ev are the trunk's, which between two forwards nobody uses.
+    const int E = m->xg[group].experts;
+    stbl_ml5_rmsn(xsc, D, x, D, B.sn, eps, D, n, rin, m->st);
+    router_gemv(moe, m->router, xsc, E, D, n, m->st);
+    route_scores_to(m->c.router, m->route_h, m->router, n * E, m->st);
+    CK(cudaEventRecord(m->route_ev[0], m->st));
+    ml5_gemv(m, w, w.lat, B.down, xsc, c.xw, D, n);
+    stbl_ml5_qdq(m->moe_xq, w.lat, n * c.xw, m->st);
+#endif
     stbl_ml5_rmsn(w.xa, D, x, D, B.an, eps, D, n, rin, m->st);
     ml5_attn(m, w, B, n);                                                     // -> w.u
     stbl_ml5_add_rmsn(w.xf, res, w.u, x, nullptr, B.fn, eps, D, n, rin, m->st);  // r = bf16(a + x), x_f
+#ifndef __APPLE__
     stbl_ml5_rmsn(xsc, D, x, D, B.sn, eps, D, n, rin, m->st);
+#endif
     ml5_mlp(m, w, B, w.xf, shared, n);
     routed_moe(m, n);
     stbl_ml5_add_rmsn(out, nullptr, routed, shared, res, norm_out, eps, D, n, rin, m->st);
@@ -193,11 +237,16 @@ void Ml5Mtp::routed_moe(stbl_model *m, int n) {
     const Cfg &c = m->c;
     const Ml5Cfg &k = ml5_of(m)->c;
     const int E = m->xg[group].experts, K = c.topk, XW = k.xw, I = c.inter, D = k.D;
+#ifdef __APPLE__  // (layer launched them)
+    CK(cudaEventSynchronize(m->route_ev[0]));  // the kernels that still run, the attention and the shared expert, read no slot
+    const std::vector<float> sc(m->route_h, m->route_h + (size_t)n * E);
+#else
     router_gemv(moe, m->router, xsc, E, D, n, m->st);
     route_scores(c.router, m->router, n * E, m->st);
     ml5_gemv(m, w, w.lat, B.down, xsc, XW, D, n);
     stbl_ml5_qdq(m->moe_xq, w.lat, n * XW, m->st);
     const std::vector<float> sc = to_host(m, m->router, n * E);  // syncs: no queued kernel still reads a slot a miss evicts
+#endif
     std::vector<std::vector<int>> order(n);
     std::vector<float> wk((size_t)n * K);
     for (int j = 0; j < n; j++) {
@@ -272,6 +321,13 @@ void Ml5Mtp::flush(stbl_model *m) {
     const int keep = std::min(pend_n, m->batch_n);
     pend_n = 0;
     if (keep <= 0) return;
+#ifdef __APPLE__  // the rows' caches alone, as pf_end: the attention, the routing and the experts of these rows feed nothing that is kept
+    auto layer = [this](stbl_model *m, int n, int p0) {
+        if (trace || !pf_wide) return this->layer(m, n, p0);
+        ml5_words(m, w.dv, p0, 0);
+        cache_rows(m, w, emb, hin, cat, catq, n);
+    };
+#endif
     int rows = 0, p0 = -1;
     if (carry_pos >= 0 && carry_pos == pend_p0 - 1 && !carry_done) {
         pend_row(m, 0, 0);
@@ -397,7 +453,15 @@ void Ml5Mtp::pf_end_rows(stbl_model *m, PfState &p, int n) {
 // the next position from the previous step's output and the previous draft (a scratch row).
 void Ml5Mtp::head_input(stbl_model *m, int k) {
     const size_t D = m->c.dim;
+#ifdef __APPLE__
+    if (id_due) {
+        CK(cudaEventSynchronize(m->route_ev[1]));
+        prev_tok = *id_h, id_due = false;
+    }
+    embed_host(m, prev_tok, emb, k);
+#else
     CK(cudaMemcpyAsync(emb, prev, D * 4, cudaMemcpyDeviceToDevice, m->st));
+#endif
     CK(cudaMemcpyAsync(hin, k ? hprev : carry, D * 4, cudaMemcpyDeviceToDevice, m->st));
     rtok[0] = prev_tok;
     layer(m, 1, carry_pos + k, 1 + k);
@@ -474,7 +538,12 @@ std::unique_ptr<Drafter> Ml5Recipe::drafter(stbl_model *m, const CkptMeta &g, ui
     d->prev = dalloc(D), d->hprev = dalloc(D);
     d->zero = ml5_zeros<float>(c.vocab);
     d->row_d = (uint16_t *)dalloc(D / 2);
+#ifdef __APPLE__
+    CK(cudaMallocHost(&d->row_h, NP * D * 2));
+    CK(cudaMallocHost(&d->id_h, sizeof *d->id_h));
+#else
     CK(cudaMallocHost(&d->row_h, (size_t)D * 2));
+#endif
     d->cal.ext = d->block();  // no longer block (STBL_DRAFT_EXT)
     // The MTP head has no confidence output (confidence() is 0): the rule's acceptance curve is on the output head's margin only,
     // fitted (logistic, maximum likelihood) on scripts/prompts_train.json's 91 prompts, 192 tokens each with every round verifying

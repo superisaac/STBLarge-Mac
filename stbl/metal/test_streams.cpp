@@ -380,7 +380,9 @@ void test_two_streams() {
         CK(cudaEventDestroy(g));
     }
     say("and after the work of its own stream before it", late == 20, std::to_string(late) + " of 20");
-    CK(cudaStreamDestroy(s)), CK(cudaStreamDestroy(t)), CK(cudaEventDestroy(e)), CK(cudaEventDestroy(f));
+    spin(s, 1), CK(cudaEventRecord(e, s)), CK(cudaStreamDestroy(s));
+    say("an event outlives its stream", cudaEventSynchronize(e) == cudaSuccess && cudaEventQuery(e) == cudaSuccess);
+    CK(cudaStreamDestroy(t)), CK(cudaEventDestroy(e)), CK(cudaEventDestroy(f));
     CK(cudaFree(x[0])), CK(cudaFree(x[1]));
 }
 
@@ -403,6 +405,19 @@ void test_host_waits() {
     }
     say("a launch that waits for a record begins when the host waits", held == rounds && begun == rounds, std::to_string(held) + " waited, " + std::to_string(begun) + " began");
     cudaEvent_t e = new_event();
+    begun = 0;
+    for (int k = 0; k < rounds; k++) {  // (one event for two streams by turns; it is over before the wait in every third round)
+        const uint32_t before = *seen;
+        cudaStream_t t = k % 2 ? other : s;
+        spin(t, 0.3), CK(cudaEventRecord(e, t));
+        mix(t, x, x, 1, 1, 1);
+        if (k % 3 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        CK(cudaEventSynchronize(e));
+        for (const double t0 = now(); *seen == before && now() - t0 < 0.1;) {}
+        begun += *seen == before + 1;
+        CK(cudaStreamSynchronize(t));
+    }
+    say("so does one behind a record when the host waits for the event", begun == rounds, std::to_string(begun) + " of " + std::to_string(rounds));
     spin(other, 3), CK(cudaEventRecord(e, other)), CK(cudaStreamWaitEvent(s, e));
     const uint32_t before = *seen;
     mix(s, x, x, 1, 1, 1);
@@ -410,15 +425,19 @@ void test_host_waits() {
     for (const double t = now(); *seen == before && now() - t < 1;) mtl_host_waits(s), early = early || (*seen != before && cudaEventQuery(e) != cudaSuccess);
     say("but not before what its stream waits for", *seen == before + 1 && !early);
     {
+        CK(cudaEventRecord(e, s));  // (over at once; each wait for it commits what the stream has got since)
         std::atomic<bool> done{false};
-        std::thread host([&] {
+        std::thread drive([&] {
             while (!done) mtl_host_waits(s);
         });
-        const uint32_t from = *seen, launches = 5000;
+        std::thread event([&] {
+            while (!done) CK(cudaEventSynchronize(e));
+        });
+        const uint32_t from = *seen, launches = 20000;
         for (uint32_t k = 0; k < launches; k++) mix(s, x, x, 1, 1, 1);
         CK(cudaStreamSynchronize(s));
-        done = true, host.join();
-        say("another thread may wait while launches are made", *seen == from + launches, std::to_string(*seen - from) + " of " + std::to_string(launches));
+        done = true, drive.join(), event.join();
+        say("other threads may wait, for the drive and for an event, while launches are made", *seen == from + launches, std::to_string(*seen - from) + " of " + std::to_string(launches));
     }
 
     // how long a small launch takes after others, after 5 ms in which the GPU had nothing to do, and after 5 ms with the calls

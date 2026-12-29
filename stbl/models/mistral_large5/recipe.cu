@@ -42,6 +42,9 @@ class Ml5Recipe final : public Recipe {
     void close(stbl_model *m) override { stbl_ml5_img_forget(m); }  // the model's images (vision_tower.cpp), its forwards over
     int expert_width(const stbl_model *m) const override;
     const float *expert_input(stbl_model *m, int il, const float *x, int n) override;
+#ifdef __APPLE__
+    bool expert_input_ready(const stbl_model *m, int il) const override { return true; }  // (shared_ffn)
+#endif
     void expert_combine(stbl_model *m, int il, const float *routed, const float *shared, float *out, int n) override;
     RouterSpec router(const CkptMeta &g) const override;
     void begin(stbl_model *m, const int *tokens, int n) override;
@@ -245,6 +248,9 @@ void ml5_mixer_half(stbl_model *m, Ml5Work &w, const Ml5Block &B, int n) {
     Ml5State &s = *ml5_of(m);
     const int D = s.c.D;
     stbl_ml5_read(w.xa, w.S, B.ar, B.an, s.c.eps, D, n, m->st);
+#ifdef __APPLE__
+    if (w.pf)  // (a forward's x_sc is there already: front)
+#endif
     if (B.ffn == Ml5Ffn::kMoE) stbl_ml5_read(w.xn, w.S, B.sr, B.sn, s.c.eps, D, n, m->st);
     if (B.attn) ml5_attn(m, w, B, n);
     else ml5_gdp(m, w, B, n);
@@ -271,12 +277,26 @@ void Ml5Recipe::front(stbl_model *m, int il, int n, int part) {
     Ml5State &s = *ml5_of(m);
     mark(m, T_ATTN);
     for (int b = s.first[il]; b < s.moe_blk[il]; b++) ml5_block(m, s.w, b, n);
+#ifdef __APPLE__
+    // The routers and the latent input read x_sc, the streams before the mixer. So here they come before it, and the GPU has the mixer and the
+    // shared expert to compute while the host waits for the scores and chooses the experts: nothing waits for the round trip, and
+    // the reads begin sooner. Every value is the same. shared_ffn does the rest of this half.
+    const Ml5Block &B = s.blk[s.moe_blk[il]];
+    stbl_ml5_read(s.w.xn, s.w.S, B.sr, B.sn, s.c.eps, s.c.D, n, m->st);
+#else
     ml5_mixer_half(m, s.w, s.blk[s.moe_blk[il]], n);
+#endif
 }
 
 // The shared expert on x_f (shortcut_moe_pos1: the router and the latent input read x_sc, the shared expert x_f) into moe_out.
 void Ml5Recipe::shared_ffn(stbl_model *m, int il, const float *x, int n) {
     Ml5State &s = *ml5_of(m);
+#ifdef __APPLE__
+    kMl5ExpertOp.in_quant(m->moe_xq, expert_input(m, il, x, n), n * s.c.xw, m->st);
+    mark(m, T_ATTN);
+    ml5_mixer_half(m, s.w, s.blk[s.moe_blk[il]], n);
+    mark(m, T_SHARED);
+#endif
     ml5_mlp(m, s.w, s.blk[s.moe_blk[il]], s.w.xf, m->moe_out, n);
 }
 

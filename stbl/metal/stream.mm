@@ -2,8 +2,8 @@
 //
 // A stream is a command queue with at most one open command buffer, and in it at most one open serial compute encoder, where the
 // launches go in order. The GPU starts on them when the command buffer is committed: at a record, a query or a synchronization of the
-// stream, or when it holds kMaxLaunches. Kernels reach memory by its address, which Metal does not follow, so the encoders of a stream are
-// ordered by a fence.
+// stream, when the host waits for an event of it, or when it holds kMaxLaunches. Kernels reach memory by its address, which Metal does not
+// follow, so the encoders of a stream are ordered by a fence.
 //
 // Every command buffer ends with a signal of its stream's shared event, whose value is the command buffer's number. So a cudaEvent_t is
 // a stream's shared event and a number, and a record ends the command buffer. That is what lets the host go on in time: it sees
@@ -49,7 +49,7 @@ struct Flight {
 
 }  // namespace
 
-struct CUstream_st {
+struct CUstream_st : std::enable_shared_from_this<CUstream_st> {
     std::mutex mu;
     id<MTLCommandQueue> queue;  // this and the next two: at the first work for the GPU
     id<MTLSharedEvent> done;    // the number of the last command buffer that ended
@@ -70,6 +70,7 @@ struct CUstream_st {
 struct CUevent_st {
     std::mutex mu;            // the engine records in one thread and asks in another
     bool recorded = false;
+    std::weak_ptr<CUstream_st> stream;
     id<MTLSharedEvent> done;  // the stream's; nil: the stream was idle at the record
     uint64_t seq = 0;
     id<MTLCommandBuffer> cb;  // the one that ends with it
@@ -504,7 +505,7 @@ cudaError_t cudaEventRecordWithFlags(cudaEvent_t ev, cudaStream_t st, unsigned) 
     }
     if (cudaError_t e = status()) return e;
     std::lock_guard<std::mutex> le(ev->mu);
-    ev->recorded = true;
+    ev->recorded = true, ev->stream = s.weak_from_this();
     if (idle(s)) ev->done = nil, ev->cb = nil, ev->seq = 0, ev->at = now();
     else ev->done = s.done, ev->cb = s.flights.back().cb, ev->seq = s.seq;
     return cudaSuccess;
@@ -514,6 +515,19 @@ cudaError_t cudaEventRecord(cudaEvent_t ev, cudaStream_t st) { return cudaEventR
 cudaError_t cudaEventSynchronize(cudaEvent_t ev) {
     if (!ev) return cudaErrorInvalidResourceHandle;
     const Mark m = mark(*ev);
+    std::shared_ptr<CUstream_st> s;
+    {
+        std::lock_guard<std::mutex> lk(ev->mu);
+        s = ev->stream.lock();
+    }
+    // The launches behind the record begin now, as on CUDA, where they began when they were made. At the next record the GPU would have been
+    // without work since this event.
+    if (s) {
+        std::lock_guard<std::mutex> lk(s->mu);
+        @autoreleasepool {
+            commit(*s);
+        }
+    }
     return m.done ? wait(m.done, m.seq) : status();
 }
 
