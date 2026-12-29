@@ -6,9 +6,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <algorithm>
 #include <chrono>
+#include <random>
 #include <vector>
 
+#include "kernels.h"
 #include "metal/launch.h"
 #include "metal/mem_runtime.h"
 
@@ -197,6 +200,83 @@ void test_refusals() {
     say("after all of these the kernel still runs, and none of them did", get(d, 4) == std::vector<uint32_t>({6, 7, 8, 9}));
 }
 
+// The read of STBL_BW_PROBE (metal/ops/bw_probe.metal). A thread writes `out` when all that it read, xored, is 0x12345678. The values are
+// random but for one of a thread's own, which makes that so for it: `out` says then whether the thread read all its values and no others.
+void test_read() {
+    constexpr MtlKernel k_read{"bw_read"};
+    constexpr uint32_t kWord = 0x12345678;
+    std::mt19937 rng(5);
+    uint32_t *out = dev<uint32_t>({0});
+    auto read = [&](const uint32_t *p, size_t n, unsigned blocks) {
+        const uint32_t zero = 0;
+        CK(cudaMemcpy(out, &zero, 4, cudaMemcpyHostToDevice));
+        launch(k_read, blocks, 256, 0, g_st, (const void *)p, n, out);
+        return get(out, 1)[0];
+    };
+    int tried = 0, wrong = 0;
+    for (const unsigned blocks : {1u, 3u, 512u}) {
+        const size_t step = blocks * 256;
+        for (const size_t n : {(size_t)1, step - 1, step, 3 * step + 77, 10 * step + 1}) {
+            std::vector<uint32_t> x((n + step) * 4);  // (also behind the end)
+            for (uint32_t &v : x) v = rng();
+            uint32_t *p = dev(x);
+            for (const size_t t : {(size_t)0, (size_t)255, step - 1, rng() % step, rng() % std::min(n, step)}) {
+                uint32_t own = 0;
+                for (size_t i = t; i < n; i += step) own ^= x[4 * i] ^ x[4 * i + 1] ^ x[4 * i + 2] ^ x[4 * i + 3];
+                const uint32_t as_it_was = x[4 * t], fits = as_it_was ^ own ^ kWord;  // (a thread without values: one behind the end changes)
+                wrong += read(p, n, blocks) != 0;
+                CK(cudaMemcpy(p + 4 * t, &fits, 4, cudaMemcpyHostToDevice));
+                wrong += read(p, n, blocks) != (t < n ? kWord : 0);
+                CK(cudaMemcpy(p + 4 * t, &as_it_was, 4, cudaMemcpyHostToDevice));
+                tried += 2;
+            }
+            CK(cudaFree(p));
+        }
+    }
+    say("bw_read: a thread reads its own values, all of them and no others", !wrong, std::to_string(wrong) + " of " + std::to_string(tried) + " wrong");
+
+    const size_t kFlush = 96 << 20, kMost = 256 << 20;
+    uint8_t *flush = nullptr, *p = nullptr;
+    CK(cudaMalloc(&flush, kFlush));
+    CK(cudaMalloc(&p, kMost));
+    CK(cudaMemset(flush, 0, kFlush));
+    CK(cudaMemset(p, 0, kMost));
+    auto us = [&](size_t bytes) {  // (the best of three medians: other programs use the GPU too)
+        double best = 1e9;
+        for (int i = 0; i < 3; i++) best = std::min(best, stbl_bw_read_us(p, bytes, flush, kFlush, 0, 5, g_st));
+        return best;
+    };
+    const double none = us(4096), quarter = us(kMost / 4) - none, whole = us(kMost) - none;
+    // the same bytes as a matrix: its product with one column is as fast as the GPU reads it (docs/metal.md, Phase 5 item 2)
+    const int kRows = 32768, kCols = kMost / 2 / kRows;
+    float *x = dev(std::vector<float>(kCols)), *y = dev(std::vector<float>(kRows)), ms = 0;
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
+    double product = 1e9;
+    for (int i = 0; i < 5; i++) {
+        stbl_gemv_bf16_n(y, p, x, kCols, kRows, kCols, 0, 0, 1, g_st);
+        CK(cudaEventRecord(a, g_st));
+        stbl_gemv_bf16_n(y, p, x, kCols, kRows, kCols, 0, 0, 1, g_st);
+        CK(cudaEventRecord(b, g_st));
+        CK(cudaEventSynchronize(b));
+        CK(cudaEventElapsedTime(&ms, a, b));
+        product = std::min(product, ms * 1e3 - none);
+    }
+    char d[160];
+    snprintf(d, sizeof d, "a launch %.1f us, 64 MiB %.0f more, 256 MiB %.0f more: %.0f GB/s", none, quarter, whole, kMost / whole / 1e3);
+    say("stbl_bw_read_us: the time of the read, not of the one before it", none > 0 && none < 100 && whole > 3 * quarter && whole < 5 * quarter, d);
+    snprintf(d, sizeof d, "%.0f GB/s", kMost / product / 1e3);
+    say("  a matrix of 256 MiB is read as fast by its product with a column", whole > 0.75 * product && whole < 1.33 * product, d);
+    CK(cudaEventDestroy(a));
+    CK(cudaEventDestroy(b));
+    CK(cudaFree(x));
+    CK(cudaFree(y));
+    CK(cudaFree(out));
+    CK(cudaFree(flush));
+    CK(cudaFree(p));
+}
+
 void time_launches() {
     uint32_t *d = dev(std::vector<uint32_t>(32));
     double best = 1e9;
@@ -225,6 +305,7 @@ int main(int, char **argv) {
         test_table();
         test_counters();
         test_refusals();
+        test_read();
         time_launches();
     } catch (const std::exception &e) {
         say("no error", false, e.what());

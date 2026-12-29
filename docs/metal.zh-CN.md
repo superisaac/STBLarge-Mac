@@ -351,7 +351,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 7 项都已完成。每一项是什么，怎么检查过：
 
-1. **构建。** 在 Mac 上 `make -C stbl` 构建出 `libstbl-metal.dylib` 和 `libstbl.metallib`，目标文件在 `stbl/build/metal`。主机端是 CUDA 库里每个不含设备代码的单元，按 C++ 对着 `metal/shim` 编译。没有 Metal 版本的入口（步骤 5.3 之后 127 个）是一个抛出带自己名字的错误的函数（`metal/gen_stubs.sh`），其他任何未定义的符号都会让链接失败。`metal/test_library.py` 检查：库加载时每个符号都有着落，`stbl.h` 的 69 个函数都有定义，遇到不支持的模型会拒绝，报错里写明支持哪些。`make` 在 Linux 上执行的命令与移植前的相同（按 Linux 系统做 `make -n`，逐字比较）。
+1. **构建。** 在 Mac 上 `make -C stbl` 构建出 `libstbl-metal.dylib` 和 `libstbl.metallib`，目标文件在 `stbl/build/metal`。主机端是 CUDA 库里每个不含设备代码的单元，按 C++ 对着 `metal/shim` 编译。没有 Metal 版本的入口（步骤 5.5 之后 126 个）是一个抛出带自己名字的错误的函数（`metal/gen_stubs.sh`），其他任何未定义的符号都会让链接失败。`metal/test_library.py` 检查：库加载时每个符号都有着落，`stbl.h` 的 69 个函数都有定义，遇到不支持的模型会拒绝，报错里写明支持哪些。`make` 在 Linux 上执行的命令与移植前的相同（按 Linux 系统做 `make -n`，逐字比较）。
 2. **`doctor`。** 在 Mac 上它检查 macOS 版本与芯片、GPU（它的 family、Metal 的工作集和最大的 buffer）、内存、页大小、Metal 工具链、库能否带着自己的核函数启动 GPU、Python 包、读速度；给了模型时，还检查它的文件，以及其中一个能否用 `F_NOCACHE` 打开。状态沿用 `docs/doctor.md` 的，该文档有 macOS 小节。`run` 和 `serve` 在下载模型之前也先让库启动一次，因为缺核函数文件、或者 GPU 运行不了它们时，库照样能加载（`metal/test_canary.py`）。
 3. 第 5.3 节的**读盘模块**。`metal/test_reader.cpp` 把 1 字节到 2 MiB 的随机块逐字节与文件对比：请求、预取和后台读一起进行，提升、取消和放弃的任务，读到文件末尾的短读，错误，以及完成数超过环容量的情形。它还检查这些读不进页缓存。在第 3.4 节的 48 GiB 文件上，引擎的读盘模块在 4 到 32 个读在途时是 6.12 到 6.15 GiB/s（`test_reader speed FILE`），与直接用 `pread` 的速度相当。
 4. 第 5.4 节的**内存估算**，由 `metal/test_memory.cpp` 检查：计数器对照 `vm_stat`，以及每一条限制。步骤 3.4 的小模型用它在几种限制下载入过；限制不留余地时，载入会被拒绝。
@@ -420,6 +420,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
    - **`STBL_PF_MIN`**，从多少个位置起逐层预填：16，CUDA 上是 64。比它短的按每趟 8 个位置喂进去。专家全部在缓存里时，按趟喂 16 个位置要 1.2 倍的时间，64 个要 2.1 倍。缓存放下 15% 的专家时，16 个位置两种喂法差不多，64 个位置按趟喂要 1.55 到 2.25 倍的时间。不管哪种喂法，之后的 token 出得一样快。聊天时打的一句话往往就这么短。
    - **一趟里多一个位置要花多少时间**，即草稿规则在测到第一趟之前的假设（`STBL_VPRIOR_AS`，由 `models/mistral_large5/load.cu` 的 `ml5_rule_defaults` 设置）。规则只验证值得在一趟里占一个位置的草稿。它原来假设这个位置只花从内存读它的专家的时间，2.6 ms；专家全部在缓存里时，这是对的。缓存只放下 15% 时，多一个位置让一趟长 64 ms，因为它的专家要从 SSD 读。现在，不在缓存里的那部分专家，有四分之一按从 SSD 读来算，速度取校准测出来的：在这个例子里多 31 ms。30 个 token 的回答，每秒 token 数在旧假设、新假设和不带草稿时分别是 9.4、11.5、12.2；100 个 token 的回答是 9.7、12.2、11.3。缓存放下一半专家时，30 个 token 的回答是 8.8、11.7、13.3，放下 86% 时是 27.7、30.5、30.6。（草稿的正确率与 `mtp.cu` 为 M1 记录的相同，54.6%。）所以用随机权重时，除非专家全部在缓存里，草稿带来的好处很小。真实文本会有多少专家不在缓存里，要用 M1 自己的权重来测。
    - **保持不变的。** `STBL_PF_SUB`，预填每次处理 256 个位置：512 个能省 4% 的时间，再多就没有好处了；但它的 buffer 更大，3.1 GiB 的缓存里，一趟只放得下 3,481 个位置，而不是 5,126 个，而每一趟都要重新读它的专家。规则对草稿头每一步的初始估价，3.1 和 2.6 ms，来自 DGX Spark：在这里，专家全部在缓存里时会稳定在 2.8，放下 15% 时在 6.3 到 6.5；但在对规则的模拟里，换别的初始值，速度最多只差 0.5%。
+   - **速度检查的脚本能运行了。** 在这之前，`scripts/bench_suite.py` 在 Mac 上载入模型时就会停止。它让引擎测量 GPU 读权重和专家缓存 8 个槽的速度（`STBL_BW_PROBE=2`，写在每个结果旁边），而这个读没有 Metal 版本。现在有了（`metal/ops/bw_probe.metal`），读 256 MiB 是 361 到 374 GB/s；同样多的字节作为矩阵乘以一列时，读的速度是 368。8 个槽一共只有 27 MB，所以别的程序使用 GPU 会影响这个数：四次载入是 397 到 457 GB/s，第五次是 91。`metal/test_launch.cpp` 检查核函数的每个线程只读自己的值、一个不漏，并把速度与乘法的相比；`metal/test_model.py` 用一个两轮的样本运行这个脚本，把它的 token 与普通解码的对比（`suite`）。有意放进去的 10 个错误，测试每个都找得出。
    - **检查。** 这些数都不改变任何输出。`metal/test_model.py` 检查缓存里的专家多和少时规则的假设（`prior`），以及从多少个位置起逐层预填；它的对比现在从 16 个位置的预填开始，也包括草稿头的状态。有意放进去的 12 个错误，测试每个都找得出。
 
 *退出标准：* README 里的速度检查，在阶段 0 第 9 项的 macOS 协议下运行，每个数字旁边都写明机器和模型。
@@ -741,9 +742,9 @@ stbl/metal/
   ops/matrix.h           GPU 的 SIMD-group 矩阵上的乘积，比特与其他核函数相同，前提是 GPU 这样舍入
   ops/row.h              一个 threadgroup 处理一行值时的读和写
   ops/argmax.h           几个 argmax 的合并
-  ops/*.metal, ops/*.mm  共享核函数与它们的 launcher，C 函数与 stbl/ops/*.cu 相同：act_quant、argmax、draft_screen、embed、
-                         expert_cols、gemv_mx6、gemv_n、head_bf16、head_screen、router_sigmoid；以及 core/leaf.cu 和
-                         core/sample.cu 的核函数
+  ops/*.metal, ops/*.mm  共享核函数与它们的 launcher，C 函数与 stbl/ops/*.cu 相同：act_quant、argmax、bw_probe、
+                         draft_screen、embed、expert_cols、gemv_mx6、gemv_n、head_bf16、head_screen、router_sigmoid；以及
+                         core/leaf.cu 和 core/sample.cu 的核函数
   gen_stubs.sh           为每个还没有 Metal 版本的入口生成一个会抛出错误的函数
   canary.metal           检查编译参数和 quad-group 线程的核函数
   test_*.py, test_*.cpp  测试；test_programs.py 构建并运行其中的 C++ 程序，harness.py 供核函数的测试使用，

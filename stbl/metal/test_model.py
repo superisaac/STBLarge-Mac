@@ -21,6 +21,7 @@ random weights (small_model.py), and prefills and decodes text and images with i
   run         `stblarge run` prints the answer that the engine's logits give, one position after the other
   serve       `stblarge serve`: so do its answers, greedy and sampled, in several conversations by turns, and after a restart
   pictures    the same for `serve` and `run` with images
+  suite       so do the samples of scripts/bench_suite.py, the README's speed check, and it writes down their speed and the GPU's
   memory      other sizes of the expert cache and of --ctx: the same bits, and the buffers within the limit
   calibration what the first load measures of the drive and the GPU, how the next ones use it, and what `stblarge doctor` says of it
 
@@ -1021,6 +1022,39 @@ def test_pictures():
         say(f"run: the answer to a prompt with an image, of {len(ids)} tokens", p.returncode == 0 and out == tok.decode(tokens) + "\n", f"{out!r}, exit status {p.returncode}")
     seen.close(), e.close()
     say("a closed tower and model leave no buffer", lib.mtl_allocated() == 0)
+
+
+def test_suite():
+    tok, _ = frontend()
+    e, g, context, turns, want = Engine(1024, 96), np.random.default_rng(12), [], [], []
+    for n in 100, 30:  # two turns: the second one's tokens follow the first answer and its end
+        turns.append(g.integers(38, 1000, n).tolist())
+        context += turns[-1]
+        want.append(answer(e, context, 40, tok.eos_ids))
+        context += want[-1] + [tok.eos_token_id] * (want[-1][-1] not in tok.eos_ids)
+    e.close()
+    with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
+        os.mkdir(os.path.join(d, "inputs"))
+        with open(os.path.join(d, "inputs", "chat.json"), "w") as f:
+            json.dump({"cat": "orig", "turns": [{"ids": t} for t in turns], "tokens": 40}, f)
+
+        def suite(*args):  # (machine_state counts the runs since the Mac started, in /tmp: these are none)
+            code = "import bench_suite; bench_suite.machine_state = dict; bench_suite.main()"
+            return subprocess.run([sys.executable, "-c", code, *args, "--bench", d, "--model", CKPT], cwd=os.path.join(os.path.dirname(STBL), "scripts"),
+                                  env={**os.environ, "HOME": d}, capture_output=True, text=True)
+
+        p = suite("run", os.path.join(d, "out"), "chat")
+        say("a sample of two turns runs", p.returncode == 0, p.stdout.strip().split("\n")[-1] if p.returncode == 0 else p.stderr[-500:])
+        if p.returncode:
+            return
+        r, ids = (json.load(open(os.path.join(d, "out", "chat" + end))) for end in (".json", ".ids.json"))
+        say("  its tokens are those of one position after the other", ids["gen_ids"] == want)
+        say("  each turn has its speed", [t["prefill_tokens"] for t in r["turns"]] == [100, 32] and min(t["decode_tok_s"] for t in r["turns"]) > 0,
+            [t["decode_tok_s"] for t in r["turns"]])
+        size, *speed = (r["machine"][k] for k in ("resident_gb", "resident_gbps", "slot_gbps"))
+        say("  how fast the GPU read the weights and the cache at the load", 0.5 < size < 2 and speed[0] > 10, f"{size} GB at {speed[0]} GB/s, slots at {speed[1]}")
+        table = suite("summary", os.path.join(d, "out")).stdout
+        say("  and the table of all samples has it", "| chat | orig | 2 | 132 |" in table and "Combined mean (1/13 samples" in table, table.strip().split("\n")[-1])
 
 
 def test_memory():
