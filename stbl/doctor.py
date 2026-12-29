@@ -153,6 +153,19 @@ class Host:
 
     # ---- macOS-only helpers (called only from Doctor.metal / Doctor.f_nocache) ----
 
+    def macos(self):
+        """The version of macOS, such as "27.3.1"."""
+        return platform.mac_ver()[0]
+
+    def chip(self):
+        """The chip's name from sysctl, or None."""
+        import subprocess
+        try:
+            r = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=5)
+            return r.stdout.strip() or None if r.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
     def metal_memsize(self):
         """Total RAM in bytes from sysctl hw.memsize, or None."""
         import subprocess
@@ -181,7 +194,7 @@ class Host:
             first = out.splitlines()[0] if out else "no output"
             return first if r.returncode == 0 else f"xcrun metal exited {r.returncode}: {first}"
         except FileNotFoundError:
-            return "xcrun not found (Xcode command-line tools not installed)"
+            return "xcrun not found"
         except (OSError, subprocess.TimeoutExpired) as e:
             return f"xcrun: {type(e).__name__}: {e}"
 
@@ -321,23 +334,11 @@ class Doctor:
     def metal(self):
         """macOS (Metal backend) machine checks: the macOS version and chip, the available RAM, the page size, and the
         Metal toolchain. Called from backends._metal_doctor, which is the Metal row's doctor (Phase 1 step 1.2)."""
-        sysname, rel, mach = self.h.system()
-        chip = None
-        try:
-            import subprocess
-            r = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=5)
-            chip = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        mac_ver = platform.mac_ver()[0]  # e.g. "14.3.1" or "26.6.2"
-        try:
-            mac_major = int(mac_ver.split(".")[0])
-        except (ValueError, IndexError):
-            mac_major = 0
-        chip_line = chip or mach
-        now = f"macOS {mac_ver}, {chip_line}"
-        if mac_major and mac_major < 13:
-            self.add("note", "macOS", now + ": macOS 13 (Ventura) or later is recommended for Metal")
+        version = self.h.macos()
+        now = f"macOS {version}, {self.h.chip() or self.h.system()[2]}"
+        if backends.old_macos(version):
+            self.add("FAIL", "macOS", now + f": the Metal engine needs macOS {backends.MACOS_MIN} or later", "Software Update, in System Settings",
+                     "docs/metal.md, Phase 0 item 6: Metal's residency sets came with macOS 15")
         else:
             self.add("ok", "macOS", now)
 
@@ -359,11 +360,15 @@ class Doctor:
         self.pages()
 
         ver = self.h.xcrun_metal_ver()
-        if ver.startswith("xcrun") or ver.startswith("metal:"):
-            self.add("FAIL", "Metal toolchain", ver, "xcode-select --install  (or install Xcode from the App Store)",
-                     "stbl/Makefile: the Metal backend needs xcrun metal (Xcode command-line tools)")
-        else:
-            self.add("ok", "Metal toolchain", ver)
+        if not ver.startswith("xcrun"):
+            return self.add("ok", "Metal toolchain", ver)
+        fix = "xcodebuild -downloadComponent MetalToolchain"  # (as metal itself says when Xcode is there without it, since Xcode 26)
+        if "Metal Toolchain" not in ver:
+            fix = ("install Xcode from the App Store (its Command Line Tools have no Metal compiler), then "
+                   f"sudo xcode-select -s /Applications/Xcode.app and, since Xcode 26, {fix}")
+        built = os.path.isfile(os.path.join(self.h.where, "libstbl.metallib"))
+        self.add("note" if built else "FAIL", "Metal toolchain", ver + (": the kernels are built, and the next make needs it" if built else ""),
+                 fix, "stbl/Makefile: xcrun metal compiles the kernels")
 
     def f_nocache(self, path, shards):
         """The checkpoint opens with F_NOCACHE (the macOS equivalent of O_DIRECT on Linux)."""

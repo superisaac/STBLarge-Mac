@@ -7,7 +7,7 @@ STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Met
 
 | 阶段 | 内容 | 规模 | 状态 |
 |---|---|---|---|
-| 0 | 用测量把待决的问题定下来 | M | 0.1 和 0.10 已有答案，只差要用内存更大的 Mac 才能测的部分；0.2、0.3、0.5、0.7 和 0.8 已有答案；其他预研还没做 |
+| 0 | 用测量把待决的问题定下来 | M | 0.1 和 0.10 已有答案，只差要用内存更大的 Mac 才能测的部分；0.6 已有答案，只差在更旧的 macOS 上测试；0.2、0.3、0.5、0.7 和 0.8 已有答案；其他预研还没做 |
 | 1 | 不带 GPU 的 Mac 主机端：构建、`doctor`、读盘模块、内存估算 | M | 步骤 1.1 到 1.7 已完成。退出标准 E1 还差 `scripts/cmp_build.sh`，它要有 CUDA 工具链 |
 | 2 | Metal 上的 CUDA runtime（shim） | M | 已完成 |
 | 3 | NemoChonk 的解码与预填，结果正确 | L | 步骤 3.1a 到 3.1g、3.3、3.4、E3a 和 3.2 的 CPU 一侧已完成；其他步骤还没做 |
@@ -30,7 +30,7 @@ S、M、L 只用来在各阶段之间比较大小，不是日期。各阶段的�
 - 它的主机端代码（`stbl/core/`、`stbl/model.cu` 和它自己的主机端文件）提到了共享的 `stbl/kernels.h` 所声明的 185 个入口里的 50 个，以及 `stbl/models/mistral_large5/kernels.h` 的全部 33 个。这 50 个是上限，因为 `stbl/core/` 为每个模型服务；阶段 0 第 11 项会列出一次运行真正启动的那些。
 - 它的草稿头和图片，在文本能跑之后再做。
 
-**第一版移植包含：** Apple 芯片的 Mac（只测过一款芯片，M2 Max；其他芯片和最低的 macOS 版本由阶段 0 决定）、M1，以及 `run`、`serve`、`doctor`、`list` 这几个命令。
+**第一版移植包含：** Apple 芯片、macOS 15 或更新的 Mac（阶段 0 第 6 项；只在 macOS 26 和 27 的 M2 Max 上试过）、M1，以及 `run`、`serve`、`doctor`、`list` 这几个命令。
 
 **第一版移植不包含**（在 macOS 上它们仍是“不支持”）：
 
@@ -100,6 +100,7 @@ xcrun metal --version
 | 项 | 结果 |
 |---|---|
 | 离线构建：`xcrun -sdk macosx metal -std=metal3.1 -c kernel.metal -o kernel.air`，再 `xcrun -sdk macosx metallib kernel.air -o kernel.metallib` | 两条命令都按原样运行，并生成了库。 |
+| 在程序既读不到 Xcode、也读不到 Command Line Tools 的情况下，运行时编译本移植的核函数（步骤 0.6，macOS 27.3.1） | 运行了。编译器是 macOS 的一个服务（`MTLCompilerService`），它只打开了 `/System` 和 `/usr` 下的文件。21 个文件里的 127 个核函数用 0.8 s；最早的一次没有这个限制，用 1.3 s。再次编译时从 macOS 保存的缓存里取，用 0.01 s。 |
 | `bfloat` 的加载、转换与存储（Metal Shading Language 3.1） | 已编译 |
 | 8 乘 8 的 `simdgroup_matrix`，元素类型为 `half`、`float`、`bfloat` | 已编译。元素为 `float` 时，乘积的各项一个接一个地用融合运算相加：`c = fma(a[k], b[k], c)`，k = 0、1、2……，在这台 Mac 上逐位如此（`metal/test_math.cpp`，步骤 4.3）；因子为 `half` 或 `bfloat`、和为 `float` 时也是这样（`metal/ops/matrix.metal`，步骤 5.3）。语言规范没有说这些函数怎样舍入，也没有把两个矩阵相加的函数：用 `thread_elements()`（只有 Metal 的头文件里有它）相加一次约 3 个周期，用与单位矩阵相乘来加则要 20 个（步骤 5.2）。 |
 | `atomic<float>` 的 `fetch_add`；32 位 `atomic_fetch_max` | 已编译 |
@@ -320,9 +321,15 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
    测试是 `metal/test_memory.cpp`：两种内存的随机分配，最多同时 310 块，每一步都从两侧互相查找，并由 8 个线程同时使用。
 2. **CPU 能看到什么，什么时候看到。** 引擎每层的模式是：router 分数写到主机可见的内存，记录一个 event，主机等待并决定要读哪些，GPU 则接着做排在 event 后面的共享专家。要测的是：流里后面的工作仍在运行时，CPU 看到 event 之后，event 信号之前写的数据是否可见——信号放在两个 encoder 之间、放在两个 command buffer 之间，两种情况都测；并测出在每个这样的 event 处结束 command buffer 的开销。*完成标志：* shim 在 `cudaEventRecord` 处遵守的规则，以及它每层的开销。**已有答案**（第 3.5 节）：每一种信号之后数据都是对的，但只有放在 command buffer 末尾的信号来得及时。规则是：record 把信号编码成这个 command buffer 的最后一条命令，并提交它。开销：每层 0.15 ms，即测得的 0.17 ms 减去主机自己工作的 0.02 ms。
 3. **每层的往返。** 每层至少 0.12 到 0.21 ms（第 3.5 节）。第一版移植接受它，还是值得先做一个 GPU 端的专家缓存查找（一层的专家全在缓存里时，不需要主机端这一步）？*完成标志：* 每秒 token 数的一个上限，在这里写成由实测数字推出的算式（往返次数，以及每个 token 读的字节数除以 6.2 GiB/s），再加上这个决定。**已有答案：** 第一版移植接受它。M1 的 72 个 block 里有 28 个带被选中的专家，所以一个 token 有 28 次往返；按每次 0.148 ms（第 2 项）是 4.1 ms。一个专家是 3,342,336 字节，一个 token 的 280 个是 0.87 GiB，一个都不在缓存里时按 6.2 GiB/s 要读 141 ms：每百分之一的未命中是 1.41 ms。所以只算往返和读盘，未命中率为百分之 m 时，每秒最多 1000 / (4.1 + 1.41 m) 个 token：m 为 100 时 6.9，20 时 31，10 时 55。往返的开销相当于百分之三的未命中，而 GPU 端的查找只能在某一层的 10 个专家全在缓存里时省掉它。Metal 4 的 queue 让一次往返短约 35 µs（第 3.5 节）。两者都留给了阶段 5，结果都用不上：从步骤 5.1 起，GPU 在往返期间有事可做。
-4. **Metal 在哪些地方给出与 CUDA 相同的比特。** M1 的核函数把每个求和的顺序按 lane 逐个固定下来。`kernels_ml5_mx.cu` 里的注释说：一个 warp 的第 l 个 lane，沿 i = l、l + 32、… 做 FMA 链，然后 warp 做 xor 蝶形归约，步长 16、8、4、2、1。这块 GPU 上的 SIMD-group 同样是 32 个 lane 宽，而且 `simd_shuffle_xor` 编译通过了，所以同样的顺序可以用 Metal 写出来。只用 IEEE 运算（加、乘、`fma`、正确舍入的除法与平方根、类型转换）的核函数，就可以给出与它的 CUDA 对应版本相同的比特。不要求两边一致的，是库函数：M1 的核函数文件里 `expf` 调了 10 次，`rsqrtf` 7 次，`exp2f` 3 次，`tanhf` 2 次，`log1pf` 1 次，而这次构建用到的共享 ops 里 `expf` 29 次，`rsqrtf` 6 次，`exp2f` 4 次（源码里的调用处数）。Makefile 没有用 fast math，所以 CUDA 这边用的是精确版的库。CUDA 核函数里写了乘和加而没用显式内建函数的地方，编译器可能把它们融合了；DGX Spark 构建的 SASS 能说明它有没有融合（`scripts/cmp_build.sh` 已经会读 SASS）。把每个这样的函数，用同样的输入在 DGX Spark 和 Mac 上各跑一遍（在能把函数单独拿出来的地方，对 2^32 个 float 全部跑），然后比较。*完成标志：* 下面两种结果之一，都写在这里。对 M1 调的每个函数，比特都一致：移植就以 DGX Spark 上 `main` 的 token 为目标，直接检查“Same output”。不一致：Mac 版本有自己的输出，对照官方实现检查（第 7 节），并把有差异的函数列在这里。**目前：** 两边的库函数是不同的函数。CUDA 的文档（[Mathematical Functions](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/mathematical-functions.html)）允许 `expf`、`tanhf` 和 `rsqrtf` 有 2 个末位单位的误差，`log1pf` 有 1 个，所以它们不一定给出最近的值，给出的是哪一个只有 DGX Spark 能说明。Metal 的规范允许 `exp` 差 4 个单位、`tanh` 差 5 个。所以 Metal 核函数用自己的函数，只由 IEEE 运算组成（`metal/ops/math.h`）：它们的比特不随 Mac 而变，CPU 也能算出同样的比特。IEEE 运算在测过的这台 Mac 上确实给出最近的值（`metal/test_math.cpp`：平方根、`rsqrt`、`1 / x` 和 `x / 448` 对全部 2^32 个 float；`+ - * /` 和 `fma` 各对 1 亿个数）。其中还剩一处差别：这块 GPU 把小于 2^-126 的数当作 0，而 CUDA 默认保留它们。同一份文档还说，`nvcc` 默认会把乘和加融合，所以 CUDA 核函数依赖这一点的地方，Metal 核函数写成 `fma`。
+4. **Metal 在哪些地方给出与 CUDA 相同的比特。** M1 的核函数把每个求和的顺序按 lane 逐个固定下来。`kernels_ml5_mx.cu` 里的注释说：一个 warp 的第 l 个 lane，沿 i = l、l + 32、… 做 FMA 链，然后 warp 做 xor 蝶形归约，步长 16、8、4、2、1。这块 GPU 上的 SIMD-group 同样是 32 个 lane 宽，而且 `simd_shuffle_xor` 编译通过了，所以同样的顺序可以用 Metal 写出来。只用 IEEE 运算（加、乘、`fma`、正确舍入的除法与平方根、类型转换）的核函数，就可以给出与它的 CUDA 对应版本相同的比特。不要求两边一致的，是库函数：M1 的核函数文件里 `expf` 调了 10 次，`rsqrtf` 7 次，`exp2f` 3 次，`tanhf` 2 次，`log1pf` 1 次，而这次构建用到的共享 ops 里 `expf` 29 次，`rsqrtf` 6 次，`exp2f` 4 次（源码里的调用处数）。Makefile 没有用 fast math，所以 CUDA 这边用的是精确版的库。CUDA 核函数里写了乘和加而没用显式内建函数的地方，编译器可能把它们融合了；DGX Spark 构建的 SASS 能说明它有没有融合（`scripts/cmp_build.sh` 已经会读 SASS）。把每个这样的函数，用同样的输入在 DGX Spark 和 Mac 上各跑一遍（在能把函数单独拿出来的地方，对 2^32 个 float 全部跑），然后比较。*完成标志：* 下面两种结果之一，都写在这里。对 M1 调的每个函数，比特都一致：移植就以 DGX Spark 上 `main` 的 token 为目标，直接检查“Same output”。不一致：Mac 版本有自己的输出，对照官方实现检查（第 7 节），并把有差异的函数列在这里。**目前：** 两边的库函数是不同的函数。CUDA 的文档（[Mathematical Functions](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/mathematical-functions.html)）允许 `expf`、`tanhf` 和 `rsqrtf` 有 2 个末位单位的误差，`log1pf` 有 1 个，所以它们不一定给出最近的值，给出的是哪一个只有 DGX Spark 能说明。Metal 的规范允许 `exp` 差 4 个单位、`tanh` 差 5 个。所以 Metal 核函数用自己的函数，只由 IEEE 运算组成（`metal/ops/math.h`）：它们的比特不随 Mac 而变，CPU 也能算出同样的比特。IEEE 运算在测过的这台 Mac 上确实给出最近的值（`metal/test_math.cpp`：平方根、`rsqrt`、`1 / x` 和 `x / 448` 对全部 2^32 个 float；`+ - * /` 和 `fma` 各对 1 亿个数）。其中还剩一处差别：这块 GPU 把小于 2^-126 的数当作 0，而 CUDA 默认保留它们（家族 apple11 的 GPU 也可能保留：见第 6 项）。同一份文档还说，`nvcc` 默认会把乘和加融合，所以 CUDA 核函数依赖这一点的地方，Metal 核函数写成 `fma`。
 5. **4 位解码核函数。** 见第 3.6 节。可以试的：在结果仍然精确的地方用打包的算术（一个 E2M1 值与一个 E4M3 值的乘积最多 6 位有效数字，所以在 `half` 里是精确的）、每个值更少的指令、在一步的各个位置上用 `simdgroup_matrix`（`kMaxPos` 是 8）、每个 threadgroup 处理更多行，以及 Xcode 里的 GPU 计数器。*完成标志：* 一个达到只读核函数 70% 或更高的核函数（这是建议的门槛），或者能解释这个上限的计数器数据。**已有答案**（3.6 节）：被选中的专家的乘积读到 82%，从步骤 5.2 起与只读的核函数一样快。它解一个编码用的移位更少，而且一个 SIMD-group 有 4 行，共用读到的激活。
-6. **版本。** 最低的 macOS、Xcode 和 Metal 语言版本，以及最低的 Apple GPU family（这台 Mac 有 apple7 和 apple8）。在只装了 Command Line Tools 的 Mac 上，`makeLibrary(source:)` 能不能用？如果能，构建里就可以不要 Xcode（第 9 节问题 4）。*完成标志：* 写明的最低版本，以及在这个版本上跑过的测试。
+6. **版本。** 最低的 macOS、Xcode 和 Metal 语言版本，以及最低的 Apple GPU family（这台 Mac 有 apple7 和 apple8）。在只装了 Command Line Tools 的 Mac 上，`makeLibrary(source:)` 能不能用？如果能，构建里就可以不要 Xcode（第 9 节问题 4）。*完成标志：* 写明的最低版本，以及在这个版本上跑过的测试。**已有答案**，依据是各个编译器接受什么，以及苹果的表格；只差测试：手头没有装着更旧的 macOS 或用其他芯片的 Mac。
+   - **macOS 15**，因为要用 residency set（`MTLResidencySet`）。Makefile 按它编译主机端代码，用了更新的调用又没有加判断时会报错；按 macOS 14 编译时，residency set 就会报错。`doctor` 不接受更旧的 macOS。
+   - **着色器语言 3.1**（macOS 14）。核函数用到 `bfloat`，以及不作为函数参数的内建值。用 3.0 时，21 个文件里有 19 个编译不过。
+   - **GPU 家族 apple7**，M1 就是，所以每台 Apple 芯片的 Mac 都够。按苹果的[功能表](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf)（2026 年 10 月 23 日版），SIMD-group 内的求和与矩阵乘积需要它，核函数用到的其他功能都不需要更新的家族。虚拟机的 GPU 可能不够，所以引擎启动时会询问 GPU。表里没写的两件事，引擎也会问：quad-group 的线程怎么编号（阶段 5 第 2 项），以及矩阵怎么舍入（阶段 5 第 3 项）。
+   - **表里还有一处差别：** 家族 apple11（M6）的 GPU 支持小于 2^-126 的 float32 数，而测的这台 Mac 把它们当作 0。在那种 GPU 上，结果的比特可能不同，`metal/test_math.cpp` 会报告出来。
+   - **Xcode 16** 是第一个带 macOS 15 SDK 的版本，见[苹果的列表](https://developer.apple.com/support/xcode/)。试过的是 27.2。从 Xcode 26 起，Metal 编译器要单独下载（`xcodebuild -downloadComponent MetalToolchain`），Command Line Tools 里没有它。`doctor` 会说明该装什么。
+   - **不用 Xcode。** `makeLibrary(source:)` 既不需要 Xcode，也不需要 Command Line Tools（第 3.3 节）。用这样编译的核函数，核函数的测试和引擎的测试都通过了，所以比特是相同的；库的其余部分只用 Command Line Tools 就能构建。所以移植可以不要 Xcode；要不要这样做，是第 9 节的问题 4。
 7. **GPU 时间上限。** 一个 command buffer 最长能跑多久，macOS 才会把它停掉；显示器与它共用 GPU。它决定预填怎么切分。*完成标志：* 实测的最长安全时长，以及切分的规则。**已有答案**（3.8 节）：command buffer 的长短没有影响，最长试到 0.5 s。要紧的是一个 threadgroup 跑多久：10 ms 以内，88 个 command buffer 一个都没有被停；400 个 threadgroup、每个 30 或 100 ms 时，15 个停了 3 个。规则：一个 threadgroup 最多跑 3 ms，这样显示器等得也短。所以，如果一个核函数的线程要逐个走过预填的各个位置（Gated DeltaProduct 的核函数就是这样），一次启动里的位置数就不能超过这段时间能走完的数目。预填本来就按每块 256 个位置工作（`STBL_PF_SUB`）；这合乎规则：那些核函数里最长的一次启动是 256 个位置的递推，总共才 0.72 ms（步骤 3.1d，在 macOS 27.3.1 上）。出于同样的原因，视觉塔的注意力一次启动最多用 4,096 个 key（步骤 4.3）。
 8. **Threadgroup 内存。** 把 M1 路径上的核函数请求的动态共享内存列出来（`ops/prefill_xsum.cu`、`ops/expert_cols.cu`、`kernels_ml5.cu`、`kernels_ml5_pf.cu`、`kernels_vision.cu` 等里的 `cudaFuncSetAttribute` 调用处），与 32 KiB 对照。*完成标志：* 需要换一种布局的那些核函数。**已有答案：** M1 的一次运行会启动的核函数里，有 6 个用到的超过 32 KiB。CUDA 的数字从源码读出，包括静态数组；Metal 的数字是构建好的 pipeline 报告的。
 
@@ -671,6 +678,7 @@ flowchart LR
 |---|---|---|
 | 一个核函数 | 仓库里的一个测试（`stbl/metal/test_*.py`，以及各模型核函数旁的测试）：核函数对照 CPU 上同样的算术（`metal/harness.py`），逐位相同，库函数也包括在内，旁边再放一个 double 的和；也对照 CUDA 核函数的参考向量，只用 IEEE 运算的核函数要逐位相同，每个库函数用以末位单位（ULP）计的界，来自阶段 0 第 4 项。 | Mac |
 | 构建参数 | 一个 canary 核函数，在 contraction 或 fast math 打开时它的结果会变。 | Mac |
+| 最低的 macOS | 主机端代码按它编译：用了更新的调用又没有加判断，构建就会停下。`stbl/test_backends.py` 检查 Makefile 和 `doctor` 写的是同一个版本。 | Mac |
 | 权重 | 载入之后，缓存槽里的字节与文件的字节逐层相等（`metal/test_weights.cpp`）。不量化，不调整。 | Mac |
 | 内存限制 | `--cache-max-gib` 取两个大小，再改 `--reserve` 和 `--ctx`：token 逐位相同，shim 占用的字节不超出预算（`metal/test_model.py`）。超出预算的分配会带着点明该改哪个选项的信息失败。 | Mac |
 | Mac 构建与它自己比 | 同样的位置，预填、验证和解码给出相同的比特，不管批怎么分；保存再载入的状态也一样；`run` 和 `serve` 的回答就是这些比特给出的 token，对图片也是（`metal/test_model.py`）。 | Mac |
@@ -702,8 +710,8 @@ flowchart LR
 1. shim 这个做法能接受吗：主机端代码不变，在 macOS 上当 C++ 编译；核函数是新的 Metal 文件；`Makefile` 里加一个 Darwin 分支；共享文件里含设备代码的地方，加简短的条件编译？
 2. Mac 上速度检查的冷启动协议是什么？`purge` 要 root，而带 `F_NOCACHE` 的读不会填满页缓存，但第一次运行还会做别的事。这需要开一个 issue（CONTRIBUTING，“Same measurement”）。
 3. 在 Mac 上，与官方实现对比、并参照官方自己的差异，够不够满足“Same output”？有 DGX Spark 的人可以来生成参考文件吗？如果阶段 0 第 4 项显示比特一致，`main` 的比特能不能作为标准？
-4. macOS 上的构建可以要求有带 Metal 工具链的 Xcode 吗？另一种办法是，如果 `makeLibrary(source:)` 不需要它也能用，就在引擎载入时编译着色器。
-5. 最低的 macOS 和 Apple GPU family 是什么？
+4. macOS 上的构建可以要求有带 Metal 工具链的 Xcode 吗？其实可以不要：引擎可以在载入时用 macOS 自带的编译器编译核函数，第一次用 1.3 s（阶段 0 第 6 项）。那样只要 Command Line Tools 就够了。应该总是这样做，还是只在没有工具链时这样做？
+5. 以 macOS 15 和 M1 的 GPU 家族作为最低要求合适吗（阶段 0 第 6 项）？这是代码所需要的，但只在 macOS 26.6.2 和 27.3.1 的 M2 Max 上试过。
 6. NemoChonk 是合适的第一个模型吗？它最小，而且不需要副本。
 7. macOS 上的安装步骤需要 Python 3.12 或更新，而系统自带的是 3.9.6。README 该指向哪个来源（Homebrew、python.org、uv）？
 8. Mac 默认该给引擎多少内存？计划从 Metal 的工作集和系统的空闲内存出发，并留出 DGX Spark 上 `run` 留的 4.1 GiB 留白。在测的这台 Mac 上，这刚好够：用一个与 M1 一样大的检查点，内存压力一直正常，也没有换出；只留 3 GiB 时，两次里有一次变成了警告（阶段 5 第 4 项）。`serve` 默认一共留出 15 GiB 空闲，内存只有 32 GiB 时这太多了：可用 21 GiB 时，M1 大小的模型没有载入，因为按 `serve` 默认的 `--ctx` 65536，光它的权重和 buffer 就占 7.6 GiB；有一次可用 13.7 GiB，不加 `--reserve 0`，连步骤 3.4 的小模型也没有载入。macOS 上 `serve` 该少留一些吗？草稿头的 1.1 GiB 本来可以放专家，内存再小也该默认打开它吗？这取决于用 M1 自己的权重时它能带来多少收益。

@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -289,6 +290,13 @@ for b in backends.BACKENDS:
     check(f"row {b['name']}: every field", need <= set(b) and callable(b["probe"]) and callable(b["doctor"]), sorted(set(b)))
     want = "libstbl.so" if b["name"] == "cuda" else f"libstbl-{b['name']}" + (".dylib" if b["system"] == "Darwin" else ".so")
     check(f"row {b['name']}: its library is stbl/{want}", b["lib"] == want, b["lib"])
+if backends.SYSTEM == "Darwin":
+    check("Metal's probe: an Apple chip with macOS 15 or later", backends.metal("Apple M1", "15.0") == (True, "Apple M1")
+          and backends.metal("Apple M1", "26.6.2")[0] and not backends.metal("Intel(R) Core(TM) i9", "15.0")[0])
+    found, why = backends.metal("Apple M1", "14.7.1")
+    check("and why not with an older one", not found and "macOS 14.7.1" in why and "macOS 15 or later" in why, why)
+low = re.search(r"^MTL_MIN = -mmacosx-version-min=(\S+)", open(os.path.join(HERE, "Makefile")).read(), re.M)
+check("the Makefile builds for the same lowest macOS", low and low[1] == f"{backends.MACOS_MIN}.0", low and low[1])
 order = ["cuda", "hip", "vulkan", "metal"]
 names = [b["name"] for b in backends.BACKENDS]
 check("rows in the order they are tried: CUDA, HIP, Vulkan (Metal: macOS)", names == [n for n in order if n in names], names)

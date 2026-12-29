@@ -76,14 +76,26 @@ def _metal_sysctl():
         return f"sysctl: {type(e).__name__}"
 
 
-def metal(sysctl=None):
-    """Metal's probe: Apple Silicon GPU on macOS (no GPU runtime started; docs/metal.md, Phase 0)."""
+MACOS_MIN = 15  # the lowest macOS of the Metal engine (docs/metal.md, Phase 0 item 6; stbl/Makefile: MTL_MIN)
+
+
+def old_macos(version):
+    """Whether this macOS ("14.7.1") is older than the Metal engine needs."""
+    major = version.split(".")[0]
+    return major.isdigit() and int(major) < MACOS_MIN
+
+
+def metal(sysctl=None, macos=None):
+    """Metal's probe: Apple Silicon GPU on macOS 15 or later (no GPU runtime started; docs/metal.md, Phase 0)."""
     if SYSTEM != "Darwin":
         return False, "not macOS"
     chip = _metal_sysctl() if sysctl is None else sysctl
-    if isinstance(chip, str) and chip.startswith("Apple"):
-        return True, chip
-    return False, f"not Apple Silicon ({chip})"
+    if not (isinstance(chip, str) and chip.startswith("Apple")):
+        return False, f"not Apple Silicon ({chip})"
+    version = platform.mac_ver()[0] if macos is None else macos
+    if old_macos(version):
+        return False, f"{chip} with macOS {version}, and the Metal engine needs macOS {MACOS_MIN} or later"
+    return True, chip
 
 
 def _metal_doctor(d):

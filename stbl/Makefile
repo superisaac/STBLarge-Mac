@@ -137,7 +137,10 @@ ifeq ($(shell uname -s),Darwin)
 .DEFAULT_GOAL := libstbl-metal.dylib
 
 MTL_OUT = build/metal
-MTL_CXXFLAGS = -std=c++17 -O2 -fPIC -I. -Imetal/shim -march=armv8-a+crc -DSTBL_NO_CUBLAS -include metal/shim/darwin_compat.h \
+# the lowest macOS (docs/metal.md, Phase 0 item 6; backends.py has it too), which brought MTLResidencySet: a call of a newer one that no
+# @available guards is an error. The kernels and the library itself are made for the Mac that builds them
+MTL_MIN = -mmacosx-version-min=15.0 -Werror=unguarded-availability
+MTL_CXXFLAGS = $(MTL_MIN) -std=c++17 -O2 -fPIC -I. -Imetal/shim -march=armv8-a+crc -DSTBL_NO_CUBLAS -include metal/shim/darwin_compat.h \
     -Wno-deprecated-declarations -Wno-unneeded-internal-declaration -MMD -MP
 MTL_CU = model.cu kc10_engine.cu p7c.cu core/conc_rows.cu core/leaf.cu core/sample.cu models/deepseek_v41/vision_cuda.cu
 MTL_CPP = safetensors.cpp core/head_rows.cpp core/upload_stage.cpp core/close_ledger.cpp $(sort $(wildcard models/*/*.cpp)) \

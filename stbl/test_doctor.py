@@ -62,12 +62,13 @@ class Fake(doctor.Host):
         mac_memsize = 32 * 2**30   # 32 GiB (M2 Max)
         mac_avail   = 10 * 2**30
         xcrun_metal = "Apple metal version 32000.360.0 (metalfe-32000.360.0)"
+        macos, chip = "15.0", "Apple M2 Max"
         self.a = {"sys": ("Linux", "6.17.0-test", "aarch64"), "page": 4096, "memlock": (-1, -1), "uring": 0,
                   "smi": [("NVIDIA GB10", "12.1", "580.178.04")], "cudav": 13000, "lib_error": None, "odirect": 0,
                   "py": (3, 12, 3), "pkgs": {"tokenizers": "0.22.2", "numpy": "2.5.3", "huggingface_hub": "0.36.2", "torch": "2.15.0",
                                              "transformers": "4.57.6", "sympy": "1.14.0", "safetensors": "0.8.0", "pillow": "12.3.0"},
                   "host": "spark-test", "user": "someone",
-                  "mac_memsize": mac_memsize, "mac_avail": mac_avail, "xcrun_metal": xcrun_metal, "f_nocache": 0,
+                  "mac_memsize": mac_memsize, "mac_avail": mac_avail, "xcrun_metal": xcrun_metal, "f_nocache": 0, "macos": macos, "chip": chip,
                   **kw}
 
     def system(self): return self.a["sys"]
@@ -87,6 +88,8 @@ class Fake(doctor.Host):
     def python(self): return self.a["py"]
     def user(self): return self.a["user"]
     def group(self, gid): return "iouring"
+    def macos(self): return self.a["macos"]
+    def chip(self): return self.a["chip"]
     def metal_memsize(self): return self.a["mac_memsize"]
     def metal_avail_bytes(self): return self.a["mac_avail"]
     def xcrun_metal_ver(self): return self.a["xcrun_metal"]
@@ -282,6 +285,28 @@ c, r, _ = rows(h)
 check("macOS (Darwin): Metal backend runs the macOS checks, no io_uring or /proc lines",
       c == 0 and "macOS" in r and "RAM" in r and "Metal toolchain" in r
       and "io_uring" not in r and "memory" not in r, (c, sorted(r)))
+
+
+def mac(name, kernels=False, **kw):
+    """doctor's rows on a Mac with the engine's library, and with its kernels"""
+    h = Fake(name, sys=("Darwin", "25.6.0", "arm64"), built=False, **kw)
+    for f in ["libstbl-metal.dylib"] + ["libstbl.metallib"] * kernels:
+        open(os.path.join(h.where, f), "wb").close()
+    return rows(h)[:2]
+
+
+c, r = mac("macold", macos="14.7.1")
+check("macOS 14: FAIL, the lowest is 15", c == 2 and r["macOS"]["status"] == "FAIL" and "needs macOS 15" in r["macOS"]["now"], r["macOS"])
+only_clt = 'xcrun metal exited 72: xcrun: error: unable to find utility "metal", not a developer tool or in PATH'
+c, r = mac("macclt", xcrun_metal=only_clt)
+check("macOS with only the Command Line Tools: FAIL, Xcode has the Metal compiler", c == 2 and r["Metal toolchain"]["status"] == "FAIL"
+      and "App Store" in r["Metal toolchain"]["fix"] and "xcode-select --install" not in r["Metal toolchain"]["fix"], r["Metal toolchain"])
+c, r = mac("macbuilt", kernels=True, xcrun_metal=only_clt)
+check("the same with the kernels built: a note", c == 0 and r["Metal toolchain"]["status"] == "note", (c, r["Metal toolchain"]))
+c, r = mac("maccomp", xcrun_metal="xcrun metal exited 1: error: error: cannot execute tool 'metal' due to missing Metal Toolchain; use: xcodebuild "
+           "-downloadComponent MetalToolchain")
+check("Xcode without its Metal toolchain: the command that downloads it", c == 2
+      and r["Metal toolchain"]["fix"] == "xcodebuild -downloadComponent MetalToolchain", r["Metal toolchain"])
 c, text = run(doctor.Host())
 _sysname = os.uname().sysname
 _known = _sysname in ("Linux", "Darwin")  # backends.BACKENDS covers both now

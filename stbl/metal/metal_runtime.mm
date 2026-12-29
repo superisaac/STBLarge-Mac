@@ -78,6 +78,8 @@ int canary(id<MTLDevice> dev, id<MTLLibrary> lib, std::string &why) {
 bool start() {
     g_device = MTLCreateSystemDefaultDevice();
     if (!g_device) return g_why = "no Metal GPU", false;
+    // The kernels add up within SIMD-groups and multiply matrices there, which the GPUs of the M1 and later do. (That of a virtual machine may not.)
+    if (![g_device supportsFamily:MTLGPUFamilyApple7]) return g_why = std::string(g_device.name.UTF8String) + ": not a GPU of Apple's family 7 (M1) or later", false;
     Dl_info self;
     if (!dladdr((const void *)&mtl_init, &self) || !self.dli_fname) return g_why = "the library's own path is unknown", false;
     NSString *dir = [[NSString stringWithUTF8String:self.dli_fname] stringByDeletingLastPathComponent];
