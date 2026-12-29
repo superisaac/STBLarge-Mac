@@ -24,7 +24,8 @@ void stbl_ml5_xtc(const Ml5XpfArgs &a, int ne, int widest, int rows, int k, cons
     const bool mat = mat_chain(st);
     int q = 0;
     for (int g = 0; g < ne; g++) q += a.cnt[g];
-    // Expert by expert, the columns for the matrices, and the last few of 16, which are faster on stbl_ml5_xpf: 1 to 4 of a w1, 1 to 6 of a w2.
+    // Expert by expert, the columns for the matrices, and the last few of 16, which are faster on stbl_ml5_xpf: 1 to 4 of a w1, 1 to 6 of a w2
+    // (on an M2 Max).
     // L has 3 k bytes a pair: room for 1.5 columns. An expert whose groups of 8 do not fit any more goes to stbl_ml5_xpf too.
     const bool one = k <= 768;
     Ml5XpfArgs m = a, few = a;

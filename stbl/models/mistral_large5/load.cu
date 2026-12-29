@@ -378,6 +378,19 @@ void ml5_rule_defaults(stbl_model *m) {
     snprintf(v, sizeof v, "%.6f,%.6f", s.dense_bytes / bw, expert / bw);
     snprintf(why, sizeof why, ": a forward's resident reads %.2f GB and a further position's experts %.2f GB over the read rate %.0f GB/s",
              s.dense_bytes / 1e9, expert / 1e9, bw / 1e9);
+#ifdef __APPLE__
+    // A Mac's cache may hold few of the experts, and then a further position waits for the SSD: with 15% of M1's cached it made a pass 64 ms longer
+    // on an M2 Max (random weights), and the reads from memory are 2.6 of these. So the slope also has a quarter of the reads that a cache with any
+    // experts would miss. How many a text misses shows only when it runs: the more of a pass is reads, the more the level scales the slope.
+    double all = 0;
+    for (const ExpertGroup &x : m->xg) all += x.resident || !x.xs->slot ? 0 : x.experts;  // (the draft head's share the cache)
+    const double miss = std::max(0.0, 1 - cache_slots(m) / all) / 4, disk = m->calib.disk_gbps * 1e9;
+    if (miss > 0 && disk > 0) {
+        snprintf(v, sizeof v, "%.6f,%.6f", s.dense_bytes / bw, expert / bw + miss * expert / disk);
+        const size_t at = strlen(why);
+        snprintf(why + at, sizeof why - at, ", and %.0f%% of them (a quarter of the share not cached) over the drive's %.2f GB/s", 100 * miss, disk / 1e9);
+    }
+#endif
     keep("STBL_VPRIOR_AS", v, why);
     keep("STBL_VPRIOR_SCALE", "1", "");
     keep("STBL_VPRIOR_HOLD", "1", "");

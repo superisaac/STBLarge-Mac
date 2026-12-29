@@ -162,6 +162,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         p.ahead = env("STBL_PF_AHEAD", 512);
         p.tr = env("STBL_PF_TR", 2) == 1 ? 1 : 2;
         p.min_n = env("STBL_PF_MIN", 64);
+#ifdef __APPLE__
+        p.min_n = env("STBL_PF_MIN", 16);  // on an M2 Max mistral_large5 takes 16 positions layer by layer as fast as 8 at a time, and more of them faster
+#endif
         p.keep = env("STBL_PF_KEEP", 64);
         p.all_n = env("STBL_PF_ALL", 0);
         p.retain = env("STBL_PF_RETAIN", 1);

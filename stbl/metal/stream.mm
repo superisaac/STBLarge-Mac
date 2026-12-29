@@ -196,8 +196,8 @@ void commit(CUstream_st &s) {
     }
 }
 
-// Until the stream's shared event has the value: the CPU spins, for a round trip is 0.13 ms and a wake-up would add to it. After 3 ms it
-// sleeps between looks.
+// Until the stream's shared event has the value: the CPU spins, for a round trip is 0.13 ms on an M2 Max and a wake-up would add to it. After
+// 3 ms it sleeps between looks.
 cudaError_t wait(id<MTLSharedEvent> done, uint64_t seq) {
     if (done.signaledValue >= seq) return status();
     const double t0 = now();

@@ -12,8 +12,8 @@
 // being read are waited for, so every expert the prefill finds cached has landed.
 // STBL_PF_SUB (default 256): positions per sub-chunk of the dense part. STBL_PF_POOL (default 1024, at most a quarter of
 // the cache): cache slots borrowed for the experts the prefill reads (the layer's own; the next layer's read ahead while
-// more than `experts` slots are free); afterwards they return to the cache's least recently used end. STBL_PF_TR (default 2): rows per thread of the tree GEMM. STBL_PF_MIN (default 64):
-// shorter prompts go through stbl_step_n. STBL_PF_KEEP (default 64): the experts that the last this many positions of a pass
+// more than `experts` slots are free); afterwards they return to the cache's least recently used end. STBL_PF_TR (default 2): rows per thread of the tree GEMM. STBL_PF_MIN (default 64, on a
+// Mac 16): shorter prompts go through stbl_step_n. STBL_PF_KEEP (default 64): the experts that the last this many positions of a pass
 // route stay in the expert cache (as after feeding the prompt through the decode path, its newest positions' experts are
 // what the generation after it is most likely to route). STBL_PF_RETAIN=1 (default; 0: off): more of the experts read for
 // the prefill stay cached, into free cache slots and slots of cold cached experts (decayed use count below one use at the

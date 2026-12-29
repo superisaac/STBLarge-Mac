@@ -96,8 +96,8 @@ void stbl_ml5_idx_select_at(int *sel, float *sc, const float *ik, const float *i
 void stbl_ml5_attn(float *out, const float *q, int ldq, const uint16_t *kv, const int *sel, const int *dv, int topk, int n,
                    cudaStream_t st) {
     if (topk > 2048) throw std::runtime_error("stbl_ml5_attn: top k above 2048");
-    // One launch is faster than the other's three up to some 175 keys for 1 position, 100 for 4 and 60 for 8. (While there are fewer keys than its top k,
-    // ml5_attn in recipe.cu gives their number for topk.)
+    // One launch is faster than the other's three up to some 175 keys for 1 position, 100 for 4 and 60 for 8, on an M2 Max. (While there are fewer
+    // keys than its top k, ml5_attn in recipe.cu gives their number for topk.)
     if (topk * (n + 3) >= 700 && mat_chain(st)) return stbl_ml5_attn_mh(out, q, ldq, kv, sel, dv, topk, n, st);
     launch(k_attn, dim3(kAH, n), 256, 0, st, out, q, ldq, kv, sel, dv, topk);
 }

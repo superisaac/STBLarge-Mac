@@ -5,7 +5,7 @@ usage: run.py OUT.npz --prompt TEXT [--system TEXT] [--tokens N] [--ctx N] [--ex
                   [--model DIR]
 The engine, the official tokenizer and the model's chat format (model_registry.py: stbl/models/<model_type>/) read the
 checkpoint directory (--model, else STBL_OFFICIAL, else the default model's, ~/models/DeepSeek-V4.1-Flash-1214). The
-prompt is fed layer by layer (stbl_prefill; from 64 tokens, STBL_PF_MIN) or, with STBL_PREFILL_LAYERWISE=0, 8 positions per forward. --spec decodes with the DSpark draft head (the checkpoint's
+prompt is fed layer by layer (stbl_prefill; from 64 tokens, on a Mac 16, STBL_PF_MIN) or, with STBL_PREFILL_LAYERWISE=0, 8 positions per forward. --spec decodes with the DSpark draft head (the checkpoint's
 mtp.* layers, STBL_DSPARK=1): each pass verifies the token and its 5 drafts in one
 forward and keeps the agreeing prefix; the greedy output is the same as without it. --conf T verifies drafts
 while their confidence logit is >= T; --conf auto (dynamic verification) picks each pass's draft count that minimises the expected

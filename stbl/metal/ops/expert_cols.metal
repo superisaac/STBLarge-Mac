@@ -19,7 +19,7 @@ inline float mxfp4_tree(uint4 u, device const packed_float4 *x) {
 
 // y[c] [rows] = bf16(w x[c]): codes w [rows][k / 2], a byte's low bits the first of its two values, and scales s [rows][k / 32]. A thread takes a
 // row, so that all the threads of a warp read the same place of x, and adds the sums of its blocks of 32 in their order. It loads the codes of
-// 4 blocks at a time: with them one after another a row is read a third slower.
+// 4 blocks at a time: with them one after another an M2 Max reads a row a third slower.
 struct Mxfp4Cols {
     device const uchar *w, *s;
     device const float *x[4];

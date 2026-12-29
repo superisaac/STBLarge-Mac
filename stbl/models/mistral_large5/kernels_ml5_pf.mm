@@ -49,7 +49,7 @@ extern "C" void stbl_ml5_attn_mh(float *out, const float *q, int ldq, const uint
         const int *sj = sel + (size_t)j0 * topk;
         launch(k_logits, dim3(GRID(topk, 32), m), 128, 0, st, o, lg, qj, ldq, kv, sj, dv, topk, j0);
         launch(k_softmax, dim3(kAH, m), 256, 0, st, o, lg, qj, ldq, kv, sj, dv, topk, j0);
-        // tiles of 8 heads x 8 dims, 8 x 16 or 16 x 16: small ones make use of more GPU cores, large ones read less
+        // tiles of 8 heads x 8 dims, 8 x 16 or 16 x 16: small ones make use of more GPU cores, large ones read less (tried on an M2 Max with 30)
         const int tile = m <= 4 ? 0 : m <= 8 ? 1 : 2;
         launch(k_values[tile], dim3(64 >> tile, m), 32, 0, st, o, lg, qj, ldq, kv, sj, dv, topk, j0);
     }

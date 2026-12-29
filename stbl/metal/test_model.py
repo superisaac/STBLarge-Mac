@@ -13,6 +13,7 @@ random weights (small_model.py), and prefills and decodes text and images with i
   drafter     the draft head's layer against the reference's
   drafts      text with the draft head, by its settings: the same tokens and logits as without
   draft_states  the draft head's state is the same after steps, passes, prefills and a load, with and without images
+  prior       what a pass costs by the draft rule before one is timed, with more and with fewer of the experts in the cache (step 5.5)
   tower       each stage of the vision tower against the official model's formulas in PyTorch, for images of three sizes
   images      a text with images that give the embeddings of other tokens has the logits of the text with those, whatever way it is fed
   sessions    a state saved and loaded again, also by an engine with other settings: the same bits from there on; a warmed expert cache
@@ -80,8 +81,8 @@ class Engine:
         return after.tolist(), logits
 
     def prefill(self, tokens):
-        """The same through the layer-wise prefill, which from 64 positions on takes them all through a layer before the next one: the
-        greedy token after the last position and its logits"""
+        """The same through the layer-wise prefill, which from 16 positions on (STBL_PF_MIN) takes them all through a layer before the next one:
+        the greedy token after the last position and its logits"""
         logits = np.empty(self.vocab, np.float32)
         return self._did(lib.stbl_prefill(self.m, (ctypes.c_int * len(tokens))(*tokens), len(tokens), logits.ctypes.data)), logits
 
@@ -234,7 +235,7 @@ def test_prefill():
         same(name, np.concatenate([last[None], e.step_n(tokens[at : at + 8])[1]]), logits[at - 1 : at + 8])
         say("  the greedy token", token == after[at - 1])
 
-    for n in 64, 255, 256, 257, 500:  # (256 positions at a time, and the experts' work in groups of 2,048 positions and ranks)
+    for n in 16, 23, 63, 64, 255, 256, 257, 500:  # (256 positions at a time, and the experts' work in groups of 2,048 positions and ranks)
         lib.stbl_reset(e.m)
         check(f"a prefill of {n} positions and 8 after it", n)
     e.close()
@@ -244,6 +245,7 @@ def test_prefill():
         e.step_n(tokens[:8]), e.step_n(tokens[8 : 8 + keep] + [5] * (8 - keep)), lib.stbl_rollback(e.m, keep)
         check(f"50 positions at a time: after 8 positions and {keep} of another 8, a prefill of 120", 120)
         check("  and one of 150 after that", 150)
+        check("  and one of 20", 20)
     e.close()
     for text, slots, settings in (("100 positions a pass", 400, {"STBL_PREFILL_MAX": "100"}),
                                   ("a cache of 65 experts, which leaves room for passes of fewer positions", 65, {})):
@@ -252,10 +254,19 @@ def test_prefill():
         e.close()
     for slots in 65, 80, 90, 130:  # (test_ahead has more of it)
         e = Engine(512, slots, STBL_PF_AHEAD="64")
-        for n in 500, 200:
+        for n in 500, 200, 20:
             lib.stbl_reset(e.m)
             check(f"reads ahead with a cache of {slots} experts: a prefill of {n} positions and 8 after it", n)
         e.close()
+    with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
+        for n, how, passes in (15, "in passes of at most 8", 2), (16, "layer by layer", 0):  # (every pass leaves an F in the trace)
+            trace = os.path.join(d, str(n))
+            e = Engine(256, 96, STBL_TRACE=trace)
+            e.prefill(tokens[:n])
+            e.close()
+            with open(trace) as f:
+                did = [line.split()[1] for line in f]
+            say(f"{n} positions are taken {how}", did.count("F") == passes and len(did) > 90, f"{did.count('F')} passes")
 
 
 def test_long():
@@ -363,8 +374,8 @@ def wander(e, tokens, logits, stop, g):
         if kind == 0:  # one position after the other
             n = min(left, int(g.integers(1, 6)))
             got, calls["steps"] = e.step(tokens[at : at + n])[1], calls["steps"] + n
-        elif kind == 1 and left >= 64:
-            n = int(g.integers(64, min(left, 300) + 1))
+        elif kind == 1 and left >= 16:
+            n = min(left, int(2 ** g.uniform(4, 8.25)))
             got, calls["prefills"] = e.prefill(tokens[at : at + n])[1][None], calls["prefills"] + 1
         else:  # several at once, as a draft is verified: the last ones may be others, which are taken back
             n = min(left, int(g.integers(1, 9)))
@@ -553,8 +564,9 @@ def test_drafts():
             ("up to seven drafts a pass", False, True, {"STBL_MTP_DRAFTS": "7"})):
         e = Engine(256, 100, STBL_DSPARK="1", **settings)
         e.step_n(start[:8], False), e.step(start[8:11]), e.step_n(start[11:16], False), e.step_n(start[16:24], False), e.step(start[24:])
-        # what a pass takes by the draft rule's reckoning: from a price at which no draft is worth it to one for all of them
-        kept, wrong = with_drafts(e, tokens, logits, 250, (lambda g: (10 ** g.uniform(-3.5, -1), 10 ** g.uniform(-4, -2.5))) if prices else None, ask)
+        # what a pass takes by the draft rule's reckoning: from a price at which no draft is worth it to one for all of them, also when other
+        # programs use the GPU (the rule sets it against the time that the draft head takes)
+        kept, wrong = with_drafts(e, tokens, logits, 250, (lambda g: (10 ** g.uniform(-3.5, 0), 10 ** g.uniform(-4, -2.5))) if prices else None, ask)
         stats = np.zeros(9, np.uint64)
         lib.stbl_head_screen_stats(e.m, 0, stats.ctypes.data)
         e.close()
@@ -598,6 +610,10 @@ def test_draft_states():
         e.step(tokens[290:292])
         e.step_n(tokens[292:300], False)
 
+    def short(e):
+        while (at := lib.stbl_pos(e.m)) < 300:
+            e.prefill(tokens[at : min(at + int(g.integers(9, 64)), 300)])
+
     def loaded(e):
         e.prefill(tokens[:70])
         e.step_n(tokens[70:73] + [5] * 4, False), lib.stbl_rollback(e.m, 3)
@@ -613,7 +629,7 @@ def test_draft_states():
                                ("with drafts between", drafts_between, {}), ("by prefills", prefills, {}),
                                ("by prefills, 8 rows of the draft head at a time", prefills, {"STBL_ML5_MTP_PF": "0"}),
                                ("by prefills of at most 90 positions, 40 at a time", prefills, {"STBL_PREFILL_MAX": "90", "STBL_PF_SUB": "40"}),
-                               ("from a saved state", loaded, {})):
+                               ("by prefills of 9 to 63 positions", short, {}), ("from a saved state", loaded, {})):
         for tokens in text, shown:
             e = Engine(400, 300, STBL_DSPARK="1", **settings)
             if tokens is shown:
@@ -624,6 +640,25 @@ def test_draft_states():
             say(f"300 positions {how}{', with images' if tokens is shown else ''}: the same drafts, and the same state of the draft head",
                 d == first[0] and (state == first[1]).all(), f"{d}, {(state != first[1]).sum()} of {len(state)} bytes differ")
             e.close()
+
+
+def test_prior():
+    """What a pass of n positions takes, a + s n, by the draft rule before one is timed (ml5_rule_defaults in load.cu). Each further one reads 10
+    experts in each of 3 layers from memory, and a part of those that a small cache does not hold from the SSD: with STBL_CALIB=0 at 240 and at
+    10.72 GB/s (core/calib.h)."""
+    sys.path.insert(0, STBL)
+    import run
+
+    reads, names, first = 3 * 10 * 3342336, ("STBL_VPRIOR_AS", "STBL_VPRIOR_SCALE", "STBL_VPRIOR_HOLD"), None
+    for slots in 200, 128, 127, 96, 65:  # (the draft head has 32 experts too)
+        e = Engine(256, slots, STBL_DSPARK="1")
+        (a, s), scale, hold = run.prior_given(), run.c_switch(names[1]), run.c_switch(names[2])
+        e.close()
+        first, away = first or a, max(1 - slots / 128, 0)
+        say(f"a cache of {slots} for the 128 experts: what a pass reads", a == first > 0 and abs(s - reads / 240e9 - away / 4 * reads / 10.72e9) < 1e-6,
+            f"{a * 1e3:.3f} + {s * 1e3:.3f} n ms")
+        say("  scaled to what the passes take, and the slope kept until three widths are timed", scale and hold)
+    say("a closed model leaves none of it", not any(map(run.c_env, names)))
 
 
 def ref_tower(px, stages, settings, get):

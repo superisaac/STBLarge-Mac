@@ -116,9 +116,9 @@ void stbl_ml5_mx_gemm_pf(float *y, const void *w, const void *exps, const float 
                          cudaStream_t st);
 #ifdef __APPLE__
 // The products of the two above (exps: the second's, or null) on the GPU's SIMD-group matrices, bit for bit (kernels_ml5_pf.metal), up to
-// 2.5 times as fast. Returns 0 and does nothing where they do not serve: too few columns (below kMl5MatCols BF16 weights are faster as above,
-// below kMl5MatColsMx MXFP8 ones), k not a multiple of 256, a GPU whose matrix functions round in another way (metal/ops/matrix.h), or a
-// room too small for its copies of x (fp32) and of 32 rows.
+// 2.5 times as fast. Returns 0 and does nothing where they do not serve: too few columns (on an M2 Max BF16 weights are faster as above below
+// kMl5MatCols, MXFP8 ones below kMl5MatColsMx), k not a multiple of 256, a GPU whose matrix functions round in another way (metal/ops/matrix.h),
+// or a room too small for its copies of x (fp32) and of 32 rows.
 enum { kMl5MatCols = 64, kMl5MatColsMx = 48 };
 int stbl_ml5_gemm_mat(float *y, const void *w, const void *exps, const float *x, int ldx, int ldy, int rows, int k, int n, void *room, size_t bytes,
                       cudaStream_t st);
