@@ -183,19 +183,28 @@ void test_requests(const std::vector<File> &files) {
     }
 }
 
+// Another program may read the files meanwhile: a virus scanner reads the first and the last MiB of new ones. So pages are looked for up to
+// five times. The reader's own would be there each time.
 void test_page_cache(const std::vector<File> &files) {
     std::mt19937_64 rng(2);
     size_t before = 0, after = 0;
-    for (const File &f : files) before += cached_pages(f, true);
-    {
-        Reader r(16, 8);
-        Pieces p(rng, files, 48);
-        read_pieces(r.m, p.ps);
-        say("requests with none of the files in the page cache equal them", !before && p.differ().empty(), std::to_string(before) + " pages in it");
-    }
-    for (const File &f : files) after += cached_pages(f, false);
-    // (the last block of a file that does not end at one: its page may be read through the cache)
-    say("and the reads leave the page cache alone", after <= files.size(), std::to_string(after) + " pages in it");
+    std::string bad;
+    int tries = 0;
+    do {
+        if (tries) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        before = after = 0;
+        for (const File &f : files) before += cached_pages(f, true);
+        {
+            Reader r(16, 8);
+            Pieces p(rng, files, 48);
+            read_pieces(r.m, p.ps);
+            bad = p.differ();
+        }
+        for (const File &f : files) after += cached_pages(f, false);
+        // (the last block of a file that does not end at one: its page may be read through the cache)
+    } while (++tries < 5 && bad.empty() && (before || after > files.size()));
+    say("requests with none of the files in the page cache equal them", !before && bad.empty(), std::to_string(before) + " pages in it" + bad);
+    say("and the reads leave the page cache alone", after <= files.size(), std::to_string(after) + " pages in it, try " + std::to_string(tries));
 }
 
 void test_jobs(const std::vector<File> &files) {
