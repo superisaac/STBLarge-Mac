@@ -1,0 +1,318 @@
+<!-- docs/qwen4-metal.zh-CN.md is this page in 简体中文: change them together. -->
+# Qwen4-35B-A3B on Metal: the plan
+
+This is the plan to run Qwen4-35B-A3B (`qwen4_moe`) on Apple-silicon Macs: step 6.1 of [docs/metal.md](metal.md) for one model. What that file says about the port (the CUDA runtime on Metal, the reader, the memory, the rules of CONTRIBUTING, how a kernel is checked) holds here too and is not repeated. **Nothing of this plan is built yet.** Today the engine on a Mac runs NemoChonk alone (that file calls it M1) and refuses this model with an error.
+
+**The plan starts from the BF16 release, not from the FP8 one.** [Section 2](#2-which-release-bf16-first-then-fp8) says why, and why FP8 comes soon after.
+
+Each number says where it comes from. "The measured Mac" is an Apple M2 Max with 32 GiB of memory and macOS 27.3.1. The sizes were read from the headers of the released files; no weights were downloaded. "Arithmetic" means worked out from such numbers. Everything else is a plan. When a step is done, its text is rewritten as what was built and checked.
+
+| Step | What | Size | Needs | State |
+|---|---|---|---|---|
+| 1 | The model is registered, the switches have their values for a Mac, and what needs no kernel answers | S | — | Not started |
+| 2 | A small checkpoint with random weights, and the official code as its reference | M | 1 | Not started |
+| 3a | Kernels: the mixing of the streams, the shared expert | M | — | Not started |
+| 3b | Kernels: the linear attention | M | — | Not started |
+| 3c | Kernels: the sparse attention and its indexer | L | — | Not started |
+| 3d | Kernels: the n-gram rows | S | — | Not started |
+| 3e | Kernels: the router, the experts in BF16, the output head | M | — | Not started |
+| 4 | Text, one position after the other, against the reference | M | 2, 3a to 3e | Not started |
+| 5 | The prefill; the same bits from prefill, verification and decode | M | 4 | Not started |
+| 6 | `run`, `serve`, `doctor` | S | 5 | Not started |
+| 7 | The FP8 release | M | 6 | Not started |
+| 8 | The first run with released weights | S | 6, for FP8 also 7; a decision on the download | Not started |
+| 9 | Speed | L | 5; what comes first, 8 | Not started |
+| 10 | The draft head | M | 5 | Not started |
+| 11 | Images | M | 5 | Not started |
+| 12 | The F11 copies of the BF16 release | M | 6 | Not started |
+
+S, M and L compare the steps with each other. They are not dates. The numbers are the proposed order. [Section 7](#7-the-steps) says what each step holds.
+
+## 1. Goal and scope
+
+`stblarge run Qwen/Qwen4-35B-A3B` and `stblarge serve Qwen/Qwen4-35B-A3B` answer on a Mac as they do on a DGX Spark: text first, later also with the draft head and with images. The host code stays the engine's own, compiled for macOS, and the weights keep the bits of the release.
+
+**NemoChonk goes on running as it does now.** Both models are in the same library, and the engine chooses the recipe by the `model_type` in the checkpoint's config.json. This was tried for the plan: in a copy of the tree with this recipe registered too, NemoChonk's tests `reference`, `batches`, `prefill` and `drafts` pass (105 checks). The two models share the launchers and kernels of `stbl/metal/ops`, and step 3e changes three of these launchers: `router_sigmoid.mm`, `gemv_n.mm` and `head_screen.mm`. So NemoChonk's tests run after each step (section 8).
+
+Not in this plan:
+
+- Qwen3.8-Flash-Next (`qwen4_exp`), which runs the same recipe at other sizes. Its 4-bit releases need kernels of their own.
+- `serve --parallel` above 1, the cluster mode and `STBL_PF_FAST`.
+- The older copies `f12` and `f12res`. For this model `model.json` lists the `f11` ones.
+
+## 2. Which release: BF16 first, then FP8
+
+The engine runs the BF16 release: `stbl/models/qwen4_moe/model.json` names it, and the recipe reads this model in no other format. There is an official FP8 release too. Here are both, and between them the BF16 release with the copies that the engine makes of it on Linux:
+
+| | BF16 | BF16 with its F11 copies | FP8 |
+|---|---|---|---|
+| Repository | `Qwen/Qwen4-35B-A3B`, c93e56b | the same | `Qwen/Qwen4-35B-A3B-FP8`, 96ea0a8 |
+| The engine on Linux | runs it | runs it, the default once the copies are made | does not read it |
+| Download | 113.6 GB | 113.6 GB | 60.2 GB |
+| On the drive | 113.6 GB | 163 GB; about 264 GB must be free for the download and the conversion (README) | 60.2 GB |
+| The routed experts, with the draft head's | 66.0 GB | 46.8 GB | 33.0 GB |
+| One expert | 6.00 MiB | about 4.25 MiB | 3.00 MiB |
+| The n-gram table, which stays on the drive | 41.0 GB | 41.0 GB | 20.5 GB |
+| The other weights for text, in memory | 5.4 GiB | about 4.6 GiB | 5.4 GiB |
+| A token that finds none of its 320 experts in the cache reads | 1.88 GiB, 302 ms | 1.33 GiB, 214 ms | 0.94 GiB, 151 ms |
+| A cache of 10 GiB holds | 17% of the experts | 24% | 33% |
+| Reads for a token if all experts were used equally often | 252 ms | 164 ms | 101 ms |
+
+The last three rows are arithmetic with the 6.2 GiB/s of the measured Mac's SSD, which gives 6.0 to 6.2 for pieces of 1, 2 and 4 MiB. A cache of 10 GiB is an estimate for that Mac with about 21 GiB available. Real text is expected to use some experts more often than others, and then more of them are found in the cache than the last row assumes. How many is not known.
+
+**Only two things in the FP8 release are FP8:** the routed experts, as E4M3 codes with an fp32 scale for each block of 128 × 128, and the n-gram table, as E4M3 codes with one scale. The other 1,256 tensors of the BF16 release are in it under the same names, with the same types and shapes (the values were not compared). So the kernels of this plan serve both releases, except the products of the experts, the activation between them and the conversion of the table's rows.
+
+What FP8 still lacks, on every platform (from reading the code):
+
+- The recipe expects a layer's experts as two merged BF16 tensors. The FP8 release has three matrices for each expert, each with its scales. The engine reads that layout for GLM-5.3-Flash (`stbl/models/glm5_next/load.cu` and `experts.cu`), and has CUDA kernels for its products.
+- Officially, the input of each of these products is quantized to FP8 too, in groups of 128 values. Transformers 5.27.1 does so on a CUDA GPU or an XPU only. Without one it turns the weights into BF16 when it loads them. A reference on a Mac has to do this arithmetic itself.
+- There is no run of the engine on Linux to compare with.
+
+**Hence the order.** Steps 1 to 6 bring the text path up in BF16, on a small checkpoint with random weights and without any download. Step 7 adds FP8, and step 8 is the first run with released weights. For that run FP8 is the better choice on a Mac with 32 GiB: half the download, half the reading for each miss, and twice the share of the experts in the cache. BF16 remains the yardstick, because it can be compared with the official implementation and with the engine on Linux.
+
+## 3. The model in numbers
+
+| | |
+|---|---|
+| Layers | 40, each an attention and then a MoE. Three layers with linear attention (a gated delta net, which keeps a matrix and no past positions) are followed by one with sparse attention (an indexer chooses at most 2,051 past positions): 30 and 10 in all |
+| Streams | 4 of 2,048 values. Before each half of a layer they are mixed into one, and the half's output is written back into all four |
+| Experts | 256 in a layer, 8 of them for a position, and a shared one |
+| n-gram rows | The second layer adds 16 rows of a large table, chosen by the last 2 and the last 3 tokens: 4 KB for a position in BF16, 2 KB in FP8 |
+| Draft head | A layer with sparse attention and 256 experts of its own; up to 7 drafts at a time |
+| Images | A tower of 27 layers, 0.83 GiB |
+| State at `--ctx` 32768 | 0.89 GiB: 80 MB for each layer with sparse attention, the draft head's included, and 2.5 MB for each of the others (arithmetic) |
+
+What follows on the measured Mac:
+
+- **The GPU.** With every expert in memory it reads 6.2 GiB for a token in BF16 and 5.3 GiB in FP8. At the 344 GiB/s of a kernel that only reads, this takes 18 and 15 ms: at most about 55 and 65 tokens a second without drafts (arithmetic).
+- **The round trips.** The CPU looks at the router's choice once a layer: 40 times 0.15 ms, 6 ms for a token (arithmetic from docs/metal.md, section 3.5).
+- **The n-gram rows.** Reading the 16 rows of a token took 0.44 ms (median; 0.74 ms or more in one of ten), and the 80 rows of a pass of 5 positions 1.2 ms. This was measured with 16 threads that read blocks of 4 KiB past the page cache, at random places of 24.9 GiB of other files. With 32 threads the drive gave 196,000 rows a second, so a prefill of 4,096 positions waits about 0.3 s for its 65,536 rows. Through the page cache the rows came as fast, but each left 15 KiB there.
+- **The prefill.** A pass over a long prompt uses nearly every expert: 60 GiB of reads and 9.7 s in BF16, 30 GiB and 4.8 s in FP8 (arithmetic).
+- **Every expert in memory.** That takes about 39 GiB in FP8 and 69 GiB in BF16, with 1.5 GiB for buffers and without images (arithmetic). The cache is one Metal buffer. If other Macs allow the same shares of their memory as the measured one, 78% in all and 58% for one buffer, it takes a Mac with 64 GiB for FP8 and one with 128 GiB for BF16.
+
+## 4. What is there already
+
+- The CUDA runtime on Metal, the reader, the memory limits, the calibration, sessions and sampling: in use with NemoChonk.
+- The products of BF16 matrices with 1 to 8 columns, the embedding, the argmax, and the screens of the output head and of the draft head with their MXFP6 and MXFP4 copies.
+- The library functions that the text kernels call: exp, log1p, exp2 and 1/sqrt. Only sqrt is new.
+- The recipe's host code compiles and links for macOS as it is. This was tried in a copy of the tree with the recipe registered.
+- The converters of the F11 copies build on a Mac. Nothing was converted with them.
+
+## 5. What is missing
+
+With the recipe registered, 178 entry points (the C functions through which the host code starts its kernels) have no Metal version; without it there are 126. Most belong to other models, to the 4-bit releases or to forms that only CUDA has. From reading the recipe, text in BF16 needs 40 of them, and everything in this plan 63. Step 4 will show whether the list is complete, for a call of a missing one fails with its name.
+
+| Group | Entry points | Step |
+|---|---|---|
+| No kernel needed: sizes, forms that are off, settings that are only kept, a table made on the CPU (17) | `stbl_qw_shape_ok`, `_gdn_rec_row`, `_mxfp8_xq_bytes`, `_gate1_default`, `_gate1_on`, `_qsa_par_default`, `_qsa_par_on`, `_qsa_par_pf`, `_qsa_par_forget`, `_pf_xbatch_default`, `_pf_xbatch`, `_xpipe_forget`, `_shpipe_forget`; `stbl_router_softmax_set`, `stbl_hb_open`, `stbl_hb_close`, `stbl_rope_table_il` | 1 |
+| The mixing of the streams, the shared expert (7) | `stbl_qw_hc_norm`, `_hc_lowrank_act`, `_hc_mix`, `_hc_combine`, `_hc_combine_norm`, `_shared_act`, `_shared_gate` | 3a |
+| The linear attention (4) | `stbl_qw_gdn_conv`, `_gdn_prep`, `_gdn_rec`, `_gdn_out` | 3b |
+| The sparse attention and its indexer (6) | `stbl_qw_qk_post`, `_kv_write`, `_qsa_attn`, `_idx_post`, `_idx_pool`, `_idx_select` | 3c |
+| The n-gram rows (2) | `stbl_qw_ngram_bf16`, `_ple` | 3d |
+| The experts (3) | `stbl_qw_expert_bf16_gemv`, `stbl_swiglu2_bf16`, `stbl_moe_sum_wx` | 3e |
+| The prefill (1) | `stbl_qw_nvfp4_scatter` | 5 |
+| The draft head (2) | `stbl_qw_rms1p`, `stbl_bf16_to_f32_async` | 10 |
+| Images (15) | `stbl_qv_*` | 11 |
+| The F11 copies (6) | `stbl_gemv_f11`, `stbl_f11_decode`, `stbl_f11_cols`, `stbl_qw_f11w_m`, `_f11w_pair`, `_f11rd_cols` | 12 |
+
+Three more functions are not in the count, because on CUDA the shared launchers call them and not the host code: `stbl_rs_take`, the router's softmax, and `stbl_hb_gemv` and `stbl_hb_screen`, the output head in BF16. Metal's launchers have to ask them too (step 3e).
+
+## 6. Decisions
+
+| Question | Decision | Reason |
+|---|---|---|
+| Whose arithmetic? | The recipe's own table for BF16 releases, `kQwRoundHf`: what Transformers computes | It is what the engine runs on CUDA |
+| Which form of the sparse attention? | `sdpa`, the official default: keys in blocks of 128, the probabilities rounded to BF16 before the second product. Each product is a chain of fused operations over k = 0, 1, 2, … | In which order CUDA's tensor cores add is not documented. NemoChonk's image tower took the same way (docs/metal.md, step 4.3). The other form, `eager`, has no such product, but it rounds the scores to BF16, which the default does not |
+| In which order are sums added? | As in the CUDA kernel of the same name, also where two of them differ: `stbl_qw_hc_norm` and `stbl_qw_hc_combine_norm` add the same squares in two orders | The bits depend on it |
+| Ties in the output head | The logits are rounded to BF16, and of equal ones the lowest token id wins, as on CUDA. The screen keeps every row within one BF16 step and a margin for its own rounding | Metal cannot round in a given direction, which CUDA's screen uses |
+| Which model types? | `qwen4_moe` alone | `qwen4_exp` is not checked by this plan |
+| Where is the n-gram table? | On the drive (`STBL_QW_ENGRAM_MEM=0`), its rows read past the page cache | Where the recipe finds enough memory it would load the 41 GB into one buffer |
+| The RoPE table | Made on the CPU in double precision (`STBL_QW_ROPE_HOST=1`) | It is the same on every Mac |
+| Switches that choose between CUDA kernels | Off: `STBL_QW_GR_SEL`, `STBL_QW_F11_MERGE`, `STBL_QW_SHGU`, `STBL_QW_QSA_PAR`, `STBL_QW_PF_XBATCH` and `STBL_DIRECT_SLOT`, all on by default for this release | They change the speed on CUDA, not the results. `STBL_QW_GR_SEL` would also time kernels at each load |
+| The guess during a stall (`STBL_SPEC_PF`, on by default for this release) | Off until step 9 | NemoChonk has no such guess, so it has never run on a Mac |
+| The F11 copies | Neither made nor read on a Mac before step 12 | `run` and `serve` make them by default where the drive has room |
+
+## 7. The steps
+
+```mermaid
+flowchart LR
+    n1["1 Host side<br/>and switches"]
+    n2["2 Small checkpoint<br/>and reference"]
+    n3a["3a Mixing of<br/>the streams"]
+    n3b["3b Linear<br/>attention"]
+    n3c["3c Sparse attention<br/>and indexer"]
+    n3d["3d n-gram<br/>rows"]
+    n3e["3e Router, experts,<br/>output head"]
+    n4["4 Text, one position<br/>after the other"]
+    n5{{"5 Prefill;<br/>equal bits"}}
+    n6["6 run and serve"]
+    n7["7 The FP8<br/>release"]
+    n8{{"8 First run with<br/>released weights"}}
+    n9["9 Speed"]
+    n10["10 Draft head"]
+    n11["11 Images"]
+    n12["12 F11 copies"]
+    n1 --> n2
+    n2 --> n4
+    n3a --> n4
+    n3b --> n4
+    n3c --> n4
+    n3d --> n4
+    n3e --> n4
+    n4 --> n5
+    n5 --> n6
+    n6 --> n7
+    n6 --> n8
+    n7 --> n8
+    n5 --> n9
+    n8 --> n9
+    n5 --> n10
+    n5 --> n11
+    n6 --> n12
+    classDef kern fill:#fbe3e3,stroke:#c0504d,color:#111111
+    classDef text fill:#eee4f7,stroke:#7b5ea7,color:#111111
+    classDef more fill:#dff2f2,stroke:#2a8c8c,color:#111111
+    class n3a,n3b,n3c,n3d,n3e kern
+    class n1,n2,n4,n5,n6 text
+    class n7,n8,n9,n10,n11,n12 more
+```
+
+### Step 1: the host side (S)
+
+1. `stbl/core/registry.cu` registers `qwen4_moe` on macOS. The metal row of `stbl/backends.py` lists it only in step 6, so `run` and `serve` go on refusing it, while the tests open the library directly.
+2. The switches get the values of section 6, in `__APPLE__` blocks of the recipe's own files.
+3. The 17 entry points without a kernel answer. A form that Metal does not have is off.
+4. The n-gram rows are read past the page cache. `stbl/core/row_table.cu` can do so and does it for DeepSeek-V4.1 and Hy4-flash; this recipe does not ask for it.
+
+*Exit:* the library links, NemoChonk's tests pass as before, and `stbl/metal/test_cuda_build.py` finds the CUDA build unchanged.
+
+### Step 2: a small checkpoint and its reference (M)
+
+1. **The checkpoint** has five layers (linear, linear with n-gram rows, linear, sparse, linear) and the draft head's, in the release's shapes, with random weights, few tokens and a small table. The loader takes 256 experts in a layer and no fewer, which is 1.5 GiB a layer. To save space on the drive, the experts of all layers are to be clones of one file (APFS), with a block of each expert changed, so that no two experts are alike. Tried with plain files: five clones of a file of 1.5 GiB, with 4 KiB changed in each of their 256 experts, took 18 MiB more.
+2. **The reference** is Transformers' own `qwen4_moe` on the CPU; version 5.27.1 has it. It was tried for this plan with these five layers, 32 experts and random weights. One forward of 200 positions took 2.2 s. One position at a time took 1.7 s each, nearly all of it in `torch.conv1d` on BF16, so the reference is to compute this one sum itself.
+3. **How close is close enough?** In the same trial the official code was compared with itself. Its form for many positions and its form for one gave streams that differed after five layers by 0.9% of their standard deviation on average and by 8% at most. Its two forms of the attention chose another token at 7 of 200 positions. With random weights the best logits lie close together. So the test compares the streams layer by layer, each layer of the reference starting from the engine's streams, as NemoChonk's does.
+
+*Exit:* the engine loads the checkpoint, the weights in memory are the file's byte for byte (as `stbl/metal/test_weights.cpp` checks for NemoChonk), and the reference runs on it.
+
+### Step 3: the kernels (3a to 3e)
+
+Each group is a `.metal` file and its launcher beside the `.cu` file of the same name. Its tests compare every output with the same arithmetic in numpy, bit for bit, as NemoChonk's do. The groups do not wait for each other or for step 1.
+
+- **3a, the mixing of the streams and the shared expert (M).** 7 entry points of `kernels_hc.cu` and `kernels_misc.cu`: norms over the 8,192 values of the four streams, the gates, and the write-back.
+- **3b, the linear attention (M).** 4 entry points of `kernels_gdn.cu`: a convolution over 4 positions, and a recurrence that updates 32 matrices of 128 × 128 at each position. The positions that a pass keeps go into the matrices only with the next pass, so that rejected drafts leave no trace.
+- **3c, the sparse attention and its indexer (L).** 6 entry points of `kernels_qsa.cu`. The indexer scores groups of 4 positions and takes the best 512 and the rest at the end; of equal groups the earlier wins. The attention kernel takes 38,784 bytes of shared memory on CUDA (counted in the source), and Metal allows 32 KiB of threadgroup memory. So Metal's takes fewer rows at a time, which changes no result.
+- **3d, the n-gram rows (S).** 2 entry points of `kernels_ple.cu`: the rows become a vector, which goes through a gate and a convolution over the positions 0, 3, 6 and 9 back.
+- **3e, the router, the experts and the output head (M).** The softmax over 256 experts, the products of up to 16 experts with 1 to 8 columns each, their activation and their sum, and the output head with its rounding to BF16 (`router_softmax.cu`, `swiglu_bf16.cu`, `moe_sum_w.cu` and `head_bf16.cu` of `stbl/ops`, and the recipe's `kernels_bf16x.cu`).
+
+*Exit*, for each group: its tests pass, and it is written here how many faults, put into copies of the code on purpose, they find.
+
+### Step 4: text (M)
+
+Without the draft head (`STBL_DSPARK=0`), without images, and with the switches of section 6. `STBL_DUMP` writes the streams after each layer. They, the chosen experts and the logits are compared with the reference. Then 1 to 8 positions at once are compared with one at a time, also after positions were taken back.
+
+*Exit:* each layer is as near to the reference as the reference is to itself, and all the ways to feed the same tokens give the same bits.
+
+### Step 5: the prefill (M)
+
+The engine's layer-wise prefill computes the experts with the decode kernels when CUDA's batched form is off. It needs one more kernel, which copies rows. Two things are new here. The linear attention takes up to 256 positions in one launch, so its longest threadgroup is timed against the limit of 3 ms (docs/metal.md, Phase 0 item 7). And the tests need texts of more than 2,051 positions, for only from there on does the indexer leave any out.
+
+*Exit:* prefill, verification and decode give the same bits for the same positions, whatever the batch, and so does a state that was saved and loaded.
+
+### Step 6: `run`, `serve` and `doctor` (S)
+
+1. The metal row of `stbl/backends.py` lists `qwen4_moe`.
+2. `run` and `serve` do not make the F11 copies on a Mac.
+3. A release in a format that the engine does not read is refused before its download. Today it is not: the FP8 release has the same `model_type`, and `model_registry.entry` takes its config.json for this model. From reading the code, `run` would then download 60 GB, and the load would fail.
+4. The small checkpoint gets a tokenizer in the release's form, so that the tests can start `run` and `serve`.
+
+*Exit:* both answer with the tokens that the engine's logits give, greedy and sampled, in several conversations by turns and after a restart.
+
+### Step 7: the FP8 release (M)
+
+1. The recipe reads its experts as GLM-5.3-Flash's are read. In every layer but the first, and in the draft head, the three matrices of an expert follow each other in the file, so one read of 3 MiB can take them. The scales stay in memory: 768 bytes for an expert, 8 MB in all.
+2. The kernels: the input in groups of 128 values (`stbl_act_quant_b128`), the products over blocks of 128 (`stbl_gemv_fp8b_cols`), the activation with its quantization (`stbl_glm_swiglu_q`), and the rows of the table times their scale. The nearest thing on Metal is NemoChonk's MXFP8 products, which have the same codes in blocks of 32.
+3. `model.json` gets a variant for `quant_method` `fp8`, as DeepSeek-V4.1's has.
+4. The reference gets this arithmetic in PyTorch.
+
+*Exit:* the tests of steps 4 to 6 pass with a small FP8 checkpoint.
+
+### Step 8: the first run with released weights (S)
+
+It needs the download, 60 GB for FP8 or 114 GB for BF16, and a decision to make it. It measures what random weights cannot show: how many experts are found in the cache, the tokens per second, and the memory pressure. It also shows whether the answers make sense. The comparison of BF16 with the official implementation (docs/metal.md, step E3b) needs reference files from a DGX Spark.
+
+### Step 9: speed (L)
+
+Step 8 decides what comes first. The candidates:
+
+- **The reads**, most of a token's time on a Mac with 32 GiB. The engine reads the next layer's experts ahead, and during a stall it guesses them (`STBL_SPEC_PF`): both are to be measured here.
+- **The round trips**, 6 ms for a token. Step 5.1 of docs/metal.md starts NemoChonk's routers before the attention. Here that is not possible, because the router reads a mix that is made after the attention. A lookup of the cache on the GPU is the alternative.
+- **The products**, at the bar of docs/metal.md: 70% of the rate of a kernel that only reads.
+- **The prefill's products** on the GPU's matrix functions, as in step 5.3 there.
+- **The draft rule's first prices**, which come from a DGX Spark, as in step 5.5 there.
+
+### Step 10: the draft head (M)
+
+Its layer runs with the kernels of step 3 and the two of section 5. The copies of the output head that its screens read have Metal versions already.
+
+*Exit:* the same tokens and logits with and without drafts, whatever the settings.
+
+### Step 11: images (M)
+
+The 15 entry points of the tower and of the positions that an image takes. Its attention kernels hold at most 24.6 KB of threadgroup memory (counted in the source), so they fit.
+
+*Exit:* each stage of the tower against Transformers' own, and a text with images gives the same bits however it is fed.
+
+### Step 12: the F11 copies (M)
+
+F11 stores the BF16 values in about 11 bits without loss. It is for those who want the bits of the BF16 release with fewer reads; FP8 reads less.
+
+*Exit:* the same bits with the copies as without them.
+
+## 8. How each step is checked
+
+As in [docs/metal.md, section 7](metal.md#7-how-each-step-is-checked). What is particular to this model:
+
+| What | Check |
+|---|---|
+| A kernel | Against numpy, bit for bit, in the release's shapes, with 1 to 8 columns and with zeros, the largest and the smallest values |
+| The small model | Layer by layer against Transformers' own code on the CPU, within what that code differs from itself |
+| The Mac build with itself | The same bits from prefill, verification and decode, below and above 2,051 positions |
+| FP8 | All 256 codes; the quantization of the inputs against numpy; the model against a reference of our own |
+| NemoChonk | Its tests pass unchanged after each step, for the two models share `stbl/metal/ops` |
+| The CUDA build | `stbl/metal/test_cuda_build.py` |
+
+## 9. Risks
+
+| Risk | What is known | What is done about it |
+|---|---|---|
+| The reads take most of the time on a Mac with 32 GiB | 101 to 252 ms for a token if all experts were used equally often (section 2). The share that real text finds in the cache is not known | FP8 before the first real run; step 8 measures before step 9 tunes |
+| The attention does not have CUDA's bits | The order in CUDA's tensor cores is not documented | The comparison with the official code, as for NemoChonk's image tower |
+| Threadgroup memory of 32 KiB | One text kernel asks for more on CUDA; the others that are to be written, the products aside, for at most about 5 KB (from the source) | Fewer rows at a time |
+| A test with random weights hides an error | The official code itself chooses another token at 7 of 200 positions | The streams are compared layer by layer; the kernels bit for bit |
+| Nothing to compare the FP8 release with | The engine does not read it on Linux, and Transformers computes it on a CUDA GPU or an XPU only | A reference of our own; question 2 |
+| The guess during a stall has never run on a Mac | It uses a second stream of launches. `stbl/metal/test_streams.cpp` tests such streams, but no model has used them for it | Off until step 9, then the same bits with and without it |
+
+## 10. Open questions
+
+1. Which release is downloaded for step 8, and when? The recommendation for a Mac with 32 GiB is FP8, 60 GB.
+2. May the recipe read the FP8 release on macOS alone, or is it to run on CUDA too? The second needs someone with a DGX Spark.
+3. Is step 12 still wanted once FP8 runs? The F11 copies keep the bits of the BF16 release, but take 163 GB on the drive with it and read 1.4 times as much as FP8 for each miss.
+
+## 11. Proposed files
+
+```
+stbl/models/qwen4_exp/
+  kernels_hc.*, kernels_misc.*, kernels_gdn.*, kernels_qsa.*, kernels_ple.*, kernels_bf16x.*
+                         .metal and .mm files beside the .cu files of these names (steps 3a to 3e)
+  kernels_nvfp4.*        the kernel of step 5
+  kernels_*.mm           the answers of step 1, by the names of their .cu files
+  kernels_vision.*       there already with one kernel; the tower's come in step 11
+stbl/models/glm5_next/kernels_misc.*
+                         the activation of step 7
+stbl/metal/ops/          router_softmax.*, swiglu_bf16.*, moe_sum_w.*, head_bf16.* (step 3e), gemv_fp8_b128.* (step 7), gemv_f11.* (step 12)
+stbl/metal/small_qwen.py, test_qwen_kernels.py, test_qwen_model.py
+                         the small checkpoint and the tests
+ref/                     the reference of step 2
+```
+
+The Makefile's Darwin branch takes in every `.metal` and `.mm` file of these directories already.
