@@ -1,6 +1,7 @@
 // The host side of Qwen4-35B-A3B on macOS (docs/qwen4-metal.md, step 1): the recipe takes the release's configuration and sets the switches that
 // have another value on macOS, for its load alone; a form without a Metal version is off, and an error when it is asked for; the shared
-// kernels ask whether a stream's router takes the softmax and whether a matrix is an output head with BF16 logits.
+// kernels ask whether a stream's router takes the softmax and whether a matrix is an output head with BF16 logits. Also that the recipe's own
+// kernels refuse another width, and the forms of the 4-bit checkpoint (step 3).
 //   python3 stbl/metal/test_programs.py qwen    builds this program and runs it
 #include "model.cu"  // the recipe is in its anonymous namespace
 
@@ -140,6 +141,33 @@ std::vector<float> get(const float *p, size_t n, cudaStream_t st = nullptr) {
     return v;
 }
 
+void test_refused() {
+    float *p = dev(std::vector<float>(4 * 2560));
+    const uint16_t *w = (const uint16_t *)p;
+    struct Entry {
+        const char *name;
+        int mode;  // Transformers' form
+        std::function<void(int dim, int mode)> call;
+        bool dim = true;  // whether it takes the width
+    };
+    std::string taken;
+    for (const Entry &e : std::vector<Entry>{
+             {"stbl_qw_hc_norm", 1, [&](int d, int f) { stbl_qw_hc_norm(p, p, w, 1, d, f, nullptr); }},
+             {"stbl_qw_hc_lowrank_act", 1, [&](int, int f) { stbl_qw_hc_lowrank_act(p, p, 1, 256, f, nullptr); }, false},
+             {"stbl_qw_hc_mix", 1, [&](int d, int f) { stbl_qw_hc_mix(p, nullptr, p, p, nullptr, 1, d, f, nullptr); }},
+             {"stbl_qw_hc_combine", 2, [&](int d, int f) { stbl_qw_hc_combine(p, p, p, p, 1, d, f, nullptr); }},
+             {"stbl_qw_hc_combine_norm", 2, [&](int d, int f) { stbl_qw_hc_combine_norm(p, p, p, p, p, w, 1, d, f, 0, nullptr); }},
+             {"stbl_qw_shared_act", 1, [&](int, int f) { stbl_qw_shared_act(p, p, p, 1, 512, f, nullptr); }, false},
+             {"stbl_qw_shared_gate", 1, [&](int d, int f) { stbl_qw_shared_gate(p, p, p, 1, d, f, nullptr); }},
+         }) {
+        const std::string form = error([&] { e.call(2048, 0); }), width = e.dim ? error([&] { e.call(2560, e.mode); }) : form;
+        const bool right = error([&] { e.call(2048, e.mode); }).empty() && has(form, e.name) && has(form, "BF16") && width == form;
+        if (!right) taken += std::string(e.name) + " ";
+    }
+    CK(cudaDeviceSynchronize());
+    say("the recipe's kernels refuse the 4-bit checkpoint's forms and another width", taken.empty(), taken);
+}
+
 void test_softmax() {
     cudaStream_t a, b;
     for (cudaStream_t *st : {&a, &b}) CK(cudaStreamCreateWithFlags(st, cudaStreamNonBlocking));
@@ -234,6 +262,7 @@ int main(int argc, char **argv) {
     try {
         test_forms(argv[1]);
         test_config(argv[1]);
+        test_refused();
         test_softmax();
         test_head();
     } catch (const std::exception &e) {

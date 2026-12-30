@@ -277,6 +277,15 @@ def rsqrtf(x):
     return (1 / np.sqrt(flush(np.asarray(x, np.float32)).astype(np.float64))).astype(np.float32)
 
 
+def sigmoid(x):
+    """torch's sigmoid and silu as the kernels compute them"""
+    return flush(1 / (1 + expf(-x)))
+
+
+def silu(x):
+    return flush(x / (1 + expf(-x)))
+
+
 def warp_sum(v):
     """The sum of 32 lanes (the last axis) as ops/common.cuh's warp_sum adds them: those 16 apart first, then 8, 4, 2 and 1."""
     for o in (16, 8, 4, 2, 1):
@@ -327,6 +336,23 @@ def floats(*shape, lo=-8, hi=4):
     return values(*shape, lo=lo, hi=hi) * rng.uniform(1, 2, shape).astype(np.float32)
 
 
+def rows(n, d):
+    """n rows of BF16 values. Of five in a row the first is an ordinary one, then come zeros, a single value, numbers whose squares are
+    large, and numbers whose squares are 0 to the GPU."""
+    x = values(n, d)
+    x[1::5] = 0
+    x[2::5, np.arange(d) != d // 2] = 0
+    x[3::5] *= np.float32(2.0**40)
+    x[4::5] *= np.float32(2.0**-70)
+    return x
+
+
+def middles(*shape):
+    """Numbers of 1 to 256 in the middle of two BF16 values. A result that comes beside one shows the last bit of the arithmetic before
+    the rounding to BF16, which hides it in all but one of 65,536 others."""
+    return np.ldexp(rng.integers(128, 256, shape) + 0.5, rng.integers(-7, 1, shape))
+
+
 def take_back(w, minus=np.negative):
     """The second half of every other row of a matrix becomes the first one with the signs changed. With twice() of the columns each lane
     then takes away what it added, and only the rounding errors of the additions are left: they show their order, and each fma."""
@@ -352,6 +378,8 @@ def paired(lanes=32):
 
 # ---- results ----
 
+HALF = 2.0**-8 * 1.0001  # half a unit of BF16, relative, and the float32 arithmetic before the rounding
+TINY = 2.0**-126 / HALF  # with it as the least scale an error of 2^-126 is allowed: smaller results are 0
 _failed = 0
 
 
@@ -394,6 +422,17 @@ def near(name, got, want, tol, scale=None):
     err = np.abs(got - want)
     worst = float(np.max(err / (np.maximum(np.max(np.abs(want)), 1e-300) if scale is None else scale))) if got.size else 0.0
     return say(name, bool(worst <= tol), f"the largest error is {worst:.2e}, allowed {tol:.1e}")
+
+
+def norm64(x, w, eps):
+    """The rows of x over their root mean square, times w, in double"""
+    x = np.asarray(x, np.float64)
+    return x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * w
+
+
+def relative(name, out, want):
+    """Each value within the rounding of its own to BF16"""
+    near(name, out, want, HALF, np.maximum(np.abs(want), TINY))
 
 
 def product(name, got, w, x, scale=1):

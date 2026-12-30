@@ -11,25 +11,6 @@ XArgs = struct("Ml5XArgs", [("w", ctypes.c_uint64 * 16), ("s", ctypes.c_uint64 *
 SumW = struct("Ml5SumW", [("w", ctypes.c_float * 128)])
 XpfArgs = struct("Ml5XpfArgs", [("w", ctypes.c_uint64 * 64), ("s", ctypes.c_uint64 * 64), ("q0", ctypes.c_int * 64), ("cnt", ctypes.c_int * 64),
                                 ("x", ctypes.c_uint64), ("xrow", ctypes.c_uint64), ("ldx", ctypes.c_int), ("y", ctypes.c_uint64), ("ldy", ctypes.c_int)])
-HALF = 2.0**-8 * 1.0001  # half a unit of BF16, relative, and the float32 arithmetic before the rounding
-TINY = 2.0**-126 / HALF  # with it as the least scale an error of 2^-126 is allowed: smaller results are 0
-
-
-def rows(n, d):
-    """n rows of BF16 values. Of five in a row the first is an ordinary one, then come zeros, a single value, numbers whose squares are
-    large, and numbers whose squares are 0 to the GPU."""
-    x = values(n, d)
-    x[1::5] = 0
-    x[2::5, np.arange(d) != d // 2] = 0
-    x[3::5] *= np.float32(2.0**40)
-    x[4::5] *= np.float32(2.0**-70)
-    return x
-
-
-def middles(*shape):
-    """Numbers of 1 to 256 in the middle of two BF16 values. A result that comes beside one shows the last bit of the arithmetic before
-    the rounding to BF16, which hides it in all but one of 65,536 others."""
-    return np.ldexp(rng.integers(128, 256, shape) + 0.5, rng.integers(-7, 1, shape))
 
 
 def column(k):
@@ -230,10 +211,6 @@ def test_act():
 
 H, K, V, C = 24, 128, 64, 16896  # heads, the width of a key and of a value; the convolution's channels (q | k | v)
 VALS, DECAY, REC = 3 * K, 3 * (K + V), 3 * (K + V) + 4  # a head's record: 3 keys, 3 values, the decay, 3 betas
-
-
-def silu(x):
-    return flush(x / (1 + expf(-x)))
 
 
 def silu_inverse(y):
@@ -735,15 +712,6 @@ def rms(x, eps):
 
 def norm(x, w, eps):
     return bf16r(x * rms(x, eps) * w)
-
-
-def norm64(x, w, eps):
-    x = np.asarray(x, np.float64)
-    return x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * w
-
-
-def relative(name, out, want):
-    near(name, out, want, HALF, np.maximum(np.abs(want), TINY))
 
 
 def test_read():
