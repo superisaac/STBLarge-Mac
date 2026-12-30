@@ -44,4 +44,29 @@ inline float bfly_block_sum(float v, threadgroup float *sh) {
         UNROLL for (int i = 0; i < n; i++) s[i] = s[2 * i] + s[2 * i + 1];
     return s[0];
 }
+
+// 1 / rms from the sum of a stream's squares: torch's mean, which is the sum times fp32(1 / 2048), then + eps and rsqrt
+inline float inv_rms(float ss) { return rsqrtf(ss * (1.f / kDim) + 1e-6f); }
+
+// What a thread of a block of 256 has of a stream's values: the columns thread + 256 i. The pointers lead to the first of them.
+struct StreamCols {
+    float v[kDim / 256];
+};
+inline StreamCols stream_load(device const float *p) {
+    StreamCols x;
+    UNROLL for (int i = 0; i < kDim / 256; i++) x.v[i] = p[256 * i];
+    return x;
+}
+inline void stream_store(device float *p, StreamCols x) {
+    UNROLL for (int i = 0; i < kDim / 256; i++) p[256 * i] = x.v[i];
+}
+// The stream's norm bf16(x r (1 + w)), r = 1 / rms. sh: a float for each warp
+inline StreamCols stream_norm(StreamCols x, device const ushort *w, threadgroup float *sh) {
+    float f[kDim / 256], ss = 0.f;
+    UNROLL for (int i = 0; i < kDim / 256; i++) f[i] = 1.f + bfw(w[256 * i]);
+    UNROLL for (int i = 0; i < kDim / 256; i++) ss += x.v[i] * x.v[i];
+    const float r = inv_rms(bfly_block_sum<8>(ss, sh));
+    UNROLL for (int i = 0; i < kDim / 256; i++) x.v[i] = bf16r(x.v[i] * r * f[i]);
+    return x;
+}
 #endif

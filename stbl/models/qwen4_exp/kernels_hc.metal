@@ -3,10 +3,7 @@
 // order of additions; metal/ops/common.h says what differs between the two. kernels_hc.mm launches them.
 #include "models/qwen4_exp/kq_dense_dev.h"
 
-// 1 / rms from the sum of a stream's squares: torch's mean, which is the sum times fp32(1 / 2048), then + eps and rsqrt
-inline float inv_rms(float ss) { return rsqrtf(ss * (1.f / kDim) + 1e-6f); }
-
-// N = bf16(x r (1 + w)) of each stream. Block (stream, position), 256 threads, each with the columns thread + 256 i.
+// N = the norm of each stream. Block (stream, position), 256 threads.
 struct HcNormArgs {
     device float *N;
     device const float *X;
@@ -14,13 +11,8 @@ struct HcNormArgs {
 };
 kernel void kq_hc_norm(constant HcNormArgs &a [[buffer(0)]]) {
     threadgroup float sh[8];
-    const int s = blockIdx.x, t = threadIdx_x();
-    const size_t row = ((size_t)blockIdx.y * kHc + s) * kDim + t;
-    float v[kDim / 256], w[kDim / 256], ss = 0.f;
-    UNROLL for (int i = 0; i < kDim / 256; i++) v[i] = a.X[row + 256 * i], w[i] = bfw(a.w[s * kDim + t + 256 * i]);
-    UNROLL for (int i = 0; i < kDim / 256; i++) ss += v[i] * v[i];
-    const float r = inv_rms(bfly_block_sum<8>(ss, sh));
-    UNROLL for (int i = 0; i < kDim / 256; i++) a.N[row + 256 * i] = bf16r(v[i] * r * (1.f + w[i]));
+    const size_t c = blockIdx.x * kDim + threadIdx_x(), at = (size_t)blockIdx.y * kHc * kDim + c;
+    stream_store(a.N + at, stream_norm(stream_load(a.X + at), a.w + c, sh));
 }
 
 // a = silu(bf16(d / 4))

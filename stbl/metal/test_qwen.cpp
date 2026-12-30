@@ -188,6 +188,11 @@ void test_refused() {
                   stbl_qw_qsa_attn(out, in, in, in, in, one, one, 0, 1, i == 1 ? 24 : 16, i == 2, i == 3 ? 1 : 2, i == 4, 1, nullptr, nullptr,
                                    i == 5 ? 0 : -1, 0);
               }},
+             {"stbl_qw_ple", 3,
+              [&](int i) {
+                  stbl_qw_ple(out, out + 8192, in, w, w, w, w, out + 16384, 17, 0, 1, 1, i == 1 ? 2560 : 2048, i != 2, nullptr, i == 3 ? 0 : -1, 0);
+              }},
+             {"stbl_qw_ngram_bf16", 1, [&](int i) { stbl_qw_ngram_bf16(out, w, 1, i == 1 ? 2560 : 2048, nullptr); }},
          }) {
         bool right = error([&] { e.call(0); }).empty();
         for (int i = 1; i <= e.wrong; i++) {

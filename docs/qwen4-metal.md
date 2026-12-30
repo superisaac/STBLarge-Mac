@@ -1,7 +1,7 @@
 <!-- docs/qwen4-metal.zh-CN.md is this page in 简体中文: change them together. -->
 # Qwen4-35B-A3B on Metal: the plan
 
-This is the plan to run Qwen4-35B-A3B (`qwen4_moe`) on Apple-silicon Macs: step 6.1 of [docs/metal.md](metal.md) for one model. What that file says about the port (the CUDA runtime on Metal, the reader, the memory, the rules of CONTRIBUTING, how a kernel is checked) holds here too and is not repeated. **Only steps 1, 2 and 3a to 3c are built so far.** Today the engine on a Mac runs NemoChonk alone (that file calls it M1), and `run` and `serve` refuse this model with an error.
+This is the plan to run Qwen4-35B-A3B (`qwen4_moe`) on Apple-silicon Macs: step 6.1 of [docs/metal.md](metal.md) for one model. What that file says about the port (the CUDA runtime on Metal, the reader, the memory, the rules of CONTRIBUTING, how a kernel is checked) holds here too and is not repeated. **Only steps 1, 2 and 3a to 3d are built so far.** Today the engine on a Mac runs NemoChonk alone (that file calls it M1), and `run` and `serve` refuse this model with an error.
 
 **The plan starts from the BF16 release, not from the FP8 one.** [Section 2](#2-which-release-bf16-first-then-fp8) says why, and why FP8 comes soon after.
 
@@ -14,7 +14,7 @@ Each number says where it comes from. "The measured Mac" is an Apple M2 Max with
 | 3a | Kernels: the mixing of the streams, the shared expert | M | — | Done |
 | 3b | Kernels: the linear attention | M | — | Done |
 | 3c | Kernels: the sparse attention and its indexer | L | — | Done |
-| 3d | Kernels: the n-gram rows | S | — | Not started |
+| 3d | Kernels: the n-gram rows | S | — | Done |
 | 3e | Kernels: the router, the experts in BF16, the output head | M | — | Not started |
 | 4 | Text, one position after the other, against the reference | M | 2, 3a to 3e | Not started |
 | 5 | The prefill; the same bits from prefill, verification and decode | M | 4 | Not started |
@@ -100,7 +100,7 @@ What follows on the measured Mac:
 
 ## 5. What is missing
 
-When the recipe was registered, 178 entry points (the C functions through which the host code starts its kernels) had no Metal version; without it there were 126. Step 1 wrote 16 of them and step 3 has written 17 so far, so 145 are left. Most belong to other models, to the 4-bit releases or to forms that only CUDA has. From reading the recipe, text in BF16 needs 40 of the 178, and everything in this plan 63. Step 4 will show whether the list is complete, for a call of a missing one fails with its name.
+When the recipe was registered, 178 entry points (the C functions through which the host code starts its kernels) had no Metal version; without it there were 126. Step 1 wrote 16 of them and step 3 has written 19 so far, so 143 are left. Most belong to other models, to the 4-bit releases or to forms that only CUDA has. From reading the recipe, text in BF16 needs 40 of the 178, and everything in this plan 63. Step 4 will show whether the list is complete, for a call of a missing one fails with its name.
 
 | Group | Entry points | Step |
 |---|---|---|
@@ -108,7 +108,7 @@ When the recipe was registered, 178 entry points (the C functions through which 
 | The mixing of the streams, the shared expert (7) | `stbl_qw_hc_norm`, `_hc_lowrank_act`, `_hc_mix`, `_hc_combine`, `_hc_combine_norm`, `_shared_act`, `_shared_gate` | 3a, done |
 | The linear attention (4) | `stbl_qw_gdn_conv`, `_gdn_prep`, `_gdn_rec`, `_gdn_out` | 3b, done |
 | The sparse attention and its indexer (6) | `stbl_qw_qk_post`, `_kv_write`, `_qsa_attn`, `_idx_post`, `_idx_pool`, `_idx_select` | 3c, done |
-| The n-gram rows (2) | `stbl_qw_ngram_bf16`, `_ple` | 3d |
+| The n-gram rows (2) | `stbl_qw_ngram_bf16`, `_ple` | 3d, done |
 | The experts (3) | `stbl_qw_expert_bf16_gemv`, `stbl_swiglu2_bf16`, `stbl_moe_sum_wx` | 3e |
 | The prefill (1) | `stbl_qw_nvfp4_scatter` | 5 |
 | The draft head (2) | `stbl_qw_rms1p`, `stbl_bf16_to_f32_async` | 10 |
@@ -206,7 +206,7 @@ Each group is a `.metal` file and its launcher beside the `.cu` file of the same
 - **3a, the mixing of the streams and the shared expert (M). Done.** 7 entry points of `kernels_hc.cu` and `kernels_misc.cu`: norms over the 8,192 values of the four streams, the gates, and the write-back. `kq_dense_dev.h` has what the recipe's kernels share. Its sums add neighbouring threads first, as CUDA's kernels for this model do, and not those 16 apart, as NemoChonk's do. The kernels are made for the sizes of this model and for the forms that follow Transformers, and a call that asks for others is an error. *Checked:* `stbl/metal/test_qwen_kernels.py` compares every output with numpy, for up to 512 positions, and also with the formula in double precision. Some of its inputs are made to show the last bit of a sum and the order of its additions, which the rounding to BF16 hides otherwise. The tests find all of the 49 faults that change a result and were put into copies of the code on purpose.
 - **3b, the linear attention (M). Done.** 4 entry points of `kernels_gdn.cu`: a convolution over 4 positions, the record of what a position does to 32 matrices of 128 × 128, the recurrence that updates these matrices position by position, and the gate behind it. The positions that a pass keeps go into the matrices only with the next pass, so that rejected drafts leave no trace. *Checked:* like 3a, the convolution for up to 40 positions, the records and the gate for up to 200, and the recurrence for up to 8 positions of the pass before and 37 new ones. The tests find all of the 56 faults that were put into copies of the code on purpose.
 - **3c, the sparse attention and its indexer (L). Done.** 6 entry points of `kernels_qsa.cu`. The indexer scores groups of 4 positions and takes the best 512 and the rest at the end; of equal groups the earlier wins. The attention kernel takes 38,784 bytes of shared memory on CUDA (counted in the source), and Metal allows 32 KiB of threadgroup memory. Metal's takes 13,412 bytes: a threadgroup works for one query head at one position, and reads the keys and the values where they lie in the cache. So the 8 heads that share keys and values each read them for themselves; what that costs is for steps 5 and 9 to measure, and another division of the work would change no bit. *Checked:* like 3a, at positions up to 32,767: the choice among up to 8,192 groups, with scores that are equal or 0, and the attention over 1 to 2,051 keys. Products that cancel each other show the order in which it adds. The tests find all of the 80 faults that were put into copies of the code on purpose.
-- **3d, the n-gram rows (S).** 2 entry points of `kernels_ple.cu`: the rows become a vector, which goes through a gate and a convolution over the positions 0, 3, 6 and 9 back.
+- **3d, the n-gram rows (S). Done.** 2 entry points of `kernels_ple.cu`: the rows become a vector, which goes through a gate and a convolution over the positions 0, 3, 6 and 9 back. *Checked:* like 3a, for up to 20 positions in one call, which the launcher divides so that no position overwrites a row of the ring that an earlier one still reads, and the gate for up to 200. The tests find all of the 37 faults that were put into copies of the code on purpose.
 - **3e, the router, the experts and the output head (M).** The softmax over 256 experts, the products of up to 16 experts with 1 to 8 columns each, their activation and their sum, and the output head with its rounding to BF16 (`router_softmax.cu`, `swiglu_bf16.cu`, `moe_sum_w.cu` and `head_bf16.cu` of `stbl/ops`, and the recipe's `kernels_bf16x.cu`).
 
 *Exit*, for each group: its tests pass, and it is written here how many faults, put into copies of the code on purpose, they find.
@@ -306,10 +306,9 @@ As in [docs/metal.md, section 7](metal.md#7-how-each-step-is-checked). What is p
 
 ```
 stbl/models/qwen4_exp/
-  kernels_hc.*, kernels_misc.*, kernels_gdn.*, kernels_qsa.*
-                         there already: .metal and .mm files beside the .cu files of these names (steps 3a to 3c)
-  kernels_ple.*, kernels_bf16x.*
-                         those of steps 3d and 3e
+  kernels_hc.*, kernels_misc.*, kernels_gdn.*, kernels_qsa.*, kernels_ple.*
+                         there already: .metal and .mm files beside the .cu files of these names (steps 3a to 3d)
+  kernels_bf16x.*        that of step 3e
   kq_dense_dev.h         there already: what these kernels share
   kernels_nvfp4.*        the kernel of step 5
   kernels_off.mm         there already: the forms that are off (step 1)

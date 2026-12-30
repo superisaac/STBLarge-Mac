@@ -616,5 +616,118 @@ def test_qsa_attn():
         run(f"to the last bit, {where}", p, [tok], q, np.full((1, QH, QD), 30, np.float32), K, V, double=False)
 
 
+# ---- the n-gram layer ----
+
+RING_U = 17  # rows of the convolution's ring: 9 positions back and 8 of a pass
+
+
+def through(X, key, val, wk, wq):
+    """What the streams' gates let through of the values: [n][4][D]"""
+    p, dot = bf16r(flush(norm(key, wk, COLUMNS) * norm(X, wq, COLUMNS))), np.float32(0)
+    for at in COLUMNS:
+        dot = flush(dot + p[..., at])
+    g = bf16r(flush(bf16r(bfly_sum(dot)) * (1 / np.float32(D**0.5))))
+    root = bf16r(np.sqrt(np.maximum(np.abs(g), bf16r(np.float32(1e-6)))))
+    return bf16r(flush(bf16r(sigmoid(root * np.sign(g)))[..., None] * val[:, None]))
+
+
+def through_in_double(X, key, val, wk, wq):
+    """The same in double: the middle of what it may be, and how far it may be off. Where the product is small its root shows every error."""
+    k, q = (norm64(x, 1 + w.astype(np.float64), 1e-6) for x, w in ((key, wk), (X, wq)))
+    g, off = (k * q).sum(-1) / D**0.5, 12 * HALF * np.sqrt((k * q * k * q).sum(-1) / D) + 3 * HALF * np.abs((k * q).sum(-1)) / D**0.5
+    lo, hi = (sigmoid64(np.sign(x) * np.sqrt(np.maximum(np.abs(x), 1e-6)))[..., None] for x in (g - off, g + off))
+    return (lo + hi) / 2 * val[:, None], ((hi - lo) / 2 + 3 * HALF * hi) * np.abs(val[:, None])
+
+
+def test_ple():
+    wk, wq, wu = (values(HC, D, lo=-8, hi=1) for _ in range(3))
+    w = values(HC * D, 4, lo=-3, hi=1)
+    ring, U = room((RING_U, HC, D)), np.zeros((9, HC, D), np.float32)  # (positions -9 .. -1)
+    ring.np[...] = 1e3  # (so that a read of a row that nobody wrote shows)
+    weights = [dev(bf16(x)) for x in (wk, wq, wu, w)]
+
+    def run(X, key, val, p0):
+        n = len(X)
+        x, v = room(X.shape), room(X.shape)
+        x.np[...], v.np[...] = X, key
+        lib.stbl_qw_ple(x, v, dev(val), *weights, ring, RING_U, p0, n, 1, D, HF, None, -1, 0)
+        sync()
+        return x, v
+
+    def conv(U, w):
+        """What the convolution adds to the last positions of U, all but the first 9"""
+        s = np.float32(0)
+        for i in range(4):
+            s = flush(s + flush(U[3 * i : len(U) - 9 + 3 * i] * w.reshape(HC, D, 4)[..., i]))
+        return bf16r(silu(bf16r(s)))
+
+    p = 0
+    for n in 1, 1, 3, 8, 1, 20, 2:
+        X, key, val = rows(n * HC, D).reshape(n, HC, D), rows(n * HC, D)[::-1].reshape(n, HC, D), rows(n, D)
+        x, v = run(X, key, val, p)
+        V = through(X, key, val, wk, wq)
+        U = np.concatenate([U, norm(V, wu, COLUMNS)])
+        act = conv(U[-9 - n :], w)
+        same(f"ple, positions {p} to {p + n - 1}: what the gates let through", v, V)
+        mid, off = through_in_double(X, key, val, wk, wq)
+        near("  in double", v, mid, 1, np.maximum(off, 2.0**-126))
+        same("  the streams", x, bf16r(flush(X + bf16r(flush(V + act)))))
+        near("  in double", x, X.astype(np.float64) + V + act, 2 * HALF, np.maximum(np.abs(X) + np.abs(V) + np.abs(act), TINY))
+        p += n
+    last = np.zeros((RING_U, HC, D), np.float32)
+    for q in range(p - RING_U, p):
+        last[q % RING_U] = U[9 + q]
+    same("  the ring holds the last positions", ring, last)
+    parts = np.stack([U[3 * i : len(U) - 9 + 3 * i].astype(np.float64) * w.reshape(HC, D, 4)[..., i] for i in range(4)])
+    near("  the convolutions in double", conv(U, w), silu64(parts.sum(0)), 1, 2.2 * HALF * np.abs(parts).sum(0) + 1e-37)
+    # a convolution of which two products cancel each other shows the order of the rest
+    c = np.arange(HC * D)
+    a, b = rng.permuted(np.tile(np.arange(4), (HC * D, 1)), axis=1)[:, :2].T
+    u, w2 = values(4, HC * D, lo=-12, hi=12), w.copy()
+    u[b, c], w2[c, b] = u[a, c], -w2[c, a]
+    p, weights[3] = 100, dev(bf16(w2))
+    ring.np[(p - 9 + 3 * np.arange(3)) % RING_U] = u[:3].reshape(3, HC, D)
+    X, key, val = np.zeros((1, HC, D), np.float32), rows(HC, D)[None], rows(1, D)
+    x, v = run(X, key, val, p)
+    s = np.float32(0)
+    U = [*u[:3].reshape(3, HC, D), norm(v.np[0], wu, COLUMNS)]
+    for i in range(4):
+        s = flush(s + flush(U[i] * w2.reshape(HC, D, 4)[..., i]))
+    same("ple, the order of the convolution", x, bf16r(flush(v.np + bf16r(silu(bf16r(s)))))[:])
+    # products of key and stream that cancel each other: what is left of their sum are the rounding errors, which show the order of the additions
+    # (with weights so large that it is more than the 1e-6 which |g| is at least)
+    a, b = rng.permutation(D).reshape(2, -1)
+    X, key = (values(8, HC, D, lo=-8, hi=8) for _ in range(2))
+    w2 = [values(HC, D, lo=8, hi=12) for _ in range(2)]
+    for x, y in ((X, -X), (key, key), *zip(w2, w2)):
+        x[..., b] = y[..., a]
+    weights[:2], val = [dev(bf16(x)) for x in w2], rows(8, D)
+    same("ple, the order of the gates' products", run(X, key, val, 0)[1], through(X, key, val, *w2))
+    # products of key and stream beside the middle of two BF16 values, by three of their columns: these show their last bit. (The rows' rms is
+    # about 1 and the weights are 0, so the norms are the rows.)
+    n = 200
+    weights[:2] = [dev(bf16(np.zeros((HC, D))))] * 2
+    X = rng.standard_normal((n, HC, D))
+    key = rng.standard_normal((n, HC, D)) + rng.uniform(0.02, 0.4, (n, HC, 1)) * X
+    X, key = (bf16r((x / np.sqrt((x * x).mean(-1, keepdims=True))).astype(np.float32)) for x in (X, key))
+    X[..., :3], key[..., :3] = 1, 0
+    s = bf16r(X * key).astype(np.float64).sum(-1)
+    step = np.exp2(np.floor(np.log2(np.abs(s))) - 7)
+    rest = (np.floor(s / step) + 0.5) * step - s
+    for i in range(3):
+        key[..., i] = bf16r(rest.astype(np.float32))
+        rest -= key[..., i]
+    val = values(n, D)
+    same("ple, to the last bit of the gates' products", run(X, key, val, 0)[1], through(X, key, val, *np.zeros((2, HC, D), np.float32)))
+
+
+def test_ngram_bf16():
+    for n in 1, 8, 33:
+        c, e = rng.integers(0, 0x7F80, (n, D)).astype(np.uint16) | rng.integers(0, 2, (n, D)).astype(np.uint16) << 15, room((n, D))
+        lib.stbl_qw_ngram_bf16(e, dev(c), n, D, None)
+        sync()
+        same(f"ngram_bf16, {n} positions", e, f32(c))
+
+
 if __name__ == "__main__":
     tests(globals())
