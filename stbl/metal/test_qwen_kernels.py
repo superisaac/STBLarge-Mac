@@ -729,5 +729,163 @@ def test_ngram_bf16():
         same(f"ngram_bf16, {n} positions", e, f32(c))
 
 
+# ---- the router, the experts and the output head ----
+
+
+def test_router():
+    """The router's softmax over 256 experts, on a stream that has it (metal/ops/router_softmax.metal)"""
+    lib.stbl_router_softmax_set(None, 256, 1)  # (kernels.h: STBL_RS_TORCH)
+    for n in (1, 3, 8, 200):
+        x = floats(n, 256, lo=-6, hi=3) * np.float32([1, 0.001, 8])[np.arange(n) % 3, None]  # (all alike, and some so far apart that p is 0)
+        h, own = room((n, 256), pinned=True), room((n, 256))
+        own.np[...] = x
+        lib.stbl_sigmoid_to(h, dev(x), n * 256, None)
+        lib.stbl_sigmoid(own, n * 256, None)
+        sync()
+        v, s = bf16r(x), np.float32(0)
+        e = expf(v - v.max(1, keepdims=True))
+        for i in range(0, 256, 32):
+            s = s + e[:, i : i + 32]
+        want = flush(e / warp_sum(s)[:, None])
+        same(f"the router's softmax, {n} rows", h, want)
+        same("  in place", own, want)
+        d = v.astype(np.float64) - v.max(1, keepdims=True)
+        p = np.exp(d) / np.exp(d).sum(1, keepdims=True)
+        near("  in double", h, p, 2.0**-21, np.maximum(p * (1 - d / 8), 2.0**-104))
+    lib.stbl_router_softmax_set(None, 0, 0)
+
+
+def test_experts():
+    """The products of several experts with their own columns, which lie anywhere"""
+    for r, k, cols in (1024, 2048, (1,) * 8), (2048, 512, (3, 1, 8, 0, 2, 5, 4, 7, 6, 1, 1, 8, 2, 1, 3, 1)), (20, 96, (8, 2, 8)), (7, 32, (1, 4)), (1, 64, (3,)):
+        w, x, n = [take_back(values(r, k)) for _ in cols], twice(floats(sum(cols), k)), sum(cols)
+        at_x, at_y = rng.permutation(n).tolist(), rng.permutation(n).tolist()
+        dw, dx = [dev(bf16(m)) for m in w], dev((n, k + 5))
+        dx.np[at_x, :k] = x
+        first = np.cumsum((0,) + cols).tolist()
+        X, Y = ((ctypes.c_void_p * (8 * len(cols)))() for _ in range(2))
+        products = np.concatenate([dots(m, x[a : a + c]) for m, a, c in zip(w, first, cols) if c])
+        for rounded in 1, 0:
+            y = room((n, r + 3))
+            want = y.np.copy()
+            want[at_y, :r] = bf16r(products) if rounded else products
+            for j, c in enumerate(cols):
+                for i in range(c):
+                    X[8 * j + i], Y[8 * j + i] = dx.at(at_x[first[j] + i]), y.at(at_y[first[j] + i])
+            W = (ctypes.c_void_p * len(cols))(*(m.ptr for m in dw))
+            took = lib.stbl_qw_expert_bf16_gemv(W, (ctypes.c_int * len(cols))(*cols), X, Y, len(cols), r, k, rounded, None)
+            sync()
+            same(f"qw_expert_bf16_gemv, {len(cols)} experts of {r} x {k}, {n} columns{', rounded to BF16' if rounded else ''}", y, want)
+            say("  it took them", took == 1)
+        product("  in double", y.np[at_y[: cols[0]], :r], w[0], x[: cols[0]])
+    # what it leaves to its caller, before anything runs: other widths, more columns or experts than a launch has, columns too far apart
+    near_, far = (ctypes.c_void_p * 136)(*[dx.ptr] * 136), (ctypes.c_void_p * 8)(dx.ptr, dx.ptr + 2**34)
+    asked = {"rows of 48 values": (1, 1, 48, near_), "9 columns": (9, 1, 64, near_), "17 experts": (1, 17, 64, near_), "no expert": (1, 0, 64, near_),
+             "2^32 values between two columns": (2, 1, 64, far)}
+    y = room((n, r + 3))
+    want = y.np.copy()
+    left = [lib.stbl_qw_expert_bf16_gemv((ctypes.c_void_p * 17)(*[dw[0].ptr] * 17), (ctypes.c_int * 17)(*[c] * 17), p, (ctypes.c_void_p * 136)(*[y.ptr] * 136), m, r, width, 1, None)
+            for c, m, width, p in asked.values()]
+    sync()
+    same("  the rest it leaves to its caller", y, want)
+    say("  and says so", left == [0] * len(asked), left)
+
+
+def test_swiglu():
+    for n, k, limit in (255, 256, 0), (3, 512, 0), (40, 100, 1.5):
+        gu, mid = values(n, 2, k, lo=-8, hi=5), room((n, k))
+        if n == 255:
+            gu[:, 0], gu[:, 1] = FINITE.reshape(n, k), values(n, k, lo=-8, hi=0)
+        lib.stbl_swiglu2_bf16(mid, dev(gu), n, k, limit, None)
+        sync()
+        g, u = gu[:, 0], gu[:, 1]
+        if limit:
+            g, u = np.minimum(g, np.float32(limit)), np.clip(u, np.float32(-limit), np.float32(limit))
+        same(f"swiglu2_bf16, {n} x {k}{f', within {limit}' if limit else ''}", mid, bf16r(flush(bf16r(silu(g)) * u)))
+        p = silu64(flush(g)) * u
+        near("  in double", mid, p, 2 * HALF, np.maximum(np.abs(p), TINY))
+
+
+def test_expert_sum():
+    """The sum of the routed experts' outputs: this model's 4 sums of terms in BF16, and the other ways that moe_sum_wx has"""
+    ways = [(1, 8, D, 4, 3, 1), (8, 8, D, 4, 3, 1), (40, 8, D, 4, 3, 1)] + [(5, 10, 300, lanes, flags, flags != 1) for lanes in (1, 3, 8) for flags in range(4)]
+    for n, K, d, lanes, flags, with_shared in ways:
+        e, w, order = values(n, K, d, lo=-24, hi=-18), rng.uniform(0.01, 1, (n, K)).astype(np.float32), np.argsort(rng.random((n, K)), 1)
+        # two of a position's terms cancel each other, and the rest is small: what is left of the sum shows its order
+        j = np.arange(n)
+        a, b = np.argsort(rng.random((n, K)), 1)[:, :2].T
+        e[j, order[j, a]] = values(n, d, lo=-1, hi=1)
+        e[j, order[j, b]], w[j, b] = -e[j, order[j, a]], w[j, a]
+        shared, s = values(n, d, lo=-26, hi=-18) if with_shared else None, np.zeros((lanes, n, d), np.float32)
+        terms = np.stack([e[j, order[:, t]] for t in range(K)])
+        for t in range(K):
+            x, v = terms[t], w[:, t, None]
+            s[t % lanes] = flush(s[t % lanes] + (bf16r(flush(x * bf16r(v))) if flags & 1 else flush(x * v)))
+        want = s[0]
+        for more in s[1:]:
+            want = flush(want + more)
+        want = bf16r(want) if flags & 2 else want
+        want = bf16r(flush(want + shared) if with_shared else want)
+        W, order = w.ctypes.data, order.astype(np.int32)
+        outs = [room((n, d)) for _ in range(2)]
+        for out, wide, short in (outs[0], dev(e), None), (outs[1], None, dev(bf16(e))):
+            lib.stbl_moe_sum_wx(out, wide, short, dev(shared) if with_shared else None, W, order.ctypes.data, n, K, d, lanes, flags, None)
+        sync()
+        same(f"moe_sum_wx, {n} positions, {K} experts, {lanes} sums, flags {flags}{', and the shared expert' if with_shared else ''}", outs[0], want)
+        same("  from outputs in BF16", outs[1], want)
+        p = terms.astype(np.float64) * w.T[..., None]
+        extra, two = shared if with_shared else np.zeros((n, d)), 2 * np.abs(p).max(0)
+        near("  in double", outs[0], p.sum(0) + extra, 1, 3.1 * HALF * (np.abs(p).sum(0) - two + np.abs(extra)) + 2.0**-22 * two)
+
+
+def test_head():
+    """An output head whose logits are rounded to BF16, where many are equal: the lowest row of the greatest, by all the rows and by the screen"""
+    r, k = 20000, 512
+    w, x = values(r, k, lo=-6, hi=-3), floats(8, k, lo=-2, hi=2)
+    for row in range(301, 340):  # rows that hardly differ
+        w[row] = w[300] * np.where(rng.random(k) < 0.05, np.float32(1 + 2.0**-7), np.float32(1))
+    w = bf16r(w)
+    w[r // 2 :] = w[: r // 2]
+    x[5:7] = w[300] * np.float32([[60], [0.3]])
+    dw, dx, q6, cb, xn, y, z = dev(bf16(w)), dev(x), dev(lib.stbl_mx6_bytes(r, k), np.uint8), dev(r), dev(8), room((8, r)), dev((8, r))
+    lib.stbl_quant_mx6(q6, dw, r, k, None), lib.stbl_head_bound_mx6(cb, dw, q6, r, k, None), lib.stbl_norm_ru(xn, dx, 8, k, None)
+    lib.stbl_gemv_mx6_n(z, q6, dx, k, r, k, 8, None)
+    lib.stbl_hb_open(dw, r, k)
+    lib.stbl_gemv_bf16_n(y, dw, dx, k, r, k, 0, 0, 8, None)
+    sync()
+    exact = dots(w, x)
+    same("the output head's logits are rounded to BF16", y, bf16r(exact))
+
+    def screen(what, z, cb, cap=4096):
+        """The candidates [n][r]: the rows whose upper ends reach the least number that rounds to the BF16 value of the greatest lower end"""
+        n = len(z.np)
+        lo, hi = (fma(s * cb.np, xn.np[:n, None], z.np) for s in np.float32([-1, 1]))
+        lo, hi = (e + s * (np.abs(e) * np.float32(2.0**-20) + np.float32(1e-30)) for e, s in zip((lo, hi), np.float32([-1, 1])))
+        top = lo.max(1)
+        unit = flush((top.view(np.uint32) & 0x7F800000).view(np.float32) * np.float32(2.0**-7))
+        cand = hi >= (top - np.where(top > 0, unit, 2 * unit))[:, None]
+        number = cand.sum(1)
+        logits = np.where(cand & (number <= cap)[:, None], y.np[:n], np.float32(-np.inf))
+        best = np.where(number <= cap, logits.argmax(1), 0x7FFFFFFF)  # (argmax: the first of equal ones)
+        scr, out = room(lib.stbl_head_screen_scratch(n, cap), np.uint8), room((n, 4), np.int32)
+        lib.stbl_head_screen(out, z, cb, dw, dx, r, k, n, cap, scr, None)
+        sync()
+        same(f"its screen, {what}: {number.tolist()} candidates", out, np.stack([best, number, logits.max(1).view(np.int32), np.zeros(n)], 1).astype(np.int32))
+        return cand, best
+
+    for n in 1, 3, 8:
+        best = screen(f"{n} positions", dev(z.np[:n]), cb)[1]
+        say("  which finds the greatest of all the rows", np.array_equal(best, y.np[:n].argmax(1)))
+    say("  where the exact logits have another one", (best != exact.argmax(1)).any(), f"at {(best != exact.argmax(1)).sum()} of 8 positions")
+    screen("room for 50", z, cb, 50)
+    # made-up scores without errors: rows up to 3 units of BF16 below the greatest one, which is above 0, below, or beside a power of two
+    top = np.float32([1.5, 1, 1 - 2.0**-24, 2.0**-100, 0, -1, -1.5, -2 + 2.0**-23])
+    z.np[...], cb.np[...] = -100, 0
+    z.np[:, 5000:5301] = top[:, None] - np.float32([1, 1, 0.5, 2.0**-100, 2.0**-126, 1, 1, 1])[:, None] * np.linspace(0, 3 * 2.0**-7, 301)
+    cand = screen("made-up scores", z, cb)[0]
+    say("  with all rows that round to the greatest", cand[bf16r(z.np) == bf16r(top)[:, None]].all(), f"{(bf16r(z.np) == bf16r(top)[:, None]).sum(1).tolist()}")
+    lib.stbl_hb_close(dw)
+
+
 if __name__ == "__main__":
     tests(globals())

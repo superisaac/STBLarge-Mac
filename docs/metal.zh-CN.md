@@ -755,7 +755,8 @@ stbl/metal/
   ops/row.h              一个 threadgroup 处理一行值时的读和写
   ops/argmax.h           几个 argmax 的合并
   ops/*.metal, ops/*.mm  共享核函数与它们的 launcher，C 函数与 stbl/ops/*.cu 相同：act_quant、argmax、bw_probe、
-                         draft_screen、embed、expert_cols、gemv_mx6、gemv_n、head_bf16、head_screen、router_sigmoid、router_softmax；
+                         draft_screen、embed、expert_cols、gemv_mx6、gemv_n、head_bf16、head_screen、moe_sum_w、router_sigmoid、
+                         router_softmax、swiglu_bf16；
                          以及 core/leaf.cu 和 core/sample.cu 的核函数
   gen_stubs.sh           为每个还没有 Metal 版本的入口生成一个会抛出错误的函数
   canary.metal           检查编译参数和 quad-group 线程的核函数
@@ -767,7 +768,7 @@ stbl/models/mistral_large5/
                          （含 kernels_ml5_pf.cu 的核函数）、ml5_mx、mtp、vision
 stbl/models/qwen4_exp/
   kernels_vision.*       写入一个序列里图片各行的核函数，NemoChonk 也用它
-  kernels_hc.*, kernels_misc.*, kernels_gdn.*, kernels_qsa.*, kernels_ple.*, kq_dense_dev.h
+  kernels_hc.*, kernels_misc.*, kernels_gdn.*, kernels_qsa.*, kernels_ple.*, kernels_bf16x.*, kq_dense_dev.h
                          到目前为止 Qwen4-35B-A3B 的核函数（docs/qwen4-metal.zh-CN.md），以及它们共用的部分
   kernels_off.mm         这个模型里不需要核函数的部分
 stbl/Makefile            一个 Darwin 分支；Linux 的规则不动

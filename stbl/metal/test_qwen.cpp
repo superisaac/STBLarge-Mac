@@ -131,14 +131,15 @@ void test_config(const std::string &dir) {
 template <class T>
 T *dev(const std::vector<T> &v) {
     T *p = nullptr;
-    CK(cudaMalloc(&p, v.size() * 4));
-    CK(cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&p, v.size() * sizeof(T)));
+    CK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
     return p;
 }
-std::vector<float> get(const float *p, size_t n, cudaStream_t st = nullptr) {
-    std::vector<float> v(n);
+template <class T>
+std::vector<T> get(const T *p, size_t n, cudaStream_t st = nullptr) {
+    std::vector<T> v(n);
     CK(cudaStreamSynchronize(st));
-    CK(cudaMemcpy(v.data(), p, n * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
     return v;
 }
 
@@ -211,23 +212,27 @@ void test_softmax() {
     std::vector<float> in(512);
     for (int i = 0; i < 512; i++) in[i] = (float)(i - 256) / 32;
     float *s = dev(in), *h = dev(std::vector<float>(512));
-    auto sigmoid = [&](cudaStream_t st) {
+    auto scores = [&](cudaStream_t st) {
         stbl_sigmoid_to(h, s, 512, st);
         return get(h, 512, st);
     };
-    const std::vector<float> want = sigmoid(a);
+    const std::vector<float> sigmoid = scores(a);
     stbl_router_softmax_set(a, 256, STBL_RS_TORCH);
     stbl_router_softmax_set(a, 256, STBL_RS_TORCH);  // (a prefill sets it again)
-    const std::string e = error([&] { sigmoid(a); }), own = error([&] { stbl_sigmoid(h, 512, a); });
-    say("a router whose stream takes the softmax gets no sigmoid instead", has(e, "stbl_rs_take") && e == own, e);
-    say("the routers of another stream keep it", sigmoid(b) == want);
+    const std::vector<float> softmax = scores(a);  // (the two rows differ by a constant, and so have the same scores)
+    const float sum = std::accumulate(softmax.begin(), softmax.begin() + 256, 0.f);
+    say("a router whose stream takes the softmax gets it", std::equal(softmax.begin(), softmax.begin() + 256, softmax.begin() + 256) && fabsf(sum - 1) < 1e-5f, std::to_string(sum));
+    std::string bad = error([&] { stbl_sigmoid(s, 300, a); });
+    say("for rows of 256", has(bad, "not rows of 256") && get(s, 512) == in, bad);
+    say("the routers of another stream keep the sigmoid", scores(b) == sigmoid);
     stbl_router_softmax_set(a, 0, 0);
-    say("and so does this one once the softmax is off", sigmoid(a) == want);
+    say("and so does this one once the softmax is off", scores(a) == sigmoid);
     for (cudaStream_t st : {a, b}) stbl_router_softmax_set(st, 256, STBL_RS_TORCH);
+    say("two models have it at once", scores(a) == softmax && scores(b) == softmax);
     stbl_router_softmax_set(a, 0, 0);
-    say("which leaves another model's on", sigmoid(a) == want && has(error([&] { sigmoid(b); }), "stbl_rs_take"));
+    say("and one turns off its own alone", scores(a) == sigmoid && scores(b) == softmax);
     stbl_router_softmax_set(b, 0, 0);
-    std::string bad = error([&] { stbl_router_softmax_set(a, 512, STBL_RS_TORCH); });
+    bad = error([&] { stbl_router_softmax_set(a, 512, STBL_RS_TORCH); });
     say("other numbers of experts are refused", has(bad, "512 experts"), bad);
     bad = error([&] { stbl_router_softmax_set(a, 256, STBL_RS_VLLM_CUDA); });
     say("and so are the 4-bit checkpoint's variants", has(bad, "torch's softmax"), bad);
@@ -235,7 +240,7 @@ void test_softmax() {
     for (int i = 0; i < 8; i++) stbl_router_softmax_set((cudaStream_t)&many[i], 256, STBL_RS_TORCH);
     bad = error([&] { stbl_router_softmax_set((cudaStream_t)&many[8], 256, STBL_RS_TORCH); });
     for (int i = 0; i < 8; i++) stbl_router_softmax_set((cudaStream_t)&many[i], 0, 0);
-    say("8 models can have it at once", has(bad, "more than 8") && sigmoid(a) == want, bad);
+    say("8 models can have it at once", has(bad, "more than 8") && scores(a) == sigmoid, bad);
     CK(cudaStreamDestroy(a));
     CK(cudaStreamDestroy(b));
 }
@@ -270,9 +275,26 @@ void test_head() {
     say("a head is opened once", has(e, "open already"), e);
     e = error([&] { stbl_hb_open(nullptr, rows, k); });
     say("and there has to be one", has(e, "no head"), e);
-    int *out = (int *)dev(std::vector<float>(4 * n));
-    e = error([&] { stbl_head_screen(out, y, y, head, x, rows, k, n, 64, y, nullptr); });
-    say("its screen does not run without the rounding", has(e, "stbl_hb_screen"), e);
+    // the screen, with the exact logits for the scores of the head's copy
+    float *z = dev(exact), *cb = dev(std::vector<float>(rows));
+    int *out = dev(std::vector<int>(4 * n));
+    char *scratch = dev(std::vector<char>(stbl_head_screen_scratch(n, 64)));
+    auto screen = [&](const void *w, int rows) {
+        stbl_head_screen(out, z, cb, w, x, rows, k, n, 64, scratch, nullptr);
+        return get(out, 4 * n);
+    };
+    auto greatest = [&](const std::vector<float> &logits, const std::vector<int> &got) {
+        bool right = true;
+        for (int j = 0; j < n; j++) {
+            const float *row = logits.data() + j * rows, *top = std::max_element(row, row + rows);
+            right &= got[4 * j] == top - row && !memcmp(&got[4 * j + 2], top, 4);
+        }
+        return right;
+    };
+    say("its screen finds the greatest of them", greatest(rounded, screen(head, rows)));
+    say("and another matrix's that of the exact ones", greatest(exact, screen(other, rows)));
+    e = error([&] { screen(head, rows - 8); });
+    say("the screen of a part of the head is refused", has(e, "another shape"), e);
     e = error([&] { gemv(head, 0), stbl_gemv_bf16_n(y, head, x, k, rows, k, 0, 0, 9, nullptr); });
     say("after a product that fails the next one is rounded, too", has(e, "9 columns") && gemv(head, 0) == rounded, e);
     stbl_hb_open(other, rows, k);

@@ -1,9 +1,11 @@
-// The entry points of ops/router_softmax.cu on macOS (metal/launch.h): the streams whose router takes the softmax in place of the sigmoid. The
-// kernel has no Metal version yet (docs/qwen4-metal.md, step 3e), so a router on such a stream stops with an error.
+// The entry points of ops/router_softmax.cu on macOS (metal/launch.h): the streams whose router takes the softmax in place of the sigmoid.
+#include <algorithm>
+
 #include "kernels.h"
 #include "metal/launch.h"
 
 namespace {
+constexpr MtlKernel k_softmax{"route_softmax"};
 constexpr int kExperts = 256, kStreams = 8;  // (models with the softmax open at once)
 cudaStream_t g_rs[kStreams];
 int g_rs_n = 0;  // none: off
@@ -26,10 +28,12 @@ void stbl_router_softmax_set(cudaStream_t st, int E, int variant) {
     g_rs[g_rs_n++] = st;
 }
 
-int stbl_rs_take(float *, const float *, int, cudaStream_t st) {
-    for (int i = 0; i < g_rs_n; i++)
-        if (g_rs[i] == st) mtl_no_kernel("stbl_rs_take");
-    return 0;  // (another model's router: its own score function)
+int stbl_rs_take(float *h, const float *s, int n, cudaStream_t st) {
+    if (std::find(g_rs, g_rs + g_rs_n, st) == g_rs + g_rs_n) return 0;  // another model's router: its own score function
+    if (n % kExperts) throw std::runtime_error("router softmax: " + std::to_string(n) + " values, not rows of " + std::to_string(kExperts));
+    const int rows = n / kExperts;
+    launch(k_softmax, GRID(rows, 8), 256, 0, st, h, s, rows);
+    return 1;
 }
 
 }  // extern "C"
