@@ -2,13 +2,14 @@
 // where they do the same. The sizes are this model's, for the load takes no others (stbl_qw_shape_ok).
 #pragma once
 enum { kHc = 4, kDim = 2048 };  // the streams, and their width
+enum { kSelCap = 2064 };        // how many keys a row of the sparse attention's choice holds (KQ_SEL_CAP)
 #ifndef __METAL_VERSION__
 #include <stdexcept>
 #include <string>
 
-// The launchers' side: the forms that follow Transformers (qround.h's kQwFormHf and kQwWbHfTwo), and the error of a call that asks for another
+// The launchers' side: the forms that follow Transformers (qround.h's kQwFormHf, kQwFormHfSdpa and kQwWbHfTwo), and the error of a call that asks for another
 // one or for another width
-enum { kHf = 1, kWbHfTwo = 2 };
+enum { kHf = 1, kHfSdpa = 2, kWbHfTwo = 2 };
 inline void kq_only(bool ok, const char *entry) {
     if (!ok) throw std::runtime_error(std::string(entry) + ": the Metal kernels are made for Qwen4-35B-A3B in BF16 (docs/qwen4-metal.md)");
 }

@@ -360,5 +360,261 @@ def test_gdn_out():
     same("gdn_out, to the last bit", y, gated(x, z, w))
 
 
+# ---- the sparse attention and its indexer ----
+
+SDPA = 2  # `mode` for the attention's form
+QH, KVH, QD, CAP = 16, 2, 256, 2064  # query heads, heads of keys and values, their width; how many positions a row of `sel` holds
+IH, ID, TOP = 4, 128, 512  # the indexer's heads and their width, the groups of 4 positions that it chooses
+EACH = {k: np.arange(k)[None] for k in (QD, ID)}  # the order of a sum to which each thread brings one value
+ANGLES = np.arange(32768)[:, None] * 1e7 ** (-np.arange(32) / 32)
+CS = np.concatenate([np.cos(ANGLES), np.sin(ANGLES)], 1).astype(np.float32)  # [position][cos 32 | sin 32]
+
+
+def turn(x, p):
+    """Rows of BF16 values whose first 64 are turned to the positions p"""
+    c, s = bf16r(CS[p, :32]), bf16r(CS[p, 32:])
+    a, b = x[..., :32], x[..., 32:64]
+
+    def two(u, v):
+        return bf16r(flush(bf16r(flush(u)) + bf16r(flush(v))))
+
+    return np.concatenate([two(a * c, -b * s), two(b * c, a * s), x[..., 64:]], -1)
+
+
+def turned_in_double(name, got, x, w, p):
+    """The rows of x over their rms, times 1 + w, turned to the positions p, in double"""
+    x = norm64(x, 1 + w.astype(np.float64), 1e-6)
+    a, b, c, s = x[..., :32], x[..., 32:64], CS[p, :32].astype(np.float64), CS[p, 32:].astype(np.float64)
+    size = np.concatenate([np.abs(a * c) + np.abs(b * s), np.abs(b * c) + np.abs(a * s), np.abs(x[..., 64:])], -1)
+    near(name, got, np.concatenate([a * c - b * s, b * c + a * s, x[..., 64:]], -1), 4 * HALF, np.maximum(size, TINY))
+
+
+def test_qk_post():
+    def run(name, x, k, wq, wk, p0):
+        n, p = len(x), np.arange(p0, p0 + len(x))[:, None]
+        raw = np.concatenate([x, floats(n, QH, QD)], -1)
+        q, gate, key = room((n, QH, QD)), room((n, QH, QD)), room((n, KVH, QD))
+        lib.stbl_qw_qk_post(q, gate, key, dev(raw), dev(k), dev(bf16(wq)), dev(bf16(wk)), dev(CS), p0, n, QH, SDPA, None, -1, 0)
+        sync()
+        same(f"qk_post, {name}: the queries", q, turn(norm(x, wq, EACH[QD]), p))
+        same("  their gates", gate, raw[..., QD:])
+        same("  the keys", key, turn(norm(k, wk, EACH[QD]), p))
+        return q, key, p
+
+    for n, p0 in (1, 0), (3, 1000), (8, 32760):
+        x, k = rows(n * QH, QD).reshape(n, QH, QD), rows(n * KVH, QD).reshape(n, KVH, QD)
+        wq, wk = values(QD, lo=-8, hi=2), values(QD, lo=-8, hi=2)
+        wq[70] = -1
+        q, key, p = run(f"positions {p0} to {p0 + n - 1}", x, k, wq, wk, p0)
+        turned_in_double("  in double", q, x, wq, p)
+        turned_in_double("  the keys", key, k, wk, p)
+    wq, wk = values(QD, lo=-8, hi=-1), values(QD, lo=-8, hi=-1)
+    run("to the last bit", *(beside(few(64 * h, EACH[QD]), w, EACH[QD]).reshape(64, h, QD) for h, w in ((QH, wq), (KVH, wk))), wq, wk, 100)
+
+
+def test_kv_write():
+    kc, vc = room((64, KVH, QD), np.uint16), room((64, KVH, QD), np.uint16)
+    want_k, want_v = kc.np.copy(), vc.np.copy()
+    for p0, n in (0, 1), (1, 3), (56, 8), (2, 1):
+        k, v = floats(n, KVH, QD), middles(n, KVH, QD).astype(np.float32)
+        lib.stbl_qw_kv_write(kc, vc, dev(k), dev(v), p0, n, 0, 0, None)
+        want_k[p0 : p0 + n], want_v[p0 : p0 + n] = bf16(k), bf16(v)
+    sync()
+    same("kv_write: the keys", kc, want_k)
+    same("  the values, each in the middle of two of BF16", vc, want_v)
+
+
+def test_idx_post():
+    def run(name, x, w, p0):
+        n, p = len(x), np.arange(p0, p0 + len(x))[:, None]
+        k, iq, ik = floats(n, ID), room((n, IH, ID)), room((p0 + n + 1, ID), np.uint16)
+        want = ik.np.copy()
+        want[p0 : p0 + n] = bf16(k)
+        lib.stbl_qw_idx_post(iq, ik, dev(np.concatenate([x.reshape(n, -1), k], 1)), dev(bf16(w)), dev(CS), p0, n, 0, None, -1, 0)
+        sync()
+        same(f"idx_post, {name}: the queries", iq, turn(norm(x, w, EACH[ID]), p))
+        same("  the keys", ik, want)
+        return iq, p
+
+    for n, p0 in (1, 0), (3, 1000), (8, 32760):
+        x, w = rows(n * IH, ID).reshape(n, IH, ID), values(ID, lo=-8, hi=2)
+        iq, p = run(f"positions {p0} to {p0 + n - 1}", x, w, p0)
+        turned_in_double("  in double", iq, x, w, p)
+    w = values(ID, lo=-8, hi=-1)
+    run("to the last bit", beside(few(256 * IH, EACH[ID]), w, EACH[ID]).reshape(256, IH, ID), w, 100)
+
+
+def test_idx_pool():
+    def mean(k):
+        s = np.float32(0)
+        for t in range(4):
+            s = flush(s + k[:, t])
+        return bf16r(flush(s * np.float32(0.25)))
+
+    k = rows(4 * 600, ID).reshape(600, 4, ID)
+    # from group 300 on two of the four keys cancel each other, and the other two are small: what is left of the sum shows its order
+    c = np.arange(300 * ID)
+    a, b = rng.permuted(np.tile(np.arange(4), (c.size, 1)), axis=1)[:, :2].T
+    y = values(c.size, 4, lo=-24, hi=-18)
+    y[c, a] = values(c.size, lo=-1, hi=1)
+    y[c, b] = -y[c, a]
+    k[300:] = y.reshape(300, ID, 4).swapaxes(1, 2)
+    ik, w = dev(bf16(k.reshape(-1, ID))), values(ID, lo=-8, hi=2)
+    for g0, count in (0, 1), (1, 2), (37, 563):
+        gk, g = room((count, ID)), np.arange(g0, g0 + count)
+        lib.stbl_qw_idx_pool(gk, ik, dev(bf16(w)), dev(CS), g0, count, 0, None)
+        sync()
+        x = mean(k[g])
+        same(f"idx_pool, groups {g0} to {g0 + count - 1}", gk, turn(norm(x, w, EACH[ID]), 4 * g))
+        turned_in_double("  in double", gk, x, w, 4 * g)
+
+
+def group_scores(q, gk):
+    """[group]: the sum over the 4 heads of max(q.k, 0) / sqrt(128). A warp makes a head's product, each lane from 4 values."""
+    s, tot = np.float32(0), np.float32(0)
+    for e in range(0, ID, 32):
+        s = flush(s + flush(q[:, None, e : e + 32] * gk[:, e : e + 32]))
+    for head in np.maximum(bfly_sum(s), np.float32(0)):
+        tot = flush(tot + head)
+    return flush(tot * np.float32(0.0883883461356163))
+
+
+def test_idx_select():
+    def run(name, p0, n, q, gk):
+        G, gcap = (p0 + n) // 4, len(gk) + 3
+        sel, nsel, score = room((n, CAP), np.int32), room(n, np.int32), room((n, gcap))
+        want, want_n, want_s = sel.np.copy(), nsel.np.copy(), score.np.copy()
+        for j in range(n):
+            p = p0 + j
+            whole = (p + 1) // 4
+            s = group_scores(q[j], gk[:whole])
+            if G > TOP:
+                want_s[j, :whole] = s
+            groups = np.sort(np.lexsort((np.arange(whole), -s))[:TOP])
+            at = np.concatenate([(4 * groups[:, None] + np.arange(4)).reshape(-1), np.arange(4 * whole, p + 1)])
+            want[j, : len(at)], want_n[j] = at, len(at)
+        lib.stbl_qw_idx_select(sel, nsel, score, gcap, dev(q), dev(gk), p0, n, CAP, 0, None, -1, 0)
+        sync()
+        same(f"idx_select, {name}: the positions", sel, want)
+        same("  how many", nsel, want_n)
+        same("  the scores", score, want_s)
+
+    gk = values(8192, ID, lo=-4, hi=1)
+    for p0, n in (0, 8), (900, 1), (2043, 8), (2051, 1), (4090, 8), (8188, 4), (32760, 8):
+        run(f"positions {p0} to {p0 + n - 1}", p0, n, values(n, IH, ID, lo=-4, hi=1), gk)
+    q = values(8, IH, ID, lo=-4, hi=1)
+    run("scores of many sizes", 20000, 8, q, gk * np.exp2(rng.integers(-30, 30, (8192, 1))).astype(np.float32))
+    run("40 keys for all the groups", 20000, 8, q, gk[rng.integers(0, 40, 8192)])
+    few_ = np.where(rng.random((8192, 1)) < 0.03, np.float32(1), np.float32(-1)) * np.abs(gk)
+    run("most scores 0", 20000, 8, np.abs(q), few_)
+
+
+def softmax(q, K, tok):
+    """What the attention's keys weigh for the heads of one position: y goes through the blocks of 128 positions. bf16(p) [16][keys]; for each
+    block where its keys end and how much a new largest y takes from what was before, [16]; the sum of all p, [16]"""
+    y = np.zeros((QH, len(tok)), np.float32)
+    for d in range(QD):
+        y = fma(q[:, d, None], K[:, :, d].T, y)
+    y = flush(flush(y * np.float32(0.0625)) * np.float32(1.4426950408889634))
+    ends, rises, P = [*(np.nonzero(np.diff(tok // 128))[0] + 1), len(tok)], [], np.zeros_like(y)
+    m, s = np.full(QH, -np.inf, np.float32), np.zeros(QH, np.float32)
+    for i0, i1 in zip([0, *ends], ends):
+        before, m = m, np.maximum(m, y[:, i0:i1].max(1))
+        rises.append(np.where(before < m, exp2f(before - m), np.float32(1)))
+        s = flush(s * rises[-1])
+        p, column = exp2f(y[:, i0:i1] - m[:, None]), np.zeros((QH, 128), np.float32)
+        P[:, i0:i1], column[:, tok[i0:i1] % 128] = bf16r(p), p
+        lanes = np.float32(0)
+        for c in np.moveaxis(column.reshape(QH, 4, 4, 4, 2), (2, 4), (0, 1)).reshape(8, QH, 4, 4):  # [columns of a lane][head][warp][lane]
+            lanes = lanes + c
+        for w in ((lanes[..., 0] + lanes[..., 1]) + (lanes[..., 2] + lanes[..., 3])).T:
+            s = s + w
+    return P, ends, rises, s
+
+
+def attend(q, gate, K, V, tok, p):
+    """The outputs [16][256] of position p from the keys and values [keys][16][256] of the positions tok, as torch's sdpa has them"""
+    P, ends, rises, s = softmax(q, K, tok)
+    D, inv = np.zeros((QH, QD), np.float32), (1 / s)[:, None]
+    for i0, i1, r in zip([0, *ends], ends, rises):
+        O, r = np.zeros_like(D), r[:, None]
+        for i in range(i0, i1):
+            O = fma(P[:, i, None], V[i], O)
+        own = tok[i0] // 128 == p // 128
+        D = fma(inv, O, flush(flush(inv * r) * D)) if own else fma(r, D, O)
+    if not own:
+        D = flush(inv * D)
+    return bf16r(flush(bf16r(D) * bf16r(sigmoid(gate))))
+
+
+def test_qsa_attn():
+    heads = np.arange(QH) // (QH // KVH)
+
+    def some(p, groups):
+        """The positions of these groups of 4, and those behind the last whole one"""
+        return np.concatenate([(4 * np.sort(groups)[:, None] + np.arange(4)).reshape(-1), np.arange((p + 1) // 4 * 4, p + 1)]).astype(np.int32)
+
+    def run(name, p0, toks, q, gate, K, V, double=True):
+        """K, V [positions][2][256], of which only the rows in toks are used"""
+        n, used = len(toks), np.unique(np.concatenate(toks))
+        sel = np.full((n, CAP), len(K), np.int32)
+        for row, tok in zip(sel, toks):
+            row[: len(tok)] = tok
+        kc, vc = np.full((2, len(K) + 1, KVH, QD), 0x7FC0, np.uint16)  # (NaN where nothing is chosen)
+        kc[used], vc[used] = bf16(K[used]), bf16(V[used])
+        o = room((n, QH, QD))
+        lib.stbl_qw_qsa_attn(o, dev(q), dev(gate), dev(kc), dev(vc), dev(sel), dev(np.array([len(t) for t in toks], np.int32)), p0, n, QH, 0,
+                             SDPA, 0, 1, None, None, -1, 0)
+        sync()
+        same(f"qsa_attn, {name}", o, np.stack([attend(q[j], gate[j], K[t][:, heads], V[t][:, heads], t, p0 + j) for j, t in enumerate(toks)]))
+        if not double:
+            return
+        want, size = np.zeros((2, n, QH, QD))
+        for j, t in enumerate(toks):
+            y = np.einsum("hd,khd->hk", q[j], K[t][:, heads], dtype=np.float64) / 16
+            y = np.exp(y - y.max(1, keepdims=True))
+            y /= y.sum(1, keepdims=True)
+            want[j], size[j] = (np.einsum("hk,khd->hd", y, v) * sigmoid64(gate[j]) for v in (V[t][:, heads], np.abs(V[t][:, heads])))
+        near("  in double", o, want, 4.2 * HALF, np.maximum(size, TINY))
+
+    def inputs(n, length):
+        return (values(n, QH, QD, lo=-3, hi=1), values(n, QH, QD, lo=-3, hi=3), *(values(length, KVH, QD, lo=-3, hi=1) for _ in range(2)))
+
+    for p0, n in (0, 8), (124, 8), (2047, 2):
+        run(f"positions {p0} to {p0 + n - 1}, all before them", p0, [np.arange(p0 + j + 1, dtype=np.int32) for j in range(n)], *inputs(n, p0 + n))
+    for name, p0, lo, hi in ("512 groups of 8176", 32705, 0, 8176), ("none in the last block", 32703, 40, 8160), ("none in the first", 5000, 40, 1250):
+        toks = [some(p0 + j, rng.permutation(np.arange(lo, hi))[:TOP]) for j in range(2 if "last" not in name else 1)]
+        run(f"{name}, positions {p0} to {p0 + len(toks) - 1}", p0, toks, *inputs(len(toks), p0 + len(toks)))
+    # products that cancel each other: of the second half of a head's values, and of the second half of a block's keys. What is left are the
+    # rounding errors, which show the order of the additions.
+    q, gate, K, V = inputs(1, 384)
+    q, K = q * 256, K * 256
+    q[..., 128:], K[..., 128:] = q[..., :128], -K[..., :128]
+    run("the order of the products of q and k", 383, [np.arange(384, dtype=np.int32)], q, gate, K, V, double=False)
+    q, gate, K, V = inputs(1, 384)
+    for b in range(0, 384, 128):
+        K[b + 64 : b + 128], V[b + 64 : b + 128] = K[b : b + 64], -V[b : b + 64]
+    run("the order of the products of p and v", 383, [np.arange(384, dtype=np.int32)], q, gate, K, V, double=False)
+    # values that bring D beside the middle of two BF16 values, by four of the keys: for each column in one of the heads that share them
+    d, k, p = np.arange(QD), np.arange(KVH)[:, None], 1023
+    for turns in range(24):
+        q, _, K, V = inputs(1, p + 1)
+        groups = rng.permutation(192 if turns % 3 else 224)[: rng.integers(5, 80)]
+        if turns % 2:  # keys in the last block, too, where the position itself is
+            groups = np.append(groups, 224 + rng.permutation(32)[: rng.integers(1, 9)])
+        tok = some(p, groups)
+        P, ends, rises, s = softmax(q[0], K[tok][:, heads], tok)
+        block = np.searchsorted(ends, np.arange(len(tok)), side="right")
+        later = np.stack([np.prod(np.asarray(rises, np.float64)[b + 1 :], 0) for b in range(len(ends))])
+        weigh = P.astype(np.float64).T * later[block] / s  # [key][head]
+        V[...], rest = 0, middles(KVH, QD)
+        for i in rng.permutation(len(tok))[:4]:
+            w = weigh[i][k * 8 + d % 8]
+            V[tok[i]] = bf16r(np.where(w > 0, rest / np.where(w > 0, w, 1), 0).astype(np.float32))
+            rest = rest - w * V[tok[i]]
+        where = f"{len(tok)} keys in {len(ends)} blocks" + (", the position's own among them" if turns % 2 else "")
+        run(f"to the last bit, {where}", p, [tok], q, np.full((1, QH, QD), 30, np.float32), K, V, double=False)
+
+
 if __name__ == "__main__":
     tests(globals())

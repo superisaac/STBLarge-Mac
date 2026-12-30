@@ -128,8 +128,9 @@ void test_config(const std::string &dir) {
     say("a model of other sizes is refused", taken.empty(), taken);
 }
 
-float *dev(const std::vector<float> &v) {
-    float *p = nullptr;
+template <class T>
+T *dev(const std::vector<T> &v) {
+    T *p = nullptr;
     CK(cudaMalloc(&p, v.size() * 4));
     CK(cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
     return p;
@@ -147,6 +148,7 @@ void test_refused() {
     const float *in = dev(std::vector<float>(1 << 20));
     float *out = dev(std::vector<float>(1 << 20));
     const uint16_t *w = (const uint16_t *)in;
+    const int *one = dev(std::vector<int>(KQ_SEL_CAP, 1));  // the sparse attention's keys, and how many
     struct Entry {
         const char *name;
         int wrong;
@@ -170,6 +172,22 @@ void test_refused() {
                   stbl_qw_gdn_rec(out, in, 0, in, in, out + (1 << 19), 1, 0, 1, i == 1 ? 48 : 32, i == 2, nullptr, i == 3 ? 0 : -1, -1);
               }},
              {"stbl_qw_gdn_out", 2, [&](int i) { stbl_qw_gdn_out(out, in, in, w, 1, i == 1 ? 48 : 32, i != 2, nullptr); }},
+             {"stbl_qw_qk_post", 3,
+              [&](int i) {
+                  stbl_qw_qk_post(out, out + 4096, out + 8192, in, in, w, w, in, 0, 1, i == 1 ? 24 : 16, i == 2 ? 0 : 2, nullptr, i == 3 ? 0 : -1, 0);
+              }},
+             {"stbl_qw_kv_write", 1, [&](int i) { stbl_qw_kv_write(out, out + 512, in, in, 0, 1, i == 1, i == 1, nullptr); }},
+             {"stbl_qw_idx_post", 2, [&](int i) { stbl_qw_idx_post(out, out + 512, in, w, in, 0, 1, i == 1, nullptr, i == 2 ? 0 : -1, 0); }},
+             {"stbl_qw_idx_pool", 1, [&](int i) { stbl_qw_idx_pool(out, in, w, in, 0, 1, i == 1, nullptr); }},
+             {"stbl_qw_idx_select", 2,
+              [&](int i) {
+                  stbl_qw_idx_select((int *)out, (int *)out + KQ_SEL_CAP, nullptr, 0, in, in, 0, 1, KQ_SEL_CAP, i == 1, nullptr, i == 2 ? 0 : -1, 0);
+              }},
+             {"stbl_qw_qsa_attn", 5,
+              [&](int i) {
+                  stbl_qw_qsa_attn(out, in, in, in, in, one, one, 0, 1, i == 1 ? 24 : 16, i == 2, i == 3 ? 1 : 2, i == 4, 1, nullptr, nullptr,
+                                   i == 5 ? 0 : -1, 0);
+              }},
          }) {
         bool right = error([&] { e.call(0); }).empty();
         for (int i = 1; i <= e.wrong; i++) {
