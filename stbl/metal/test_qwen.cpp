@@ -1,7 +1,7 @@
 // The host side of Qwen4-35B-A3B on macOS (docs/qwen4-metal.md, step 1): the recipe takes the release's configuration and sets the switches that
 // have another value on macOS, for its load alone; a form without a Metal version is off, and an error when it is asked for; the shared
 // kernels ask whether a stream's router takes the softmax and whether a matrix is an output head with BF16 logits. Also that the recipe's own
-// kernels refuse another width, and the forms of the 4-bit checkpoint (step 3).
+// kernels refuse other sizes, and the forms of the 4-bit checkpoint (step 3).
 //   python3 stbl/metal/test_programs.py qwen    builds this program and runs it
 #include "model.cu"  // the recipe is in its anonymous namespace
 
@@ -141,31 +141,45 @@ std::vector<float> get(const float *p, size_t n, cudaStream_t st = nullptr) {
     return v;
 }
 
+// The recipe's kernels are for this model alone: an entry point takes what the recipe asks for (call 0), and with one argument of another model
+// or of a form that Metal does not have (calls 1 to `wrong`) it is an error that says so.
 void test_refused() {
-    float *p = dev(std::vector<float>(4 * 2560));
-    const uint16_t *w = (const uint16_t *)p;
+    const float *in = dev(std::vector<float>(1 << 20));
+    float *out = dev(std::vector<float>(1 << 20));
+    const uint16_t *w = (const uint16_t *)in;
     struct Entry {
         const char *name;
-        int mode;  // Transformers' form
-        std::function<void(int dim, int mode)> call;
-        bool dim = true;  // whether it takes the width
+        int wrong;
+        std::function<void(int)> call;
     };
     std::string taken;
     for (const Entry &e : std::vector<Entry>{
-             {"stbl_qw_hc_norm", 1, [&](int d, int f) { stbl_qw_hc_norm(p, p, w, 1, d, f, nullptr); }},
-             {"stbl_qw_hc_lowrank_act", 1, [&](int, int f) { stbl_qw_hc_lowrank_act(p, p, 1, 256, f, nullptr); }, false},
-             {"stbl_qw_hc_mix", 1, [&](int d, int f) { stbl_qw_hc_mix(p, nullptr, p, p, nullptr, 1, d, f, nullptr); }},
-             {"stbl_qw_hc_combine", 2, [&](int d, int f) { stbl_qw_hc_combine(p, p, p, p, 1, d, f, nullptr); }},
-             {"stbl_qw_hc_combine_norm", 2, [&](int d, int f) { stbl_qw_hc_combine_norm(p, p, p, p, p, w, 1, d, f, 0, nullptr); }},
-             {"stbl_qw_shared_act", 1, [&](int, int f) { stbl_qw_shared_act(p, p, p, 1, 512, f, nullptr); }, false},
-             {"stbl_qw_shared_gate", 1, [&](int d, int f) { stbl_qw_shared_gate(p, p, p, 1, d, f, nullptr); }},
+             {"stbl_qw_hc_norm", 2, [&](int i) { stbl_qw_hc_norm(out, in, w, 1, i == 1 ? 2560 : 2048, i != 2, nullptr); }},
+             {"stbl_qw_hc_lowrank_act", 1, [&](int i) { stbl_qw_hc_lowrank_act(out, in, 1, 256, i != 1, nullptr); }},
+             {"stbl_qw_hc_mix", 2, [&](int i) { stbl_qw_hc_mix(out, nullptr, in, in, nullptr, 1, i == 1 ? 2560 : 2048, i != 2, nullptr); }},
+             {"stbl_qw_hc_combine", 2, [&](int i) { stbl_qw_hc_combine(out, in, in, in, 1, i == 1 ? 2560 : 2048, i == 2 ? 1 : 2, nullptr); }},
+             {"stbl_qw_hc_combine_norm", 2,
+              [&](int i) { stbl_qw_hc_combine_norm(out, out + 8192, in, in, in, w, 1, i == 1 ? 2560 : 2048, i == 2 ? 0 : 2, 0, nullptr); }},
+             {"stbl_qw_shared_act", 1, [&](int i) { stbl_qw_shared_act(out, in, in, 1, 512, i != 1, nullptr); }},
+             {"stbl_qw_shared_gate", 2, [&](int i) { stbl_qw_shared_gate(out, in, in, 1, i == 1 ? 2560 : 2048, i != 2, nullptr); }},
+             {"stbl_qw_gdn_rec_row", 1, [&](int i) { stbl_qw_gdn_rec_row(i == 1 ? 48 : 32); }},
+             {"stbl_qw_gdn_conv", 2, [&](int i) { stbl_qw_gdn_conv(out, out + 8192, in, w, 1, 0, 11, 1, i == 1 ? 48 : 32, i != 2, nullptr); }},
+             {"stbl_qw_gdn_prep", 2, [&](int i) { stbl_qw_gdn_prep(out, out + 8192, in, in, in, w, w, 1, i == 1 ? 48 : 32, i != 2, 0, nullptr); }},
+             {"stbl_qw_gdn_rec", 3,
+              [&](int i) {
+                  stbl_qw_gdn_rec(out, in, 0, in, in, out + (1 << 19), 1, 0, 1, i == 1 ? 48 : 32, i == 2, nullptr, i == 3 ? 0 : -1, -1);
+              }},
+             {"stbl_qw_gdn_out", 2, [&](int i) { stbl_qw_gdn_out(out, in, in, w, 1, i == 1 ? 48 : 32, i != 2, nullptr); }},
          }) {
-        const std::string form = error([&] { e.call(2048, 0); }), width = e.dim ? error([&] { e.call(2560, e.mode); }) : form;
-        const bool right = error([&] { e.call(2048, e.mode); }).empty() && has(form, e.name) && has(form, "BF16") && width == form;
+        bool right = error([&] { e.call(0); }).empty();
+        for (int i = 1; i <= e.wrong; i++) {
+            const std::string why = error([&] { e.call(i); });
+            right = right && has(why, e.name) && has(why, "BF16");
+        }
         if (!right) taken += std::string(e.name) + " ";
     }
     CK(cudaDeviceSynchronize());
-    say("the recipe's kernels refuse the 4-bit checkpoint's forms and another width", taken.empty(), taken);
+    say("the recipe's kernels refuse other sizes, and the forms that Metal does not have", taken.empty(), taken);
 }
 
 void test_softmax() {

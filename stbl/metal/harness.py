@@ -54,7 +54,7 @@ def _prototypes():
         _TYPES.update({t: ctypes.c_void_p for t in re.findall(r"typedef struct \w+\s*\*\s*(\w+)\s*;|typedef void \(\*(\w+)\)", text) for t in t if t})
         _TYPES.update({t: _TYPES[b] for b, t in re.findall(r"typedef ([\w ]+?) (\w+)\s*;", text) if b in _TYPES})
         for ret, name, args in re.findall(r"\b((?:const\s+|unsigned\s+(?:long\s+long\s+)?)?\w*\s*\**)\s*\b((?:stbl_|cuda[A-Z]|cu[A-Z]|mtl_)\w*)\s*\(([^()]*)\)\s*;", text):
-            args = [re.sub(r"=.*|\[\w*\]", lambda m: "*" if m[0][0] == "[" else "", " ".join(a.split())) for a in args.split(",")]
+            args = [re.sub(r" ?=.*|\[\w*\]", lambda m: "*" if m[0][0] == "[" else "", " ".join(a.split())) for a in args.split(",")]
             out.setdefault(name, (ret, [a for a in args if a and a != "void"]))
     return out
 
