@@ -20,7 +20,7 @@ void gemv_bf16(const char *name, float *y, size_t ys, const void *w, const float
 extern "C" {
 
 void stbl_gemv_bf16_n(float *y, const void *w, const float *x, size_t xs, int rows, int k, int round_out, int group_rows, int n, cudaStream_t st) {
-    // (CUDA's asks ops/head_bf16.cu here too: that head has no Metal version, and stbl_hb_open, which turns it on, throws.)
+    if (stbl_hb_gemv(y, w, x, xs, rows, k, round_out, group_rows, n, st)) return;  // the output head with BF16 logits (head_bf16.mm)
     if (stbl_hr_gemv(y, w, x, xs, rows, k, round_out, group_rows, n, st)) return;  // STBL_HEAD_ROWS: the head from the drive (core/head_rows.cpp)
     if (n < 1 || n > 8) throw std::runtime_error("stbl_gemv_bf16_n: " + std::to_string(n) + " columns, not 1 to 8");
     gemv_bf16("stbl_gemv_bf16_n", y, rows, w, x, xs, rows, k, round_out, group_rows, n, st);

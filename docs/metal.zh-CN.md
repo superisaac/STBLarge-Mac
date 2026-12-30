@@ -118,7 +118,7 @@ xcrun metal --version
 | 测了什么 | 结果 |
 |---|---|
 | 带 `F_NOCACHE` 的 `pread`，在那个 48 GiB 文件里随机偏移读 2 MiB | 4、8、16、32 个读在途：6.19 到 6.22 GiB/s。做步骤 1.3 时重测过，每次运行前先把这个文件的页从页缓存里清掉：1 个读在途 3.90，2 个 6.00，4 到 32 个 6.18 到 6.20。（第一次测的“2 个在途 3.91”其实是 1 个在途的数。） |
-| 同样的读，但 buffer 地址或文件偏移不是 4 KiB 的倍数 | 带了 `F_NOCACHE` 也照样走页缓存：4 秒后文件有 9 GiB 以上在页缓存里。 |
+| 同样的读，但 buffer 地址或文件偏移不是 4 KiB 的倍数 | 带了 `F_NOCACHE` 也照样走页缓存：4 秒后文件有 9 GiB 以上在页缓存里。不超过 256 KiB 的读不会在那里留下什么，但硬盘会为它们读整个 16 KiB 的页：一行 256 字节要读 16.2 KiB，而读它所在的对齐的块只要 4.2。 |
 | `MTLIOCommandQueue` 读进一块共享 buffer，同一个文件 | 7.3 到 8.9 GiB/s，**但它经过页缓存**：它跑完之后，对同一个文件的 `pread` 读到 8.0 GiB/s，而不是 6.2。它不能替代 `O_DIRECT`，本计划不用它。 |
 | 用 `pread` 把 2 MiB 的块直接读进一块 1 GiB、用 `makeBuffer(bytesNoCopy:)` 包起来的匿名 `mmap` 区域 | CPU 算出的这些字节的校验和与 GPU 算出的相等。GPU 读到的就是 `pread` 写进去的，没有拷贝。 |
 | 16 个 `pread` 读线程以 6.17 GiB/s 读一个冷的 48 GiB 文件，同时 GPU 核函数在流式读内存 | GPU 核函数：中位数 330 GiB/s，最好 336。比单独跑的 344 GiB/s 低约 4%。 |
@@ -363,7 +363,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 7 项都已完成。每一项是什么，怎么检查过：
 
-1. **构建。** 在 Mac 上 `make -C stbl` 构建出 `libstbl-metal.dylib` 和 `libstbl.metallib`，目标文件在 `stbl/build/metal`。主机端是 CUDA 库里每个不含设备代码的单元，按 C++ 对着 `metal/shim` 编译。没有 Metal 版本的入口（步骤 5.5 之后 126 个）是一个抛出带自己名字的错误的函数（`metal/gen_stubs.sh`），其他任何未定义的符号都会让链接失败。`metal/test_library.py` 检查：库加载时每个符号都有着落，`stbl.h` 的 69 个函数都有定义，遇到不支持的模型会拒绝，报错里写明支持哪些。CUDA 构建的输入与移植前相同：`metal/test_cuda_build.py` 把 `make` 在 Linux 上执行的命令（按 Linux 系统做 `make -n`），以及这些命令读取的 388 个文件的内容，与 `main` 的对比。其中 370 个没有改动，16 个去掉 `__APPLE__` 块后相同，另外两个只差一处注释或一个空行。这些块会推移行号，但没有一个文件用到行号。这个测试不需要 CUDA 工具链。
+1. **构建。** 在 Mac 上 `make -C stbl` 构建出 `libstbl-metal.dylib` 和 `libstbl.metallib`，目标文件在 `stbl/build/metal`。主机端是 CUDA 库里每个不含设备代码的单元，按 C++ 对着 `metal/shim` 编译。没有 Metal 版本的入口（步骤 5.5 之后 126 个；Qwen4-35B-A3B 也注册之后是 162 个，见[它的计划](qwen4-metal.zh-CN.md)的步骤 1）是一个抛出带自己名字的错误的函数（`metal/gen_stubs.sh`），其他任何未定义的符号都会让链接失败。`metal/test_library.py` 检查：库加载时每个符号都有着落，`stbl.h` 的 69 个函数都有定义，遇到不支持的模型会拒绝，报错里写明支持哪些。CUDA 构建的输入与移植前相同：`metal/test_cuda_build.py` 把 `make` 在 Linux 上执行的命令（按 Linux 系统做 `make -n`），以及这些命令读取的 388 个文件的内容，与 `main` 的对比，也可以指定别的提交。与移植前的提交（9e94708）相比，其中 367 个没有改动，19 个去掉 `__APPLE__` 块后相同，另外两个只差一处注释或一个空行。这些块会推移行号，但没有一个文件用到行号。这个测试不需要 CUDA 工具链。
 2. **`doctor`。** 在 Mac 上它检查 macOS 版本与芯片、GPU（它的 family、Metal 的工作集和最大的 buffer）、内存、页大小、Metal 工具链、库能否带着自己的核函数启动 GPU、Python 包、读速度；给了模型时，还检查它的文件，以及其中一个能否用 `F_NOCACHE` 打开。状态沿用 `docs/doctor.md` 的，该文档有 macOS 小节。`run` 和 `serve` 在下载模型之前也先让库启动一次，因为缺核函数文件、或者 GPU 运行不了它们时，库照样能加载（`metal/test_canary.py`）。
 3. 第 5.3 节的**读盘模块**。`metal/test_reader.cpp` 把 1 字节到 2 MiB 的随机块逐字节与文件对比：请求、预取和后台读一起进行，提升、取消和放弃的任务，读到文件末尾的短读，错误，以及完成数超过环容量的情形。它还检查这些读不进页缓存。在第 3.4 节的 48 GiB 文件上，引擎的读盘模块在 4 到 32 个读在途时是 6.12 到 6.15 GiB/s（`test_reader speed FILE`），与直接用 `pread` 的速度相当。
 4. 第 5.4 节的**内存估算**，由 `metal/test_memory.cpp` 检查：计数器对照 `vm_stat`，以及每一条限制。步骤 3.4 的小模型用它在几种限制下载入过；限制不留余地时，载入会被拒绝。
@@ -755,8 +755,8 @@ stbl/metal/
   ops/row.h              一个 threadgroup 处理一行值时的读和写
   ops/argmax.h           几个 argmax 的合并
   ops/*.metal, ops/*.mm  共享核函数与它们的 launcher，C 函数与 stbl/ops/*.cu 相同：act_quant、argmax、bw_probe、
-                         draft_screen、embed、expert_cols、gemv_mx6、gemv_n、head_bf16、head_screen、router_sigmoid；以及
-                         core/leaf.cu 和 core/sample.cu 的核函数
+                         draft_screen、embed、expert_cols、gemv_mx6、gemv_n、head_bf16、head_screen、router_sigmoid、router_softmax；
+                         以及 core/leaf.cu 和 core/sample.cu 的核函数
   gen_stubs.sh           为每个还没有 Metal 版本的入口生成一个会抛出错误的函数
   canary.metal           检查编译参数和 quad-group 线程的核函数
   test_*.py, test_*.cpp  测试；test_programs.py 构建并运行其中的 C++ 程序，harness.py 供核函数的测试使用，
@@ -766,6 +766,8 @@ stbl/models/mistral_large5/
                          （含 kernels_ml5_pf.cu 的核函数）、ml5_mx、mtp、vision
 stbl/models/qwen4_exp/
   kernels_vision.*       写入一个序列里图片各行的核函数，NemoChonk 也用它
+  kernels_misc.mm, kernels_gdn.mm, kernels_off.mm
+                         Qwen4-35B-A3B 里不需要核函数的部分（docs/qwen4-metal.zh-CN.md）
 stbl/Makefile            一个 Darwin 分支；Linux 的规则不动
 stbl/backends.py         后端表：CUDA、Metal
 stbl/doctor.py, serve.py, vision_mem.py

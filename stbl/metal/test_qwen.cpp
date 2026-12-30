@@ -1,0 +1,244 @@
+// The host side of Qwen4-35B-A3B on macOS (docs/qwen4-metal.md, step 1): the recipe takes the release's configuration and sets the switches that
+// have another value on macOS, for its load alone; a form without a Metal version is off, and an error when it is asked for; the shared
+// kernels ask whether a stream's router takes the softmax and whether a matrix is an output head with BF16 logits.
+//   python3 stbl/metal/test_programs.py qwen    builds this program and runs it
+#include "model.cu"  // the recipe is in its anonymous namespace
+
+#include "metal/mem_runtime.h"
+
+extern char **environ;
+
+namespace {
+
+int g_failed = 0;
+void say(const std::string &name, bool ok, const std::string &detail = "") {
+    printf("%s %s%s%s\n", ok ? "ok  " : "FAIL", name.c_str(), detail.empty() ? "" : ": ", detail.c_str());
+    fflush(stdout);
+    g_failed += !ok;
+}
+template <class F>
+std::string error(F f) {
+    try {
+        f();
+    } catch (const std::exception &e) {
+        return e.what();
+    }
+    return "";
+}
+bool has(const std::string &s, const char *part) { return s.find(part) != std::string::npos; }
+
+// What the load reads of the release's config.json
+const char *const kConfig = R"({"architectures": ["Qwen4MoeForConditionalGeneration"], "model_type": "qwen4_moe", "text_config": {
+    "eos_token_id": 248044, "hc_count": 4, "hc_lowrank": 256, "head_dim": 256, "heads_per_ngram": 8, "hidden_size": 2048, "indexer_budget": 2048,
+    "indexer_compress_ratio": 4, "indexer_head_dim": 128, "indexer_kv_heads": 1, "indexer_n_heads": 4, "layer_types": ["linear_attention",
+    "linear_attention", "linear_attention", "full_attention", "linear_attention"], "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128,
+    "linear_num_key_heads": 16, "linear_num_value_heads": 32, "linear_value_head_dim": 128, "moe_intermediate_size": 512,
+    "mtp": {"num_hidden_layers": 1, "rope_theta": 10000000}, "mtp_num_hidden_layers": 1, "ngram_size": 3, "num_attention_heads": 16,
+    "num_experts": 256, "num_experts_per_tok": 8, "num_hidden_layers": 5, "num_key_value_heads": 2, "output_gate_type": "sigmoid",
+    "ple_conv_kernel_size": 4, "ple_embed_dim": 2048, "ple_layer_ids": [2], "rms_norm_eps": 1e-06,
+    "rope_parameters": {"partial_rotary_factor": 0.25, "rope_theta": 10000000, "rope_type": "default"}, "shared_expert_intermediate_size": 512,
+    "split_ngram_parts": 128, "vocab_size": 248320}})";
+
+// A model whose load has read its configuration, and nothing else
+struct Config {
+    std::unique_ptr<stbl_model> m = std::make_unique<stbl_model>();
+    Config(const std::string &dir, const std::string &text = kConfig) {
+        FILE *f = fopen((dir + "/config.json").c_str(), "w");
+        if (!f || fputs(text.c_str(), f) < 0 || fclose(f)) throw std::runtime_error("cannot write " + dir + "/config.json");
+        CkptMeta g;
+        std::string e;
+        m->recipe = make_recipe(dir);
+        if (!g.open(dir, e)) throw std::runtime_error(e);
+        m->recipe->meta(g, dir);
+        m->recipe->load(m.get(), g, LoadStep::kConfig);
+    }
+};
+
+std::string env(const char *k) {
+    const char *v = getenv(k);
+    return v ? v : "unset";
+}
+
+// (first, for the forms' switches are read once a process)
+void test_forms(const std::string &dir) {
+    for (const char *k : {"STBL_QW_QSA_PAR", "STBL_QW_PF_XBATCH", "STBL_QW_GATE1"}) {
+        setenv(k, "1", 1);
+        const std::string e = error([&] {
+            Config c(dir);
+            stbl_qw_gate1_on();  // (a forward asks for this one, not the load)
+        });
+        say(std::string(k) + "=1 is an error, for the form has no Metal version", has(e, k) && has(e, "no Metal version"), e);
+        unsetenv(k);
+    }
+    say("the forms are off, and hold no memory", !stbl_qw_qsa_par_on() && !stbl_qw_pf_xbatch() && !stbl_qw_gate1_on() && !stbl_qw_qsa_par_forget() &&
+                                                     !stbl_qw_xpipe_forget() && !stbl_qw_shpipe_forget());
+}
+
+void test_config(const std::string &dir) {
+    const std::vector<std::pair<const char *, const char *>> on_a_mac = {
+        {"STBL_QW_QSA_PAR", "0"}, {"STBL_QW_PF_XBATCH", "0"}, {"STBL_QW_ENGRAM_MEM", "0"}, {"STBL_QW_ROPE_HOST", "1"},
+        {"STBL_F11", "0"},        {"STBL_F12", "0"},          {"STBL_F11_RES", "0"},       {"STBL_F12_RES", "0"},
+    };
+    {
+        Config x(dir);
+        const Cfg &c = x.m->c;
+        QwState &s = *qw_of(x.m.get());
+        say("config.json of the release gives the recipe and its sizes",
+            !strcmp(x.m->recipe->name(), "qwen4_moe") && c.layers == 5 && c.dim == 2048 && c.experts == 256 && c.topk == 8 && c.hc == 4 &&
+                s.kind == QwKind::kBf16 && s.round == &kQwRoundHf && s.c.lv_heads == 32 && s.c.heads == 16 && s.c.ngram_hd == 128,
+            x.m->recipe->name());
+        say("a position's record has the 6208 values of 16 keys and 32 values, gates and factors", stbl_qw_gdn_rec_row(s.c.lv_heads) == 6208);
+        std::string bad;
+        for (auto &[k, v] : on_a_mac)
+            if (env(k) != v) bad += std::string(k) + " " + env(k) + " ";
+        say("the switches have their values for a Mac during the load", bad.empty(), bad);
+        for (const char *k : {"STBL_DIRECT_SLOT", "STBL_PF_DEVTMP", "STBL_QW_GR_SEL", "STBL_QW_F11_MERGE", "STBL_QW_SHGU"})
+            if (env(k) != "unset") bad += std::string(k) + " " + env(k) + " ";
+        say("and what chooses among CUDA's kernels stays unset", bad.empty() && !s.gr_sel && !s.f11m && !s.shgu && !s.f11rd && s.gr_bf16, bad);
+        say("no guess during a stall", !x.m->recipe->guesses());
+        qw_env_restore(s);
+        for (char **e = environ; *e; e++)
+            if (!strncmp(*e, "STBL_", 5)) bad += std::string(*e) + " ";
+        say("nothing of it stays in the environment", bad.empty(), bad);
+    }
+    {
+        for (auto [k, v] : {std::pair<const char *, const char *>{"STBL_QW_ENGRAM_MEM", "1"}, {"STBL_QW_ROPE_HOST", "0"}, {"STBL_SPEC_PF", "2"}}) setenv(k, v, 1);
+        Config x(dir);
+        const std::string in = env("STBL_QW_ENGRAM_MEM") + env("STBL_QW_ROPE_HOST");
+        qw_env_restore(*qw_of(x.m.get()));
+        say("a switch that is set keeps its value", in == "10" && env("STBL_QW_ENGRAM_MEM") + env("STBL_QW_ROPE_HOST") == "10", in);
+        say("STBL_SPEC_PF asks for the guess", x.m->recipe->guesses());
+        for (const char *k : {"STBL_QW_ENGRAM_MEM", "STBL_QW_ROPE_HOST", "STBL_SPEC_PF"}) unsetenv(k);
+    }
+    // Qwen3.8-Flash-Next's sizes, one at a time (an n-gram's row is as wide as the hidden size)
+    std::string taken;
+    using Change = std::array<const char *, 3>;
+    for (auto &one : {std::vector<Change>{{"\"hidden_size\": ", "2048", "2560"}, {"\"ple_embed_dim\": ", "2048", "2560"}},
+                      {{"\"linear_num_value_heads\": ", "32", "48"}},
+                      {{"\"num_attention_heads\": ", "16", "24"}}}) {
+        std::string t = kConfig;
+        for (auto [k, was, is] : one) {
+            const std::string from = std::string(k) + was;
+            t.replace(t.find(from), from.size(), std::string(k) + is);
+        }
+        const std::string e = error([&] { Config x(dir, t); });
+        if (!has(e, "a configuration the kernels do not take")) taken += std::string(one[0][0]) + one[0][2] + " " + e + " ";
+    }
+    say("a model of other sizes is refused", taken.empty(), taken);
+}
+
+float *dev(const std::vector<float> &v) {
+    float *p = nullptr;
+    CK(cudaMalloc(&p, v.size() * 4));
+    CK(cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
+    return p;
+}
+std::vector<float> get(const float *p, size_t n, cudaStream_t st = nullptr) {
+    std::vector<float> v(n);
+    CK(cudaStreamSynchronize(st));
+    CK(cudaMemcpy(v.data(), p, n * 4, cudaMemcpyDeviceToHost));
+    return v;
+}
+
+void test_softmax() {
+    cudaStream_t a, b;
+    for (cudaStream_t *st : {&a, &b}) CK(cudaStreamCreateWithFlags(st, cudaStreamNonBlocking));
+    std::vector<float> in(512);
+    for (int i = 0; i < 512; i++) in[i] = (float)(i - 256) / 32;
+    float *s = dev(in), *h = dev(std::vector<float>(512));
+    auto sigmoid = [&](cudaStream_t st) {
+        stbl_sigmoid_to(h, s, 512, st);
+        return get(h, 512, st);
+    };
+    const std::vector<float> want = sigmoid(a);
+    stbl_router_softmax_set(a, 256, STBL_RS_TORCH);
+    stbl_router_softmax_set(a, 256, STBL_RS_TORCH);  // (a prefill sets it again)
+    const std::string e = error([&] { sigmoid(a); }), own = error([&] { stbl_sigmoid(h, 512, a); });
+    say("a router whose stream takes the softmax gets no sigmoid instead", has(e, "stbl_rs_take") && e == own, e);
+    say("the routers of another stream keep it", sigmoid(b) == want);
+    stbl_router_softmax_set(a, 0, 0);
+    say("and so does this one once the softmax is off", sigmoid(a) == want);
+    for (cudaStream_t st : {a, b}) stbl_router_softmax_set(st, 256, STBL_RS_TORCH);
+    stbl_router_softmax_set(a, 0, 0);
+    say("which leaves another model's on", sigmoid(a) == want && has(error([&] { sigmoid(b); }), "stbl_rs_take"));
+    stbl_router_softmax_set(b, 0, 0);
+    std::string bad = error([&] { stbl_router_softmax_set(a, 512, STBL_RS_TORCH); });
+    say("other numbers of experts are refused", has(bad, "512 experts"), bad);
+    bad = error([&] { stbl_router_softmax_set(a, 256, STBL_RS_VLLM_CUDA); });
+    say("and so are the 4-bit checkpoint's variants", has(bad, "torch's softmax"), bad);
+    char many[9];  // (the streams' names are all that counts)
+    for (int i = 0; i < 8; i++) stbl_router_softmax_set((cudaStream_t)&many[i], 256, STBL_RS_TORCH);
+    bad = error([&] { stbl_router_softmax_set((cudaStream_t)&many[8], 256, STBL_RS_TORCH); });
+    for (int i = 0; i < 8; i++) stbl_router_softmax_set((cudaStream_t)&many[i], 0, 0);
+    say("8 models can have it at once", has(bad, "more than 8") && sigmoid(a) == want, bad);
+    CK(cudaStreamDestroy(a));
+    CK(cudaStreamDestroy(b));
+}
+
+void test_head() {
+    const int rows = 512, k = 256, n = 3;
+    std::mt19937 rng(1);
+    std::normal_distribution<float> d;
+    std::vector<uint16_t> bits(rows * k);
+    for (uint16_t &w : bits) {
+        const float f = d(rng);
+        uint32_t u;
+        memcpy(&u, &f, 4), w = (uint16_t)(u >> 16);
+    }
+    void *head, *other;
+    CK(cudaMalloc(&head, bits.size() * 2));
+    CK(cudaMalloc(&other, bits.size() * 2));
+    for (void *p : {head, other}) CK(cudaMemcpy(p, bits.data(), bits.size() * 2, cudaMemcpyHostToDevice));
+    std::vector<float> in(n * k);
+    for (float &x : in) x = d(rng);
+    float *x = dev(in), *y = dev(std::vector<float>(n * rows));
+    auto gemv = [&](const void *w, int round_out) {
+        stbl_gemv_bf16_n(y, w, x, k, rows, k, round_out, 0, n, nullptr);
+        return get(y, n * rows);
+    };
+    const std::vector<float> exact = gemv(head, 0), rounded = gemv(head, 1);
+    say("a matrix that is no such head", exact != rounded && !stbl_hb_owns(head) && !stbl_hb_owns(nullptr));
+    stbl_hb_open(head, rows, k);
+    say("the output head's logits are BF16 values", gemv(head, 0) == rounded && gemv(head, 1) == rounded && stbl_hb_owns(head) && !stbl_hb_order(head));
+    say("another matrix's products stay as they are", gemv(other, 0) == exact && !stbl_hb_owns(other));
+    std::string e = error([&] { stbl_hb_open(head, rows, k); });
+    say("a head is opened once", has(e, "open already"), e);
+    e = error([&] { stbl_hb_open(nullptr, rows, k); });
+    say("and there has to be one", has(e, "no head"), e);
+    int *out = (int *)dev(std::vector<float>(4 * n));
+    e = error([&] { stbl_head_screen(out, y, y, head, x, rows, k, n, 64, y, nullptr); });
+    say("its screen does not run without the rounding", has(e, "stbl_hb_screen"), e);
+    e = error([&] { gemv(head, 0), stbl_gemv_bf16_n(y, head, x, k, rows, k, 0, 0, 9, nullptr); });
+    say("after a product that fails the next one is rounded, too", has(e, "9 columns") && gemv(head, 0) == rounded, e);
+    stbl_hb_open(other, rows, k);
+    stbl_hb_close(head);
+    say("closing it leaves another model's open", gemv(head, 0) == exact && gemv(other, 0) == rounded);
+    stbl_hb_close(other);
+    stbl_hb_close(other);
+    say("and closed it is a matrix again", gemv(other, 0) == exact && !stbl_hb_owns(other));
+    char many[9];  // (the heads' addresses are all that counts)
+    for (int i = 0; i < 8; i++) stbl_hb_open(&many[i], 1, 1);
+    e = error([&] { stbl_hb_open(&many[8], 1, 1); });
+    for (int i = 0; i < 8; i++) stbl_hb_close(&many[i]);
+    say("8 models can have such a head at once", has(e, "more than 8") && !stbl_hb_owns(&many[0]) && gemv(head, 0) == exact, e);
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    if (argc != 2) return printf("usage: test_qwen DIR\n"), 2;
+    std::vector<std::string> set;  // the tests' own values only
+    for (char **e = environ; *e; e++)
+        if (!strncmp(*e, "STBL_", 5)) set.push_back(std::string(*e).substr(0, strcspn(*e, "=")));
+    for (const std::string &k : set) unsetenv(k.c_str());
+    try {
+        test_forms(argv[1]);
+        test_config(argv[1]);
+        test_softmax();
+        test_head();
+    } catch (const std::exception &e) {
+        say("no error", false, e.what());
+    }
+    printf("test_qwen: %d failed\n", g_failed);
+    return g_failed ? 1 : 0;
+}

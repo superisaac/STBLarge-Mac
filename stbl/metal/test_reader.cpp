@@ -5,6 +5,9 @@
 //   stbl/build/metal/test_reader speed FILE       the reader's rate on FILE (larger than the memory, or not in the page cache)
 #include "model.cu"  // the reader is in its anonymous namespace
 
+#include <libproc.h>
+#include <sys/resource.h>
+
 #include "metal/mem_runtime.h"
 
 namespace {
@@ -53,6 +56,12 @@ size_t cached_pages(const File &f, bool drop) {
     munmap(p, n);
     close(fd);
     return (size_t)std::count_if(in.begin(), in.end(), [](char c) { return c & MINCORE_INCORE; });
+}
+
+uint64_t drive_bytes() {  // that this process has read from the drive so far
+    rusage_info_v4 r = {};
+    proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&r);
+    return r.ri_diskio_bytesread;
 }
 
 // A model that has a reader and nothing else.
@@ -329,6 +338,84 @@ void test_rows(const std::vector<File> &files) {  // core/row_table.cu: a ring o
     close_ring(*rr.ur);
 }
 
+// The same rows past the page cache, as Qwen4-35B-A3B's n-gram rows are read: on a ring that has a buffer for the blocks around each row, and
+// by the threads that a prefill has (models/qwen4_exp/ngram.cu). A small read through the page cache need not leave its page there, but the
+// drive reads the whole page for it, 16 KiB. The last row of either table ends where its file ends.
+void test_direct_rows(const std::vector<File> &files) {
+    const int n = 2000, all = 100000;
+    RowTable t;
+    t.bytes[0] = 256, t.bytes[1] = 8;
+    for (int r = 0; r < 2; r++) {
+        t.fd[r] = open(files[r].path.c_str(), O_RDONLY), t.dfd[r] = files[r].fd;
+        t.off[r] = files[r].b.size() - (uint64_t)all * t.bytes[r];
+    }
+    std::vector<uint8_t> want(n * 264);
+    std::vector<uint64_t> row(n, all - 1);
+    std::mt19937_64 rng(9);
+    uint64_t blocks = 0;  // bytes in the 4 KiB blocks around them
+    for (int i = 0; i < n; i++) {
+        if (i) row[i] = rng() % all;
+        for (int r = 0; r < 2; r++) {
+            const uint64_t at = t.at(r, row[i]);
+            memcpy(&want[i * 264 + r * 256], &files[r].b[at], t.bytes[r]);
+            blocks += (at + t.bytes[r] + kAlign - 1) / kAlign * kAlign - at / kAlign * kAlign;
+        }
+    }
+    auto ring = [&](uint8_t *to) {
+        RowRing rr;
+        rr.ur = std::make_unique<Uring>();
+        ring_setup(*rr.ur, 2 * n);
+        rr.left.assign(1, 0);
+        rr.cp.resize(2 * n);
+        rr.dio = (uint8_t *)aligned_alloc(kAlign, rr.cp.size() * 2 * kAlign);
+        unsigned tail = *rr.ur->sq_tail, queued = 0;
+        for (int i = 0; i < n; i++) queued += row_queue(rr, t, row[i], to + i * 264, 0, i, kAlign, tail);
+        row_submit(rr, tail, queued);
+        row_reap(rr, 0);
+        close_ring(*rr.ur);
+    };
+    auto threads = [&](uint8_t *to) {
+        std::vector<QwNgItem> it;
+        for (int i = 0; i < n; i++) it.push_back({&t, row[i], to + i * 264});
+        qw_ng_pool(it);
+    };
+    auto read = [&](const std::string &how, const std::function<void(uint8_t *)> &f) {
+        std::vector<uint8_t> got;
+        size_t before = 0, after = 0;
+        uint64_t drive = 0;
+        int tries = 0;
+        bool past = false;
+        do {  // (other programs read the files, too: test_page_cache)
+            if (tries) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            before = cached_pages(files[0], true) + cached_pages(files[1], true);
+            got.assign(want.size(), 0xa5);
+            drive = drive_bytes();
+            f(got.data());
+            drive = drive_bytes() - drive;
+            after = cached_pages(files[0], false) + cached_pages(files[1], false);
+            past = !before && after <= 2 && drive <= blocks + (1 << 20);
+        } while (++tries < 5 && got == want && !past);
+        say("2000 rows and their companions " + how + " past the page cache", got == want && past,
+            std::to_string(after) + " pages in it, " + std::to_string(drive >> 10) + " KiB from the drive for blocks of " + std::to_string(blocks >> 10) +
+                " KiB, try " + std::to_string(tries) + (got == want ? "" : "; the bytes differ"));
+    };
+    read("on a ring", ring);
+    read("by threads", threads);
+    t.dfd[0] = t.dfd[1] = -1;
+    std::vector<uint8_t> got(want.size());
+    threads(got.data());
+    say("and by threads through it where there are no other descriptors", got == want);
+    std::string what;
+    t.off[0] += 256;  // (the last row is behind the end now)
+    try {
+        threads(got.data());
+    } catch (const std::exception &e) {
+        what = e.what();
+    }
+    say("a row past the end of a file fails", what == "qwen4_exp: n-gram row read failed", what);
+    for (int fd : t.fd) close(fd);
+}
+
 void test_ring(const std::vector<File> &files) {  // the three calls themselves
     Uring u;
     ring_setup(u, 2);
@@ -441,6 +528,7 @@ int main(int argc, char **argv) {
         test_job_states(files);
         test_cache_check(files);
         test_rows(files);
+        test_direct_rows(files);
         test_ring(files);
         test_open_close(files);
     } catch (const std::exception &e) {

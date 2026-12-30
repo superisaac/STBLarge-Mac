@@ -118,7 +118,7 @@ Each item is a small kernel that was compiled on this Mac at run time (`makeLibr
 | Measured | Result |
 |---|---|
 | `pread` with `F_NOCACHE`, 2 MiB at random offsets of the 48 GiB file | 4, 8, 16 and 32 in flight 6.19 to 6.22 GiB/s. Taken again for step 1.3, with the file's pages dropped from the page cache before each run: 1 in flight 3.90, 2 in flight 6.00, 4 to 32 in flight 6.18 to 6.20. (The first run had 3.91 for 2 in flight, which is the number of 1.) |
-| The same reads with the buffer's address or the file offset off a multiple of 4 KiB | They go through the page cache in spite of `F_NOCACHE`: more than 9 GiB of the file were in it after 4 seconds. |
+| The same reads with the buffer's address or the file offset off a multiple of 4 KiB | They go through the page cache in spite of `F_NOCACHE`: more than 9 GiB of the file were in it after 4 seconds. Reads of up to 256 KiB leave nothing there, but the drive reads whole pages of 16 KiB for them: 16.2 KiB for a row of 256 bytes, where the aligned blocks around it take 4.2. |
 | `MTLIOCommandQueue` loading into a shared buffer, the same file | 7.3 to 8.9 GiB/s, **but through the page cache**: after it ran, `pread` over the same file read 8.0 GiB/s instead of 6.2. It is not an `O_DIRECT` replacement and the plan does not use it. |
 | `pread` of 2 MiB pieces straight into a 1 GiB anonymous `mmap` region wrapped with `makeBuffer(bytesNoCopy:)` | The CPU's checksum of the bytes equals the GPU's. The GPU reads what `pread` wrote, with no copy. |
 | 16 `pread` readers at 6.17 GiB/s on a cold 48 GiB file while the GPU kernel streams | The GPU kernel: median 330 GiB/s, best 336. That is about 4% below 344 GiB/s alone. |
@@ -363,7 +363,7 @@ Each item is a question that changes the design, how to answer it, and what ends
 
 All seven are done; what each one is, and how it was checked:
 
-1. **The build.** `make -C stbl` on a Mac builds `libstbl-metal.dylib` and `libstbl.metallib`, with the objects in `stbl/build/metal`. The host side is every unit of the CUDA library without device code, compiled as C++ against `metal/shim`. An entry point without a Metal version (126 since step 5.5) is a function that throws an error with its name (`metal/gen_stubs.sh`), and any other undefined symbol fails the link. `metal/test_library.py` checks that the library loads with every symbol bound, defines the 69 functions of `stbl.h`, and refuses a model it does not run with an error that names the ones it runs. The CUDA build gets what it got before the port: `metal/test_cuda_build.py` compares with `main` the commands that `make` runs on Linux (`make -n` for a Linux system) and the text of the 388 files that they read. 370 of these have not changed, 16 are the same without their `__APPLE__` blocks, and in the other two a comment or an empty line differs. None of them uses the number of a line, which the blocks move. The test needs no CUDA toolchain.
+1. **The build.** `make -C stbl` on a Mac builds `libstbl-metal.dylib` and `libstbl.metallib`, with the objects in `stbl/build/metal`. The host side is every unit of the CUDA library without device code, compiled as C++ against `metal/shim`. An entry point without a Metal version (126 after step 5.5, and 162 since Qwen4-35B-A3B is registered too: step 1 of [its plan](qwen4-metal.md)) is a function that throws an error with its name (`metal/gen_stubs.sh`), and any other undefined symbol fails the link. `metal/test_library.py` checks that the library loads with every symbol bound, defines the 69 functions of `stbl.h`, and refuses a model it does not run with an error that names the ones it runs. The CUDA build gets what it got before the port: `metal/test_cuda_build.py` compares with `main`, or with a commit that it is given, the commands that `make` runs on Linux (`make -n` for a Linux system) and the text of the 388 files that they read. Since the commit before the port (9e94708) 367 of these have not changed, 19 are the same without their `__APPLE__` blocks, and in the other two a comment or an empty line differs. None of them uses the number of a line, which the blocks move. The test needs no CUDA toolchain.
 2. **`doctor`.** On a Mac it checks the macOS version and the chip, the GPU (its family, Metal's working set and its largest buffer), the memory, the page size, the Metal toolchain, that the library starts the GPU with its kernels, the Python packages, the read speed and, given a model, its files and that one opens with `F_NOCACHE`. The statuses are those of `docs/doctor.md`, which has a macOS section. `run` and `serve` have the library start before they download a model, for it also loads where its kernels are missing or the GPU cannot run them (`metal/test_canary.py`).
 3. **The reader** of section 5.3. `metal/test_reader.cpp` compares every byte of random pieces, of 1 byte to 2 MiB, with the files: requests, prefetches and background reads together, promotion, cancelled and abandoned jobs, short reads, errors, more completions than the ring holds. It also checks that the reads leave the page cache alone. On the 48 GiB file of section 3.4 the engine's reader gets 6.12 to 6.15 GiB/s with 4 to 32 reads in flight (`test_reader speed FILE`), the rate of plain `pread`.
 4. **The memory sizing** of section 5.4, checked by `metal/test_memory.cpp`: the counters against `vm_stat`, and each of the limits. The small model of step 3.4 loads with it, with several limits, and is refused when they leave no room.
@@ -755,8 +755,8 @@ stbl/metal/
   ops/row.h              the loads and stores of a block that works on a row of values
   ops/argmax.h           the merges of the argmaxes
   ops/*.metal, ops/*.mm  shared kernels and their launchers, the C functions of stbl/ops/*.cu: act_quant, argmax, bw_probe,
-                         draft_screen, embed, expert_cols, gemv_mx6, gemv_n, head_bf16, head_screen, router_sigmoid; and the kernels of
-                         core/leaf.cu and core/sample.cu
+                         draft_screen, embed, expert_cols, gemv_mx6, gemv_n, head_bf16, head_screen, router_sigmoid, router_softmax;
+                         and the kernels of core/leaf.cu and core/sample.cu
   gen_stubs.sh           makes a function that throws for each entry point without a Metal version
   canary.metal           the kernels that check the compiler flags and the threads of a quad-group
   test_*.py, test_*.cpp  the tests; test_programs.py builds and runs the C++ ones, harness.py is what the kernels' tests use,
@@ -766,6 +766,8 @@ stbl/models/mistral_large5/
                          (with the kernels of kernels_ml5_pf.cu), ml5_mx, mtp, vision
 stbl/models/qwen4_exp/
   kernels_vision.*       the kernel that writes a sequence's image rows, which NemoChonk uses too
+  kernels_misc.mm, kernels_gdn.mm, kernels_off.mm
+                         what needs no kernel for Qwen4-35B-A3B (docs/qwen4-metal.md)
 stbl/Makefile            one branch for Darwin; the rules for Linux are not touched
 stbl/backends.py         the table of backends: CUDA, Metal
 stbl/doctor.py, serve.py, vision_mem.py

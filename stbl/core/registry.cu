@@ -13,8 +13,9 @@ const RecipeEntry kRecipes[] = {
 #define STBL_MODEL_PART STBL_PART_REGISTRY
 #ifndef __APPLE__
 #include "../build/models.gen.cuh"
-#else  // the models with Metal kernels (docs/metal.md); the metal row of stbl/backends.py lists the same
+#else  // the models that macOS loads (docs/metal.md, docs/qwen4-metal.md); run and serve take those in the metal row of stbl/backends.py
 #include "../models/mistral_large5/model.cuh"
+#include "../models/qwen4_moe/model.cuh"
 #undef STBL_MODEL_PART
 #endif
 };

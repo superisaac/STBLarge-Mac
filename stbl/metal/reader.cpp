@@ -6,7 +6,7 @@
 //
 // Reads stay out of the page cache when the descriptor has F_NOCACHE (set where the engine opens it, core/engine_load.cu) and
 // the file offset and the address are multiples of 4 KiB, as the engine's O_DIRECT reads are; measured: a read at any other
-// alignment goes through the page cache.
+// alignment goes through the page cache, and the drive reads whole pages of 16 KiB for it.
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>

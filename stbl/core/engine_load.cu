@@ -293,6 +293,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
 #endif
         if (m->rfd.back() < 0) m->direct = false;
     }
+#ifdef __APPLE__
+    m->dio_align = kAlign;  // (a read at another offset or address goes through the page cache: metal/reader.cpp)
+#endif
     if (!m->direct && m->dslot) {  // STBL_DIRECT_SLOT: the pieces are copied from the stage into the host NUMA slots
         m->dslot = false;
         fprintf(stderr, "stbl: STBL_DIRECT_SLOT: no O_DIRECT descriptors, reads go through the stage\n");

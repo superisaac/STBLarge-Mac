@@ -523,6 +523,15 @@ void qw_config(stbl_model *m, const CkptMeta &g, const char *type, const std::ve
     c.scratch = c.dim;
     qw_env_default(s, "STBL_HEAD_ROWS", "0");  // the BF16 output head's hook (stbl_hb_open) and the row-read head do not go together
     if (s.kind == QwKind::kNvfp4) qw_nvfp4_switches(s);
+#ifdef __APPLE__
+    // The BF16 checkpoint on macOS (docs/qwen4-metal.md, section 6), each for this load and where the environment says nothing: the forms that
+    // Metal does not have are off, the n-gram table stays on the drive, the RoPE table is made on the CPU, where it is the same on every Mac,
+    // and copies of the weights beside the checkpoint are not looked for. (STBL_DIRECT_SLOT keeps the core's default, off.)
+    if (s.kind == QwKind::kBf16)
+        for (const auto &[k, v] : {std::pair<const char *, const char *>{"STBL_QW_QSA_PAR", "0"}, {"STBL_QW_PF_XBATCH", "0"}, {"STBL_QW_ENGRAM_MEM", "0"},
+                                   {"STBL_QW_ROPE_HOST", "1"}, {"STBL_F11", "0"}, {"STBL_F12", "0"}, {"STBL_F11_RES", "0"}, {"STBL_F12_RES", "0"}})
+            qw_env_default(s, k, v);
+#else
     // STBL_DIRECT_SLOT on the BF16 checkpoint (its experts come from the drive): default 1, as Hy4-flash's recipe (the expert cache
     // in host NUMA memory, the reads landing in the slots: no copy from the stage competing with the kernels); =0 turns it off.
     // Set for this load (qw_env_default), before its only read at the expert cache's allocation (core/engine_load.cu), which
@@ -537,6 +546,7 @@ void qw_config(stbl_model *m, const CkptMeta &g, const char *type, const std::ve
         fprintf(stderr, "stbl: qwen4_exp: STBL_PF_DEVTMP %s (the BF16 checkpoint's default 1 with STBL_DIRECT_SLOT on, unless set)\n",
                 dt && dt[0] ? dt : "unset");
     }
+#endif
     // STBL_F12 not set on the BF16 checkpoint: the experts' f12 directory beside the checkpoint (its path + ".f12") when it has
     // f12.manifest, set for this load (qw_env_default: gdec_decide and f12_open read it before LoadStep::kLookahead restores it; f12_open
     // checks the manifest against this checkpoint and prints its line); else its off line (res_io.cpp qw_res_io_f12_auto). =0 off;
@@ -1299,6 +1309,9 @@ void QwRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         x_sum_g = qw_of(m)->round->moe_sum == kQwSumGrouped;
         x_old = qw_of(m)->x_old;
         if (const char *sp = getenv("STBL_SPEC_PF"); kind == QwKind::kNvfp4) guess_ok = sp && sp[0];
+#ifdef __APPLE__  // (on either checkpoint: no model has used the guess on a Mac yet; docs/qwen4-metal.md, step 9)
+        if (const char *sp = getenv("STBL_SPEC_PF"); !(sp && sp[0])) guess_ok = false;
+#endif
         // STBL_QW_TIES_LOW=1: the BF16 checkpoint's equal scores ranked by expert (the lower first) instead of torch.topk's order
         torch_ranks = !qw_b_switch(*qw_of(m), "STBL_QW_TIES_LOW") && kind == QwKind::kBf16;
         // STBL_QW_SUM_SEQ=1: the BF16 checkpoint's routing denominator added one by one in rank order instead of torch's tree
@@ -1328,6 +1341,12 @@ void QwRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         break;
     case LoadStep::kFiles:
         if (s.kind == QwKind::kBf16) qw_fit_check(m, s);
+#ifdef __APPLE__  // the n-gram rows past the page cache: here the shards' descriptors, at kRows the ring's buffers (ngram.cu)
+        if (m->direct)
+            for (QwLayer &y : s.layer)
+                for (RowTable &r : y.ng)
+                    for (int i = 0; i < 2 && r.bytes[i]; i++) r.dfd[i] = m->rfd[r.shard[i]];
+#endif
         break;
     case LoadStep::kRows: {  // the n-gram rows: pinned staging [kMaxPos][16][row], the device rows, the ring (none with the table in memory)
         if (s.ng_mem) break;
@@ -1339,6 +1358,12 @@ void QwRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
             s.ng_ring.ur = std::make_unique<Uring>();
             ring_setup(*s.ng_ring.ur, (unsigned)(4 * NP * per));  // a row and its companion: two reads
             s.ng_ring.left.assign(1, 0);
+#ifdef __APPLE__
+            if (m->direct && s.ng_row <= m->dio_align) {  // (a row spans at most 2 blocks)
+                s.ng_ring.cp.resize(2 * NP * per);
+                s.ng_ring.dio = (uint8_t *)aligned_alloc(m->dio_align, s.ng_ring.cp.size() * 2 * m->dio_align);
+            }
+#endif
         }
         if ((s.ng_early = qw_switch(s, "STBL_QW_NG_EARLY", 1))) {  // ngram.cu qw_ng_early
             if (!s.ng_ring.ur) throw std::runtime_error("qwen4_exp: STBL_QW_NG_EARLY queues the rows on the n-gram ring: not with STBL_ENGRAM_URING=0");

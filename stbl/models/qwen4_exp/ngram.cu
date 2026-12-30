@@ -41,11 +41,24 @@ std::vector<QwNgItem> qw_ng_items(const QwState &s, int64_t first, int n, uint8_
 void qw_ng_pool(const std::vector<QwNgItem> &items) {
     std::atomic<size_t> next{0};
     std::atomic<bool> ok{true};
+#ifdef __APPLE__  // (row_read past the page cache, where the table has the descriptors for it: load.cu, LoadStep::kFiles)
+    auto work = [&] {
+        const std::unique_ptr<uint8_t, decltype(&free)> blocks((uint8_t *)aligned_alloc(kAlign, 2 * kAlign), free);
+        for (size_t i; ok && (i = next++) < items.size();) {
+            const RowTable &t = *items[i].t;
+            for (int r = 0; r < 2 && t.bytes[r]; r++)
+                if (!row_part_read(t, r, items[i].row, items[i].dst + (r ? t.bytes[0] : 0), blocks.get(), kAlign)) ok = false;
+        }
+    };
+    std::vector<std::thread> pool;
+    for (int t = 0; t < 16; t++) pool.emplace_back(work);  // (32 with those below: an M2 Max read 196,000 rows a second, 167,000 with 16)
+#else
     auto work = [&] {
         for (size_t i; ok && (i = next++) < items.size();)
             if (!row_read(*items[i].t, items[i].row, items[i].dst)) ok = false;
     };
     std::vector<std::thread> pool;
+#endif
     for (int t = 0; t < 16; t++) pool.emplace_back(work);
     for (auto &t : pool) t.join();
     if (!ok) throw std::runtime_error("qwen4_exp: n-gram row read failed");

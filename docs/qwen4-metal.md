@@ -1,7 +1,7 @@
 <!-- docs/qwen4-metal.zh-CN.md is this page in 简体中文: change them together. -->
 # Qwen4-35B-A3B on Metal: the plan
 
-This is the plan to run Qwen4-35B-A3B (`qwen4_moe`) on Apple-silicon Macs: step 6.1 of [docs/metal.md](metal.md) for one model. What that file says about the port (the CUDA runtime on Metal, the reader, the memory, the rules of CONTRIBUTING, how a kernel is checked) holds here too and is not repeated. **Nothing of this plan is built yet.** Today the engine on a Mac runs NemoChonk alone (that file calls it M1) and refuses this model with an error.
+This is the plan to run Qwen4-35B-A3B (`qwen4_moe`) on Apple-silicon Macs: step 6.1 of [docs/metal.md](metal.md) for one model. What that file says about the port (the CUDA runtime on Metal, the reader, the memory, the rules of CONTRIBUTING, how a kernel is checked) holds here too and is not repeated. **Only step 1 is built so far.** Today the engine on a Mac runs NemoChonk alone (that file calls it M1), and `run` and `serve` refuse this model with an error.
 
 **The plan starts from the BF16 release, not from the FP8 one.** [Section 2](#2-which-release-bf16-first-then-fp8) says why, and why FP8 comes soon after.
 
@@ -9,7 +9,7 @@ Each number says where it comes from. "The measured Mac" is an Apple M2 Max with
 
 | Step | What | Size | Needs | State |
 |---|---|---|---|---|
-| 1 | The model is registered, the switches have their values for a Mac, and what needs no kernel answers | S | — | Not started |
+| 1 | The model is registered, the switches have their values for a Mac, and what needs no kernel answers | S | — | Done |
 | 2 | A small checkpoint with random weights, and the official code as its reference | M | 1 | Not started |
 | 3a | Kernels: the mixing of the streams, the shared expert | M | — | Not started |
 | 3b | Kernels: the linear attention | M | — | Not started |
@@ -32,7 +32,7 @@ S, M and L compare the steps with each other. They are not dates. The numbers ar
 
 `stblarge run Qwen/Qwen4-35B-A3B` and `stblarge serve Qwen/Qwen4-35B-A3B` answer on a Mac as they do on a DGX Spark: text first, later also with the draft head and with images. The host code stays the engine's own, compiled for macOS, and the weights keep the bits of the release.
 
-**NemoChonk goes on running as it does now.** Both models are in the same library, and the engine chooses the recipe by the `model_type` in the checkpoint's config.json. This was tried for the plan: in a copy of the tree with this recipe registered too, NemoChonk's tests `reference`, `batches`, `prefill` and `drafts` pass (105 checks). The two models share the launchers and kernels of `stbl/metal/ops`, and step 3e changes three of these launchers: `router_sigmoid.mm`, `gemv_n.mm` and `head_screen.mm`. So NemoChonk's tests run after each step (section 8).
+**NemoChonk goes on running as it does now.** Both models are in the same library, and the engine chooses the recipe by the `model_type` in the checkpoint's config.json. Both recipes are registered since step 1, and NemoChonk's tests pass as before. The two models share the launchers and kernels of `stbl/metal/ops`, and step 1 changed three of these launchers: `router_sigmoid.mm`, `gemv_n.mm` and `head_screen.mm`. So NemoChonk's tests run after each step (section 8).
 
 Not in this plan:
 
@@ -95,16 +95,16 @@ What follows on the measured Mac:
 - The CUDA runtime on Metal, the reader, the memory limits, the calibration, sessions and sampling: in use with NemoChonk.
 - The products of BF16 matrices with 1 to 8 columns, the embedding, the argmax, and the screens of the output head and of the draft head with their MXFP6 and MXFP4 copies.
 - The library functions that the text kernels call: exp, log1p, exp2 and 1/sqrt. Only sqrt is new.
-- The recipe's host code compiles and links for macOS as it is. This was tried in a copy of the tree with the recipe registered.
+- The recipe's host code: it compiles and links for macOS, where the recipe is registered since step 1.
 - The converters of the F11 copies build on a Mac. Nothing was converted with them.
 
 ## 5. What is missing
 
-With the recipe registered, 178 entry points (the C functions through which the host code starts its kernels) have no Metal version; without it there are 126. Most belong to other models, to the 4-bit releases or to forms that only CUDA has. From reading the recipe, text in BF16 needs 40 of them, and everything in this plan 63. Step 4 will show whether the list is complete, for a call of a missing one fails with its name.
+When the recipe was registered, 178 entry points (the C functions through which the host code starts its kernels) had no Metal version; without it there were 126. Step 1 wrote 16 of them, so 162 are left. Most belong to other models, to the 4-bit releases or to forms that only CUDA has. From reading the recipe, text in BF16 needs 40 of the 178, and everything in this plan 63. Step 4 will show whether the list is complete, for a call of a missing one fails with its name.
 
 | Group | Entry points | Step |
 |---|---|---|
-| No kernel needed: sizes, forms that are off, settings that are only kept, a table made on the CPU (17) | `stbl_qw_shape_ok`, `_gdn_rec_row`, `_mxfp8_xq_bytes`, `_gate1_default`, `_gate1_on`, `_qsa_par_default`, `_qsa_par_on`, `_qsa_par_pf`, `_qsa_par_forget`, `_pf_xbatch_default`, `_pf_xbatch`, `_xpipe_forget`, `_shpipe_forget`; `stbl_router_softmax_set`, `stbl_hb_open`, `stbl_hb_close`, `stbl_rope_table_il` | 1 |
+| No kernel needed: sizes, forms that are off, settings that are only kept, a table made on the CPU (17) | `stbl_qw_shape_ok`, `_gdn_rec_row`, `_mxfp8_xq_bytes`, `_gate1_default`, `_gate1_on`, `_qsa_par_default`, `_qsa_par_on`, `_qsa_par_pf`, `_qsa_par_forget`, `_pf_xbatch_default`, `_pf_xbatch`, `_xpipe_forget`, `_shpipe_forget`; `stbl_router_softmax_set`, `stbl_hb_open`, `stbl_hb_close`, `stbl_rope_table_il` | 1, done |
 | The mixing of the streams, the shared expert (7) | `stbl_qw_hc_norm`, `_hc_lowrank_act`, `_hc_mix`, `_hc_combine`, `_hc_combine_norm`, `_shared_act`, `_shared_gate` | 3a |
 | The linear attention (4) | `stbl_qw_gdn_conv`, `_gdn_prep`, `_gdn_rec`, `_gdn_out` | 3b |
 | The sparse attention and its indexer (6) | `stbl_qw_qk_post`, `_kv_write`, `_qsa_attn`, `_idx_post`, `_idx_pool`, `_idx_select` | 3c |
@@ -115,7 +115,7 @@ With the recipe registered, 178 entry points (the C functions through which the 
 | Images (15) | `stbl_qv_*` | 11 |
 | The F11 copies (6) | `stbl_gemv_f11`, `stbl_f11_decode`, `stbl_f11_cols`, `stbl_qw_f11w_m`, `_f11w_pair`, `_f11rd_cols` | 12 |
 
-Three more functions are not in the count, because on CUDA the shared launchers call them and not the host code: `stbl_rs_take`, the router's softmax, and `stbl_hb_gemv` and `stbl_hb_screen`, the output head in BF16. Metal's launchers have to ask them too (step 3e).
+Three more functions are not in the count, because the shared launchers call them and not the host code: `stbl_rs_take`, the router's softmax, and `stbl_hb_gemv` and `stbl_hb_screen`, the output head in BF16. Metal's launchers ask them since step 1. `stbl_hb_gemv` needs no kernel of its own and is complete. The other two throw an error until step 3e.
 
 ## 6. Decisions
 
@@ -179,12 +179,15 @@ flowchart LR
 
 ### Step 1: the host side (S)
 
-1. `stbl/core/registry.cu` registers `qwen4_moe` on macOS. The metal row of `stbl/backends.py` lists it only in step 6, so `run` and `serve` go on refusing it, while the tests open the library directly.
-2. The switches get the values of section 6, in `__APPLE__` blocks of the recipe's own files.
-3. The 17 entry points without a kernel answer. A form that Metal does not have is off.
-4. The n-gram rows are read past the page cache. `stbl/core/row_table.cu` can do so and does it for DeepSeek-V4.1 and Hy4-flash; this recipe does not ask for it.
+**Done.** What was built:
 
-*Exit:* the library links, NemoChonk's tests pass as before, and `stbl/metal/test_cuda_build.py` finds the CUDA build unchanged.
+1. `stbl/core/registry.cu` registers `qwen4_moe` on macOS. The metal row of `stbl/backends.py` lists it only in step 6, so `run` and `serve` go on refusing it, while the tests open the library directly.
+2. The switches have the values of section 6, set in `__APPLE__` blocks of the recipe's own files. They hold while this model loads, and for no other model. A value that the user has set is kept.
+3. 16 of the 17 entry points without a kernel answer: in `kernels_misc.mm`, `kernels_gdn.mm` and `kernels_off.mm` of the recipe, and in `router_softmax.mm` and `head_bf16.mm` of `stbl/metal/ops`. The 17th, `stbl_rope_table_il`, is not called, because the table is made on the CPU. A form that Metal does not have is off, and asking for it is an error. The load takes the sizes of this model and no others.
+4. Three shared launchers ask first whether the model wants its own arithmetic: `router_sigmoid.mm` for the softmax, `gemv_n.mm` and `head_screen.mm` for logits in BF16. The product of the whole output head is rounded to BF16 already. The softmax and the head's screen throw an error until step 3e, so nothing else is computed in their place.
+5. The n-gram rows are read past the page cache, as the blocks of 4 KiB around them: on a ring for a forward, by 32 threads for a prefill (16 on CUDA, which reads them through the page cache). Off a multiple of 4 KiB the same read makes the drive read a whole page of 16 KiB.
+
+*Checked:* `stbl/metal/test_qwen.cpp` has 30 checks: the release's configuration at five layers, the switches, what is refused, the softmax's streams and the head's product. `stbl/metal/test_reader.cpp` reads 2,000 rows each way: the bytes are the file's, and the drive reads no more than the blocks around them. The tests find all of the 44 faults that were put into copies of the code on purpose. NemoChonk's tests pass as before, and `stbl/metal/test_cuda_build.py` finds the CUDA build unchanged. That a loaded model reads its rows this way is not checked before step 2, which has the first checkpoint.
 
 ### Step 2: a small checkpoint and its reference (M)
 
@@ -192,11 +195,11 @@ flowchart LR
 2. **The reference** is Transformers' own `qwen4_moe` on the CPU; version 5.27.1 has it. It was tried for this plan with these five layers, 32 experts and random weights. One forward of 200 positions took 2.2 s. One position at a time took 1.7 s each, nearly all of it in `torch.conv1d` on BF16, so the reference is to compute this one sum itself.
 3. **How close is close enough?** In the same trial the official code was compared with itself. Its form for many positions and its form for one gave streams that differed after five layers by 0.9% of their standard deviation on average and by 8% at most. Its two forms of the attention chose another token at 7 of 200 positions. With random weights the best logits lie close together. So the test compares the streams layer by layer, each layer of the reference starting from the engine's streams, as NemoChonk's does.
 
-*Exit:* the engine loads the checkpoint, the weights in memory are the file's byte for byte (as `stbl/metal/test_weights.cpp` checks for NemoChonk), and the reference runs on it.
+*Exit:* the engine loads the checkpoint, the weights in memory are the file's byte for byte (as `stbl/metal/test_weights.cpp` checks for NemoChonk), the n-gram rows that the loaded model reads are the file's too and come past the page cache, and the reference runs on it.
 
 ### Step 3: the kernels (3a to 3e)
 
-Each group is a `.metal` file and its launcher beside the `.cu` file of the same name. Its tests compare every output with the same arithmetic in numpy, bit for bit, as NemoChonk's do. The groups do not wait for each other or for step 1.
+Each group is a `.metal` file and its launcher beside the `.cu` file of the same name. Its tests compare every output with the same arithmetic in numpy, bit for bit, as NemoChonk's do. The groups do not wait for each other.
 
 - **3a, the mixing of the streams and the shared expert (M).** 7 entry points of `kernels_hc.cu` and `kernels_misc.cu`: norms over the 8,192 values of the four streams, the gates, and the write-back.
 - **3b, the linear attention (M).** 4 entry points of `kernels_gdn.cu`: a convolution over 4 positions, and a recurrence that updates 32 matrices of 128 × 128 at each position. The positions that a pass keeps go into the matrices only with the next pass, so that rejected drafts leave no trace.
@@ -305,11 +308,14 @@ stbl/models/qwen4_exp/
   kernels_hc.*, kernels_misc.*, kernels_gdn.*, kernels_qsa.*, kernels_ple.*, kernels_bf16x.*
                          .metal and .mm files beside the .cu files of these names (steps 3a to 3e)
   kernels_nvfp4.*        the kernel of step 5
-  kernels_*.mm           the answers of step 1, by the names of their .cu files
+  kernels_misc.mm, kernels_gdn.mm, kernels_off.mm
+                         there already with the answers of step 1
   kernels_vision.*       there already with one kernel; the tower's come in step 11
 stbl/models/glm5_next/kernels_misc.*
                          the activation of step 7
-stbl/metal/ops/          router_softmax.*, swiglu_bf16.*, moe_sum_w.*, head_bf16.* (step 3e), gemv_fp8_b128.* (step 7), gemv_f11.* (step 12)
+stbl/metal/ops/          router_softmax.*, swiglu_bf16.*, moe_sum_w.*, head_bf16.* (step 3e; router_softmax.mm and head_bf16.mm are there already),
+                         gemv_fp8_b128.* (step 7), gemv_f11.* (step 12)
+stbl/metal/test_qwen.cpp the checks of step 1, there already
 stbl/metal/small_qwen.py, test_qwen_kernels.py, test_qwen_model.py
                          the small checkpoint and the tests
 ref/                     the reference of step 2

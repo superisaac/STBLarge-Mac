@@ -138,5 +138,9 @@ std::unique_ptr<Recipe> qwen4_exp_recipe() { return std::make_unique<QwRecipe>("
 // Gated Residual's kernel picked by n at the load (STBL_QW_GR_SEL), the attention's F11 projections of one input in one launch
 // (STBL_QW_F11_MERGE) and the shared expert's gate and up in one (STBL_QW_SHGU), where the forms take them (qw_fold_report's lines)
 std::unique_ptr<Recipe> qwen4_moe_recipe() {  // models/qwen4_moe/model.cuh
+#ifdef __APPLE__  // (none of the three: each chooses among CUDA's kernels)
+    return std::make_unique<QwRecipe>("qwen4_moe", 0);
+#else
     return std::make_unique<QwRecipe>("qwen4_moe", 0, std::vector<const char *>{"STBL_QW_GR_SEL", "STBL_QW_F11_MERGE", "STBL_QW_SHGU"});
+#endif
 }

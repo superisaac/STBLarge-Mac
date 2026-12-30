@@ -1,7 +1,7 @@
 <!-- docs/qwen4-metal.md is this page in English: change them together. -->
 # Metal 上的 Qwen4-35B-A3B：计划
 
-本文是让 Qwen4-35B-A3B（`qwen4_moe`）在 Apple 芯片的 Mac 上运行的计划，也就是 [docs/metal.zh-CN.md](metal.zh-CN.md) 的步骤 6.1 用在这一个模型上。那份文档讲的移植方法（Metal 上的 CUDA runtime、读盘模块、内存、CONTRIBUTING 的规则、核函数怎么检查）在这里同样适用，不再重复。**本计划的内容目前一项都还没有做。** 目前引擎在 Mac 上只能跑 NemoChonk（那份文档里叫 M1），遇到这个模型会报错拒绝。
+本文是让 Qwen4-35B-A3B（`qwen4_moe`）在 Apple 芯片的 Mac 上运行的计划，也就是 [docs/metal.zh-CN.md](metal.zh-CN.md) 的步骤 6.1 用在这一个模型上。那份文档讲的移植方法（Metal 上的 CUDA runtime、读盘模块、内存、CONTRIBUTING 的规则、核函数怎么检查）在这里同样适用，不再重复。**目前只做完了步骤 1。** 引擎在 Mac 上仍然只能跑 NemoChonk（那份文档里叫 M1），`run` 和 `serve` 遇到这个模型会报错拒绝。
 
 **计划从 BF16 发布版开始，不是从 FP8 发布版开始。** 为什么这样定，又为什么接着很快就做 FP8，见[第 2 节](#2-用哪个发布版先-bf16再-fp8)。
 
@@ -9,7 +9,7 @@
 
 | 步骤 | 内容 | 规模 | 需要 | 状态 |
 |---|---|---|---|---|
-| 1 | 注册这个模型，开关取适合 Mac 的值，不需要核函数的入口给出回答 | S | — | 未开始 |
+| 1 | 注册这个模型，开关取适合 Mac 的值，不需要核函数的入口给出回答 | S | — | 已完成 |
 | 2 | 一个权重随机的小检查点，以官方代码作它的参考 | M | 1 | 未开始 |
 | 3a | 核函数：残差流的混合、共享专家 | M | — | 未开始 |
 | 3b | 核函数：线性注意力 | M | — | 未开始 |
@@ -32,7 +32,7 @@ S、M、L 只用来在各步骤之间比较大小，不是日期。编号就是�
 
 `stblarge run Qwen/Qwen4-35B-A3B` 和 `stblarge serve Qwen/Qwen4-35B-A3B` 在 Mac 上能像在 DGX Spark 上一样回答：先做文本，以后再加上草稿头和图片。主机端代码仍是引擎自己的，为 macOS 编译；权重保持发布版的精确比特。
 
-**NemoChonk 照旧能跑。** 两个模型在同一个库里，引擎按检查点的 config.json 里的 `model_type` 选用 recipe。写计划时试过：在另外注册了这个 recipe 的一份代码树拷贝里，NemoChonk 的测试 `reference`、`batches`、`prefill` 和 `drafts` 都通过（105 项检查）。两个模型共用 `stbl/metal/ops` 里的 launcher 和核函数，步骤 3e 要改其中三个 launcher：`router_sigmoid.mm`、`gemv_n.mm` 和 `head_screen.mm`。所以每一步之后都要跑 NemoChonk 的测试（第 8 节）。
+**NemoChonk 照旧能跑。** 两个模型在同一个库里，引擎按检查点的 config.json 里的 `model_type` 选用 recipe。从步骤 1 起，两个 recipe 都已注册，NemoChonk 的测试照旧通过。两个模型共用 `stbl/metal/ops` 里的 launcher 和核函数，步骤 1 改了其中三个 launcher：`router_sigmoid.mm`、`gemv_n.mm` 和 `head_screen.mm`。所以每一步之后都要跑 NemoChonk 的测试（第 8 节）。
 
 不在本计划里的：
 
@@ -95,16 +95,16 @@ FP8 还缺下面这些，在任何平台上都是（读代码得出）：
 - Metal 上的 CUDA runtime、读盘模块、内存限制、校准、会话与采样：NemoChonk 已经在用。
 - BF16 矩阵与 1 到 8 列的乘积、embedding、argmax，以及输出头和草稿头的筛选，连同它们的 MXFP6 和 MXFP4 拷贝。
 - 文本的核函数要调用的库函数：exp、log1p、exp2 和 1/sqrt。只有 sqrt 是新的。
-- recipe 的主机端代码不用改就能为 macOS 编译和链接。这是在代码树的一份拷贝里注册了这个 recipe 之后试的。
+- recipe 的主机端代码：它能为 macOS 编译和链接，从步骤 1 起这个 recipe 在 macOS 上已经注册。
 - 生成 F11 副本的转换程序能在 Mac 上构建。还没有用它们转换过东西。
 
 ## 5. 还缺的
 
-注册这个 recipe 之后，有 178 个入口（主机端代码用来启动核函数的 C 函数）没有 Metal 版本；不注册时是 126 个。其中大多数属于其他模型、4 位的发布版，或者只有 CUDA 才有的形式。从 recipe 的代码看，BF16 的文本需要其中 40 个，本计划一共需要 63 个。这份清单是否完整，到步骤 4 就会知道：调用一个缺少的入口会报错，并说出它的名字。
+刚注册这个 recipe 时，有 178 个入口（主机端代码用来启动核函数的 C 函数）没有 Metal 版本；不注册时是 126 个。步骤 1 写了其中 16 个，还剩 162 个。其中大多数属于其他模型、4 位的发布版，或者只有 CUDA 才有的形式。从 recipe 的代码看，BF16 的文本需要这 178 个里的 40 个，本计划一共需要 63 个。这份清单是否完整，到步骤 4 就会知道：调用一个缺少的入口会报错，并说出它的名字。
 
 | 分组 | 入口 | 步骤 |
 |---|---|---|
-| 不需要核函数：各种大小、关着的形式、只需要记下来的设置、在 CPU 上算的一张表（17 个） | `stbl_qw_shape_ok`、`_gdn_rec_row`、`_mxfp8_xq_bytes`、`_gate1_default`、`_gate1_on`、`_qsa_par_default`、`_qsa_par_on`、`_qsa_par_pf`、`_qsa_par_forget`、`_pf_xbatch_default`、`_pf_xbatch`、`_xpipe_forget`、`_shpipe_forget`；`stbl_router_softmax_set`、`stbl_hb_open`、`stbl_hb_close`、`stbl_rope_table_il` | 1 |
+| 不需要核函数：各种大小、关着的形式、只需要记下来的设置、在 CPU 上算的一张表（17 个） | `stbl_qw_shape_ok`、`_gdn_rec_row`、`_mxfp8_xq_bytes`、`_gate1_default`、`_gate1_on`、`_qsa_par_default`、`_qsa_par_on`、`_qsa_par_pf`、`_qsa_par_forget`、`_pf_xbatch_default`、`_pf_xbatch`、`_xpipe_forget`、`_shpipe_forget`；`stbl_router_softmax_set`、`stbl_hb_open`、`stbl_hb_close`、`stbl_rope_table_il` | 1，已完成 |
 | 残差流的混合、共享专家（7 个） | `stbl_qw_hc_norm`、`_hc_lowrank_act`、`_hc_mix`、`_hc_combine`、`_hc_combine_norm`、`_shared_act`、`_shared_gate` | 3a |
 | 线性注意力（4 个） | `stbl_qw_gdn_conv`、`_gdn_prep`、`_gdn_rec`、`_gdn_out` | 3b |
 | 稀疏注意力和它的 indexer（6 个） | `stbl_qw_qk_post`、`_kv_write`、`_qsa_attn`、`_idx_post`、`_idx_pool`、`_idx_select` | 3c |
@@ -115,7 +115,7 @@ FP8 还缺下面这些，在任何平台上都是（读代码得出）：
 | 图片（15 个） | `stbl_qv_*` | 11 |
 | F11 副本（6 个） | `stbl_gemv_f11`、`stbl_f11_decode`、`stbl_f11_cols`、`stbl_qw_f11w_m`、`_f11w_pair`、`_f11rd_cols` | 12 |
 
-还有三个函数不在这个数里，因为在 CUDA 上调用它们的是共享的 launcher，而不是主机端代码：`stbl_rs_take`，即 router 的 softmax；`stbl_hb_gemv` 和 `stbl_hb_screen`，即 BF16 的输出头。Metal 的 launcher 也得调用它们（步骤 3e）。
+还有三个函数不在这个数里，因为调用它们的是共享的 launcher，而不是主机端代码：`stbl_rs_take`，即 router 的 softmax；`stbl_hb_gemv` 和 `stbl_hb_screen`，即 BF16 的输出头。从步骤 1 起，Metal 的 launcher 也会调用它们。`stbl_hb_gemv` 不需要自己的核函数，已经写完；另外两个在步骤 3e 之前会报错。
 
 ## 6. 各项决定
 
@@ -179,12 +179,15 @@ flowchart LR
 
 ### 步骤 1：主机端（S）
 
-1. `stbl/core/registry.cu` 在 macOS 上注册 `qwen4_moe`。`stbl/backends.py` 的 Metal 那一行要到步骤 6 才列出它，所以在那之前 `run` 和 `serve` 仍然拒绝它，测试则直接打开引擎的库。
-2. 各个开关取第 6 节的值，写在 recipe 自己文件的 `__APPLE__` 块里。
-3. 那 17 个不需要核函数的入口给出回答。Metal 没有的形式，就回答是关着的。
-4. 读 n-gram 表的行时绕过页缓存。`stbl/core/row_table.cu` 能这样做，DeepSeek-V4.1 和 Hy4-flash 已经在用；这个 recipe 还没有要求它这样做。
+**已完成。** 做了这些：
 
-*退出标准：* 库能链接，NemoChonk 的测试照旧通过，`stbl/metal/test_cuda_build.py` 发现 CUDA 构建没变。
+1. `stbl/core/registry.cu` 在 macOS 上注册 `qwen4_moe`。`stbl/backends.py` 的 Metal 那一行要到步骤 6 才列出它，所以在那之前 `run` 和 `serve` 仍然拒绝它，测试则直接打开引擎的库。
+2. 各个开关取第 6 节的值，写在 recipe 自己文件的 `__APPLE__` 块里。它们只在载入这个模型时起作用，不影响别的模型；用户自己设过的值保持不变。
+3. 那 17 个不需要核函数的入口里，有 16 个给出回答：在 recipe 的 `kernels_misc.mm`、`kernels_gdn.mm` 和 `kernels_off.mm` 里，以及 `stbl/metal/ops` 的 `router_softmax.mm` 和 `head_bf16.mm` 里。第 17 个 `stbl_rope_table_il` 不会被调用，因为那张表在 CPU 上算。Metal 没有的形式是关着的，要求打开就报错。载入时只接受这个模型的尺寸。
+4. 三个共享的 launcher 会先问这个模型是不是要用它自己的算术：`router_sigmoid.mm` 问 softmax，`gemv_n.mm` 和 `head_screen.mm` 问 BF16 的 logits。整个输出头的乘积已经会舍入到 BF16。softmax 和输出头的筛选在步骤 3e 之前会报错，这样就不会算出别的东西来代替。
+5. 读 n-gram 表的行时绕过页缓存，读的是它们所在的 4 KiB 的块：一次前向用一个环，预填用 32 个线程（CUDA 上是 16 个，而且经过页缓存）。同样的读，如果不对齐到 4 KiB 的倍数，硬盘就要读整个 16 KiB 的页。
+
+*检查：* `stbl/metal/test_qwen.cpp` 有 30 项检查：发布版的配置（五层）、各个开关、哪些会被拒绝、softmax 的各个 stream，以及输出头的乘积。`stbl/metal/test_reader.cpp` 用两种办法各读 2,000 行：字节与文件相同，硬盘读的也不超过它们所在的块。故意放进代码拷贝里的 44 个错误，测试都能发现。NemoChonk 的测试照旧通过，`stbl/metal/test_cuda_build.py` 发现 CUDA 构建没变。载入后的模型是不是也这样读它的行，要到步骤 2 才能检查，那时才有第一个检查点。
 
 ### 步骤 2：小检查点与它的参考（M）
 
@@ -192,11 +195,11 @@ flowchart LR
 2. **参考**是 Transformers 自己的 `qwen4_moe`，在 CPU 上跑；5.27.1 版里有它。为写这份计划，用这样的五层、32 个专家和随机权重试过。200 个位置的一次前向用 2.2 s。一次一个位置时，每个位置用 1.7 s，几乎全花在 BF16 的 `torch.conv1d` 上，所以这一个求和要由参考自己来算。
 3. **多接近才算够近？** 在同一次试验里，官方代码与它自己比过。它处理多个位置的形式和处理一个位置的形式，得出的残差流在五层之后平均相差其标准差的 0.9%，最多 8%。它的两种注意力形式，在 200 个位置里有 7 个选了不同的 token。权重随机时，最高的几个 logit 靠得很近。所以测试逐层比较残差流，参考的每一层都从引擎的残差流开始算，NemoChonk 的测试也是这样做的。
 
-*退出标准：* 引擎能载入这个检查点，内存里的权重与文件逐字节相同（对 NemoChonk，`stbl/metal/test_weights.cpp` 检查的就是这一点），参考能在它上面跑。
+*退出标准：* 引擎能载入这个检查点，内存里的权重与文件逐字节相同（对 NemoChonk，`stbl/metal/test_weights.cpp` 检查的就是这一点），载入后的模型读到的 n-gram 行也与文件相同，而且绕过页缓存，参考能在它上面跑。
 
 ### 步骤 3：核函数（3a 到 3e）
 
-每一组是一个 `.metal` 文件和它的 launcher，放在同名的 `.cu` 文件旁边。它的测试把每个输出与 numpy 里同样的算术逐位比较，和 NemoChonk 的一样。各组互不等待，也不用等步骤 1。
+每一组是一个 `.metal` 文件和它的 launcher，放在同名的 `.cu` 文件旁边。它的测试把每个输出与 numpy 里同样的算术逐位比较，和 NemoChonk 的一样。各组互不等待。
 
 - **3a，残差流的混合与共享专家（M）。** `kernels_hc.cu` 和 `kernels_misc.cu` 的 7 个入口：对四条流的 8,192 个值做归一化、各个门，以及写回。
 - **3b，线性注意力（M）。** `kernels_gdn.cu` 的 4 个入口：一个跨 4 个位置的卷积，以及一个每个位置更新 32 个 128 × 128 矩阵的递推。一趟里留下来的位置，到下一趟才写进这些矩阵，这样被拒绝的草稿不会留下痕迹。
@@ -305,11 +308,14 @@ stbl/models/qwen4_exp/
   kernels_hc.*, kernels_misc.*, kernels_gdn.*, kernels_qsa.*, kernels_ple.*, kernels_bf16x.*
                          .metal 和 .mm 文件，放在同名的 .cu 文件旁边（步骤 3a 到 3e）
   kernels_nvfp4.*        步骤 5 的那个核函数
-  kernels_*.mm           步骤 1 的那些回答，按各自的 .cu 文件命名
+  kernels_misc.mm, kernels_gdn.mm, kernels_off.mm
+                         已经有了，里面是步骤 1 的那些回答
   kernels_vision.*       已经有了，里面有一个核函数；视觉塔的在步骤 11 加进来
 stbl/models/glm5_next/kernels_misc.*
                          步骤 7 的激活
-stbl/metal/ops/          router_softmax.*、swiglu_bf16.*、moe_sum_w.*、head_bf16.*（步骤 3e），gemv_fp8_b128.*（步骤 7），gemv_f11.*（步骤 12）
+stbl/metal/ops/          router_softmax.*、swiglu_bf16.*、moe_sum_w.*、head_bf16.*（步骤 3e；router_softmax.mm 和 head_bf16.mm 已经有了），
+                         gemv_fp8_b128.*（步骤 7），gemv_f11.*（步骤 12）
+stbl/metal/test_qwen.cpp 步骤 1 的检查，已经有了
 stbl/metal/small_qwen.py, test_qwen_kernels.py, test_qwen_model.py
                          小检查点和各个测试
 ref/                     步骤 2 的参考

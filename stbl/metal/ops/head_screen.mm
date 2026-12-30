@@ -15,7 +15,7 @@ extern "C" {
 size_t stbl_head_screen_scratch(int n, int cap) { return (size_t)n * (2 * cap * 4 + kScreenParts * 4 + 8) + 256; }
 void stbl_head_screen(int *out, const float *z, const float *cb, const void *w, const float *x, int rows, int k, int n, int cap, void *scratch,
                       cudaStream_t st) {
-    // (CUDA's asks ops/head_bf16.cu first: that head has no Metal version, and stbl_hb_open, which turns it on, throws.)
+    if (stbl_hb_screen(out, z, cb, w, x, rows, k, n, cap, scratch, st)) return;  // the output head with BF16 logits (head_bf16.mm)
     if (stbl_hr_screen(out, z, cb, w, x, rows, k, n, cap, scratch, st)) return;  // STBL_HEAD_ROWS: the rows from the drive (core/head_rows.cpp)
     int *count, *cand;
     float *val;

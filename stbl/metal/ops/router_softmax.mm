@@ -1,0 +1,35 @@
+// The entry points of ops/router_softmax.cu on macOS (metal/launch.h): the streams whose router takes the softmax in place of the sigmoid. The
+// kernel has no Metal version yet (docs/qwen4-metal.md, step 3e), so a router on such a stream stops with an error.
+#include "kernels.h"
+#include "metal/launch.h"
+
+namespace {
+constexpr int kExperts = 256, kStreams = 8;  // (models with the softmax open at once)
+cudaStream_t g_rs[kStreams];
+int g_rs_n = 0;  // none: off
+}  // namespace
+
+extern "C" {
+
+void stbl_router_softmax_set(cudaStream_t st, int E, int variant) {
+    if (variant && (E != kExperts || variant != STBL_RS_TORCH))
+        throw std::runtime_error("stbl_router_softmax_set: " + std::to_string(E) + " experts, variant " + std::to_string(variant) + ": Metal has torch's softmax over " +
+                                 std::to_string(kExperts) + " alone");
+    int i = 0;
+    while (i < g_rs_n && g_rs[i] != st) i++;
+    if (!variant) {
+        if (i < g_rs_n) g_rs[i] = g_rs[--g_rs_n];
+        return;
+    }
+    if (i < g_rs_n) return;
+    if (g_rs_n == kStreams) throw std::runtime_error("stbl_router_softmax_set: more than " + std::to_string(kStreams) + " streams");
+    g_rs[g_rs_n++] = st;
+}
+
+int stbl_rs_take(float *, const float *, int, cudaStream_t st) {
+    for (int i = 0; i < g_rs_n; i++)
+        if (g_rs[i] == st) mtl_no_kernel("stbl_rs_take");
+    return 0;  // (another model's router: its own score function)
+}
+
+}  // extern "C"
