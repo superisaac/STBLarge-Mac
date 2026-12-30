@@ -1,7 +1,7 @@
 <!-- docs/qwen4-metal.zh-CN.md is this page in 简体中文: change them together. -->
 # Qwen4-35B-A3B on Metal: the plan
 
-This is the plan to run Qwen4-35B-A3B (`qwen4_moe`) on Apple-silicon Macs: step 6.1 of [docs/metal.md](metal.md) for one model. What that file says about the port (the CUDA runtime on Metal, the reader, the memory, the rules of CONTRIBUTING, how a kernel is checked) holds here too and is not repeated. **Only step 1 is built so far.** Today the engine on a Mac runs NemoChonk alone (that file calls it M1), and `run` and `serve` refuse this model with an error.
+This is the plan to run Qwen4-35B-A3B (`qwen4_moe`) on Apple-silicon Macs: step 6.1 of [docs/metal.md](metal.md) for one model. What that file says about the port (the CUDA runtime on Metal, the reader, the memory, the rules of CONTRIBUTING, how a kernel is checked) holds here too and is not repeated. **Only steps 1 and 2 are built so far.** Today the engine on a Mac runs NemoChonk alone (that file calls it M1), and `run` and `serve` refuse this model with an error.
 
 **The plan starts from the BF16 release, not from the FP8 one.** [Section 2](#2-which-release-bf16-first-then-fp8) says why, and why FP8 comes soon after.
 
@@ -10,7 +10,7 @@ Each number says where it comes from. "The measured Mac" is an Apple M2 Max with
 | Step | What | Size | Needs | State |
 |---|---|---|---|---|
 | 1 | The model is registered, the switches have their values for a Mac, and what needs no kernel answers | S | — | Done |
-| 2 | A small checkpoint with random weights, and the official code as its reference | M | 1 | Not started |
+| 2 | A small checkpoint with random weights, and the official code as its reference | M | 1 | Done |
 | 3a | Kernels: the mixing of the streams, the shared expert | M | — | Not started |
 | 3b | Kernels: the linear attention | M | — | Not started |
 | 3c | Kernels: the sparse attention and its indexer | L | — | Not started |
@@ -127,7 +127,7 @@ Three more functions are not in the count, because the shared launchers call the
 | Ties in the output head | The logits are rounded to BF16, and of equal ones the lowest token id wins, as on CUDA. The screen keeps every row within one BF16 step and a margin for its own rounding | Metal cannot round in a given direction, which CUDA's screen uses |
 | Which model types? | `qwen4_moe` alone | `qwen4_exp` is not checked by this plan |
 | Where is the n-gram table? | On the drive (`STBL_QW_ENGRAM_MEM=0`), its rows read past the page cache | Where the recipe finds enough memory it would load the 41 GB into one buffer |
-| The RoPE table | Made on the CPU in double precision (`STBL_QW_ROPE_HOST=1`) | It is the same on every Mac |
+| The RoPE table | Made on the CPU in double precision (`STBL_QW_ROPE_HOST=1`) | It is the same on every Mac. Of its 67,108,864 values for 1,048,576 positions, 253 are the BF16 neighbours of those that Transformers computes on the CPU, the first at position 4,498 |
 | Switches that choose between CUDA kernels | Off: `STBL_QW_GR_SEL`, `STBL_QW_F11_MERGE`, `STBL_QW_SHGU`, `STBL_QW_QSA_PAR`, `STBL_QW_PF_XBATCH` and `STBL_DIRECT_SLOT`, all on by default for this release | They change the speed on CUDA, not the results. `STBL_QW_GR_SEL` would also time kernels at each load |
 | The guess during a stall (`STBL_SPEC_PF`, on by default for this release) | Off until step 9 | NemoChonk has no such guess, so it has never run on a Mac |
 | The F11 copies | Neither made nor read on a Mac before step 12 | `run` and `serve` make them by default where the drive has room |
@@ -187,15 +187,17 @@ flowchart LR
 4. Three shared launchers ask first whether the model wants its own arithmetic: `router_sigmoid.mm` for the softmax, `gemv_n.mm` and `head_screen.mm` for logits in BF16. The product of the whole output head is rounded to BF16 already. The softmax and the head's screen throw an error until step 3e, so nothing else is computed in their place.
 5. The n-gram rows are read past the page cache, as the blocks of 4 KiB around them: on a ring for a forward, by 32 threads for a prefill (16 on CUDA, which reads them through the page cache). Off a multiple of 4 KiB the same read makes the drive read a whole page of 16 KiB.
 
-*Checked:* `stbl/metal/test_qwen.cpp` has 30 checks: the release's configuration at five layers, the switches, what is refused, the softmax's streams and the head's product. `stbl/metal/test_reader.cpp` reads 2,000 rows each way: the bytes are the file's, and the drive reads no more than the blocks around them. The tests find all of the 44 faults that were put into copies of the code on purpose. NemoChonk's tests pass as before, and `stbl/metal/test_cuda_build.py` finds the CUDA build unchanged. That a loaded model reads its rows this way is not checked before step 2, which has the first checkpoint.
+*Checked:* `stbl/metal/test_qwen.cpp` has 30 checks: the release's configuration at five layers, the switches, what is refused, the softmax's streams and the head's product. `stbl/metal/test_reader.cpp` reads 2,000 rows each way: the bytes are the file's, and the drive reads no more than the blocks around them. The tests find all of the 44 faults that were put into copies of the code on purpose. NemoChonk's tests pass as before, and `stbl/metal/test_cuda_build.py` finds the CUDA build unchanged. Step 2 checks that a loaded model reads its rows this way.
 
 ### Step 2: a small checkpoint and its reference (M)
 
-1. **The checkpoint** has five layers (linear, linear with n-gram rows, linear, sparse, linear) and the draft head's, in the release's shapes, with random weights, few tokens and a small table. The loader takes 256 experts in a layer and no fewer, which is 1.5 GiB a layer. To save space on the drive, the experts of all layers are to be clones of one file (APFS), with a block of each expert changed, so that no two experts are alike. Tried with plain files: five clones of a file of 1.5 GiB, with 4 KiB changed in each of their 256 experts, took 18 MiB more.
-2. **The reference** is Transformers' own `qwen4_moe` on the CPU; version 5.27.1 has it. It was tried for this plan with these five layers, 32 experts and random weights. One forward of 200 positions took 2.2 s. One position at a time took 1.7 s each, nearly all of it in `torch.conv1d` on BF16, so the reference is to compute this one sum itself.
-3. **How close is close enough?** In the same trial the official code was compared with itself. Its form for many positions and its form for one gave streams that differed after five layers by 0.9% of their standard deviation on average and by 8% at most. Its two forms of the attention chose another token at 7 of 200 positions. With random weights the best logits lie close together. So the test compares the streams layer by layer, each layer of the reference starting from the engine's streams, as NemoChonk's does.
+**Done.** What was built:
 
-*Exit:* the engine loads the checkpoint, the weights in memory are the file's byte for byte (as `stbl/metal/test_weights.cpp` checks for NemoChonk), the n-gram rows that the loaded model reads are the file's too and come past the page cache, and the reference runs on it.
+1. **The checkpoint** (`stbl/metal/small_qwen.py`) has five layers (linear, linear with n-gram rows, linear, sparse, linear) and the draft head's, with the names and shapes of the release, random weights, 12,288 tokens and a table of 321,536 rows. The loader takes 256 experts in a layer and no fewer, which is 1.5 GiB a layer. To save space on the drive, the experts of each layer after the first are in a clone of the first one's file (APFS), in which every matrix gets a block of 4 KiB of its own. So no two experts have a matrix in common. The files have 10.4 GB and take 2.4 GB of the drive. They are made in 5 s.
+2. **The reference** (`ref/run_ref_qwen4_moe.py`) is Transformers' own `qwen4_moe` on the CPU; version 5.27.1 was tried. It gives the streams after every layer, the router's logits, the experts and the logits, for all positions in one forward or for a few at a time, and each layer can start from given streams. It computes the causal convolutions itself, because one of torch's takes 0.26 s in BF16 on the CPU, however few the positions. 200 positions, one at a time, take 5.4 s.
+3. **How close is close enough?** The official code computes several positions by one formula and a single position by another, and it has two forms of the attention. `stbl/metal/test_qwen_model.py` compares them layer by layer, each layer starting from the same streams. It takes the root mean square of the difference over that of the streams, at each position. One position at a time is at most 0.69% off, and 87 to 91% of the values are the same. The other form of the attention is at most 0.59% off in the sparse layer, the only one that has it. A layer takes other experts at up to 17 of the 200 positions, and at each of them the router's eighth and ninth scores are the same BF16 number or neighbours. Hence the measure for step 4: at most 1% off where a layer takes the same experts, and other experts only where those two scores are that close. When each formula goes on from its own streams, the two are 3.2% apart on average after five layers, and the best token is another one at 9 of the 200 positions. So the comparison starts anew at every layer, as NemoChonk's does.
+
+*Checked:* the engine loads the checkpoint, and `stbl/metal/test_weights.cpp` compares what it holds with the files, byte for byte: the tensors of the trunk and of the draft head, the 1,536 experts in the cache, and the rows of the embedding. It leaves out no tensor of the files. The n-gram rows of 512 positions are the file's, in forwards of 1 to 8 positions and in a prefill. They come past the page cache, and the drive reads no more than the blocks around them. Transformers' own loader finds all tensors of the first four layers in the checkpoint and gives the reference's logits bit for bit, and the reference's convolutions have the bits of torch's, also for inputs whose sum shows in which order it was made. The tests find all of the 39 faults that were put into copies of the code on purpose. NemoChonk's tests pass as before.
 
 ### Step 3: the kernels (3a to 3e)
 
@@ -291,7 +293,7 @@ As in [docs/metal.md, section 7](metal.md#7-how-each-step-is-checked). What is p
 | The reads take most of the time on a Mac with 32 GiB | 101 to 252 ms for a token if all experts were used equally often (section 2). The share that real text finds in the cache is not known | FP8 before the first real run; step 8 measures before step 9 tunes |
 | The attention does not have CUDA's bits | The order in CUDA's tensor cores is not documented | The comparison with the official code, as for NemoChonk's image tower |
 | Threadgroup memory of 32 KiB | One text kernel asks for more on CUDA; the others that are to be written, the products aside, for at most about 5 KB (from the source) | Fewer rows at a time |
-| A test with random weights hides an error | The official code itself chooses another token at 7 of 200 positions | The streams are compared layer by layer; the kernels bit for bit |
+| A test with random weights hides an error | The official code's own two formulas choose another token at 9 of 200 positions (step 2) | The streams are compared layer by layer; the kernels bit for bit |
 | Nothing to compare the FP8 release with | The engine does not read it on Linux, and Transformers computes it on a CUDA GPU or an XPU only | A reference of our own; question 2 |
 | The guess during a stall has never run on a Mac | It uses a second stream of launches. `stbl/metal/test_streams.cpp` tests such streams, but no model has used them for it | Off until step 9, then the same bits with and without it |
 
@@ -316,9 +318,11 @@ stbl/models/glm5_next/kernels_misc.*
 stbl/metal/ops/          router_softmax.*, swiglu_bf16.*, moe_sum_w.*, head_bf16.* (step 3e; router_softmax.mm and head_bf16.mm are there already),
                          gemv_fp8_b128.* (step 7), gemv_f11.* (step 12)
 stbl/metal/test_qwen.cpp the checks of step 1, there already
-stbl/metal/small_qwen.py, test_qwen_kernels.py, test_qwen_model.py
-                         the small checkpoint and the tests
-ref/                     the reference of step 2
+stbl/metal/small_qwen.py, test_qwen_model.py, test_drive.h
+                         there already: the small checkpoint, the tests of the whole model, and what the tests of the reads ask macOS
+stbl/metal/test_qwen_kernels.py
+                         the tests of the kernels
+ref/run_ref_qwen4_moe.py the reference, there already
 ```
 
 The Makefile's Darwin branch takes in every `.metal` and `.mm` file of these directories already.

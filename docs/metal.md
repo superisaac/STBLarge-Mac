@@ -760,7 +760,8 @@ stbl/metal/
   gen_stubs.sh           makes a function that throws for each entry point without a Metal version
   canary.metal           the kernels that check the compiler flags and the threads of a quad-group
   test_*.py, test_*.cpp  the tests; test_programs.py builds and runs the C++ ones, harness.py is what the kernels' tests use,
-                         and small_model.py makes the checkpoint for the tests of a whole model
+                         test_drive.h what the tests of the reads ask macOS, and small_model.py and small_qwen.py make the
+                         checkpoints for the tests of whole models
 stbl/models/mistral_large5/
   kernels_*.metal, *.mm  NemoChonk's kernels, each file those of the .cu file of its name, and their launchers: ml5
                          (with the kernels of kernels_ml5_pf.cu), ml5_mx, mtp, vision

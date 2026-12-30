@@ -1,6 +1,6 @@
 """The tests of the Metal backend that are programs, stbl/metal/test_*.cpp: they include stbl/model.cu to reach what is in the
 engine's anonymous namespace. Builds them (make -C stbl build/metal/test_NAME) and runs them, each with a directory of its own, in which
-the test of a model's weights finds the checkpoint of small_model.py. On a Mac, from the top of the repository:
+the test of the models' weights finds the checkpoints of small_model.py and small_qwen.py. On a Mac, from the top of the repository:
 
     python3 stbl/metal/test_programs.py             all of them
     python3 stbl/metal/test_programs.py reader      stbl/metal/test_reader.cpp alone
@@ -29,9 +29,11 @@ def main():
         # (a name that Spotlight skips: it reads new files into the page cache, where the reader's test looks)
         with tempfile.TemporaryDirectory(prefix="stbl-test-", suffix=".noindex") as d:
             if n == "weights":
-                import small_model  # (needs numpy)
+                import small_model  # (these two need numpy)
+                import small_qwen
 
-                small_model.make(d)
+                small_model.make(os.path.join(d, "nemochonk"))
+                small_qwen.make(os.path.join(d, "qwen"))
             r = subprocess.run([os.path.join(STBL, "build", "metal", f"test_{n}"), d], stderr=subprocess.PIPE, text=True, errors="replace")
         if r.returncode:
             print(r.stderr[-4000:], file=sys.stderr)

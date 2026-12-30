@@ -760,7 +760,8 @@ stbl/metal/
   gen_stubs.sh           为每个还没有 Metal 版本的入口生成一个会抛出错误的函数
   canary.metal           检查编译参数和 quad-group 线程的核函数
   test_*.py, test_*.cpp  测试；test_programs.py 构建并运行其中的 C++ 程序，harness.py 供核函数的测试使用，
-                         small_model.py 生成整个模型的测试所用的检查点
+                         test_drive.h 是读盘的测试要向 macOS 问的内容，small_model.py 和 small_qwen.py 生成
+                         整个模型的测试所用的检查点
 stbl/models/mistral_large5/
   kernels_*.metal, *.mm  NemoChonk 的核函数，每个文件对应同名的 .cu 文件，以及它们的 launcher：ml5
                          （含 kernels_ml5_pf.cu 的核函数）、ml5_mx、mtp、vision

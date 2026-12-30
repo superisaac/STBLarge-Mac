@@ -1,10 +1,13 @@
 // The weights of a loaded model (docs/metal.md, section 7, "The weights"): what the kernels read is what the checkpoint's files hold, the
-// trunk's matrices after the load, and every expert in the cache, also after a decode that kept replacing them. The checkpoint is that of
-// metal/small_model.py, which has NemoChonk's layers.
-//   python3 stbl/metal/test_programs.py weights    builds this program, makes the checkpoint and runs it
+// trunk's matrices after the load, and every expert in the cache. NemoChonk's (metal/small_model.py) also after a decode that kept replacing
+// them. Qwen4-35B-A3B's (metal/small_qwen.py) without one, and with the rows that it reads for each position: docs/qwen4-metal.md, step 2.
+//   python3 stbl/metal/test_programs.py weights    builds this program, makes the checkpoints and runs it
 #include "model.cu"  // the model's and the cache's structs are in its anonymous namespace
 
+#include <set>
+
 #include "metal/mem_runtime.h"
+#include "metal/test_drive.h"
 
 namespace {
 
@@ -15,19 +18,23 @@ void say(const std::string &name, bool ok, const std::string &detail = "") {
 }
 
 typedef std::vector<uint8_t> Bytes;
+std::set<std::string> g_compared;  // the tensors that a test has read to compare the model with them
 
-// The tensors `names`, one after another, as a read of the shards gives them
+// `bytes` bytes of a tensor from byte `from` on, as a read of its shard gives them, behind what b has
+void add(Bytes &b, const StDir &f, const std::string &name, size_t from, size_t bytes) {
+    const StTensor &t = need(f, name);
+    const size_t at = b.size();
+    b.resize(at + bytes);
+    const int fd = open(f.paths[t.shard].c_str(), O_RDONLY);
+    const ssize_t got = pread(fd, b.data() + at, bytes, (off_t)(t.offset + from));
+    close(fd);
+    if (from + bytes > t.nbytes || got != (ssize_t)bytes) throw std::runtime_error(name + ": cannot be read");
+    g_compared.insert(name);
+}
+// The tensors `names`, one after another
 Bytes stored(const StDir &f, const std::vector<std::string> &names) {
     Bytes b;
-    for (const std::string &n : names) {
-        const StTensor &t = need(f, n);
-        const size_t at = b.size();
-        b.resize(at + t.nbytes);
-        const int fd = open(f.paths[t.shard].c_str(), O_RDONLY);
-        const ssize_t got = pread(fd, b.data() + at, t.nbytes, (off_t)t.offset);
-        close(fd);
-        if (got != (ssize_t)t.nbytes) throw std::runtime_error(n + ": cannot be read");
-    }
+    for (const std::string &n : names) add(b, f, n, 0, need(f, n).nbytes);
     return b;
 }
 // The bytes that a kernel finds at a device address
@@ -81,6 +88,10 @@ struct Trunk {  // counts what was compared
         for (size_t i = 0; e && i < v.size(); i++) bad += ldexpf(e4m3(c[i]), e[i / 32] - 127) != to_e4m3(v[i] / q[i / 32]) * q[i / 32];
         note(w[0], v.size() + q.size(), !bad);
     }
+    void report() const {
+        say("the trunk's weights on the GPU are those of the files, " + std::to_string(matrices) + " tensors or groups of them", !wrong,
+            wrong ? std::to_string(wrong) + " differ, the first " + first : std::to_string(bytes >> 20) + " MiB");
+    }
 };
 
 void test_trunk(const stbl_model *m) {
@@ -112,8 +123,7 @@ void test_trunk(const stbl_model *m) {
         t.as_stored(B.down, {at + "routed_expert_down_proj.weight"}), t.as_stored(B.up, {at + "routed_expert_up_proj.weight"});
         t.as_stored(m->L[B.core].gate16, {at + "gate.weight"}), t.as_floats(m->L[B.core].gate_b, {at + "router_biases"});
     }
-    say("the trunk's weights on the GPU are those of the files, " + std::to_string(t.matrices) + " tensors or groups of them", !t.wrong,
-        t.wrong ? std::to_string(t.wrong) + " differ, the first " + t.first : std::to_string(t.bytes >> 20) + " MiB");
+    t.report();
 }
 
 // Every expert in the cache: w1's codes and scales, then w2's, each matrix at a multiple of 256 bytes
@@ -175,12 +185,184 @@ void test_model(const std::string &dir) {
     stbl_close(m);
 }
 
+// Qwen4-35B-A3B: every tensor is BF16 and stays as it is stored
+const std::string kText = "model.language_model.", kEmbedding = kText + "embed_tokens.weight";
+typedef std::vector<std::pair<const void *, const char *>> Held;  // what the model has, and the tensor's name
+
+void qwen_held(Trunk &t, const std::string &at, const Held &held) {
+    for (auto &[p, name] : held)
+        if (p) t.as_stored(p, {at + name});  // (one that it does not have is a tensor that is left out: test_qwen)
+}
+void qwen_mix(Trunk &t, const std::string &at, const QwGr &r) {
+    qwen_held(t, at, {{r.norm, "hc_norm.weight"}, {r.down.w, "input_mix_weight_down.weight"}, {r.up.w, "input_mix_weight_up.weight"},
+                      {r.inject.w, "block_inject_weight.weight"}});
+}
+template <class L>
+void qwen_sparse(Trunk &t, const std::string &at, const L &y) {
+    qwen_held(t, at, {{y.q.w, "q_proj.weight"}, {y.k.w, "k_proj.weight"}, {y.v.w, "v_proj.weight"}, {y.o.w, "o_proj.weight"},
+                      {y.q_norm, "q_norm.weight"}, {y.k_norm, "k_norm.weight"}, {y.idx_qk.w, "indexer.index_qk_proj.weight"},
+                      {y.idx_qn, "indexer.q_layernorm.weight"}, {y.idx_kn, "indexer.k_layernorm.weight"}});
+}
+template <class L>
+void qwen_rest(Trunk &t, const std::string &at, const L &y, const void *router) {  // what every layer has besides its attention
+    qwen_mix(t, at + "attn_hyper_connection.", y.gr[0]), qwen_mix(t, at + "mlp_hyper_connection.", y.gr[1]);
+    qwen_held(t, at + "mlp.", {{router, "gate.weight"}, {y.sh_gate.w, "shared_expert.gate_proj.weight"}, {y.sh_up.w, "shared_expert.up_proj.weight"},
+                               {y.sh_down.w, "shared_expert.down_proj.weight"}, {y.sh_g.w, "shared_expert_gate.weight"}});
+}
+
+void qwen_trunk(const stbl_model *m) {
+    const QwState &s = *qw_of(m);
+    Trunk t{m->f};
+    t.as_stored(m->head, {"lm_head.weight"});
+    qwen_mix(t, kText + "hyper_connection_mixer.", s.mixer);
+    for (int il = 0; il < m->c.layers; il++) {
+        const QwLayer &y = s.layer[il];
+        const std::string at = kText + "layers." + std::to_string(il) + ".", n = at + "ple.ple_embedding.";
+        qwen_rest(t, at, y, m->L[il].gate16);
+        if (y.qsa) qwen_sparse(t, at + "self_attn.", y);
+        qwen_held(t, at + "linear_attn.", {{y.qkv.w, "in_proj_qkv.weight"}, {y.z.w, "in_proj_z.weight"}, {y.a.w, "in_proj_a.weight"},
+                                           {y.b.w, "in_proj_b.weight"}, {y.out.w, "out_proj.weight"}, {y.conv_w, "conv1d.weight"},
+                                           {y.A_log, "A_log"}, {y.dt_bias, "dt_bias"}, {y.gnorm, "norm.weight"}});
+        if (!y.ple) continue;
+        qwen_held(t, at + "ple.", {{y.key.w, "key_proj.weight"}, {y.value.w, "value_proj.weight"}, {y.norm_key, "norm_key.weight"},
+                                   {y.norm_query, "norm_query.weight"}, {y.norm_conv, "norm_conv.weight"}, {y.ple_conv, "conv1d.weight"}});
+        for (auto &[v, name] : {std::pair<const std::vector<int64_t> &, const char *>{y.ng_mult, "layer_multipliers"},
+                                {y.ng_vsz, "ngram_heads_vocab_sizes"}, {y.ng_off, "ngram_heads_offsets"}}) {
+            const Bytes b = stored(m->f, {n + name});
+            t.note(n + name, b.size(), b.size() == v.size() * 8 && !memcmp(v.data(), b.data(), b.size()));
+        }
+    }
+    const QwMtp &d = *static_cast<const QwMtp *>(m->drafter.get());
+    qwen_held(t, "mtp.", {{d.n_emb, "pre_fc_norm_embedding.weight"}, {d.n_hid, "pre_fc_norm_hidden.weight"}, {d.fc_e.w, "fc_embedding.weight"},
+                          {d.fc_h.w, "fc_hidden.weight"}});
+    qwen_mix(t, "mtp.hyper_connection_mixer.", d.mixer);
+    qwen_rest(t, "mtp.layers.0.", d, d.moe.gate16), qwen_sparse(t, "mtp.layers.0.self_attn.", d);
+    t.report();
+}
+
+// The rows that a position needs, of the embedding and of the n-gram table: they stay on the drive
+void qwen_rows(stbl_model *m) {
+    QwState &s = *qw_of(m);
+    const int n = 512, per = 16, D = m->c.dim;
+    const size_t row = 256, block = 4096;
+    std::mt19937 rng(2);
+    std::vector<int64_t> tokens(n);
+    for (int i = 0; i < n; i++) tokens[i] = i % 50 == 7 ? s.c.eos : (int64_t)(rng() % s.c.eos);  // (some end a text)
+
+    Bytes want;
+    bool right = m->emb.fd[0] >= 0;
+    for (int i = 0; right && i < n; i += 8) {
+        const std::vector<int> t(tokens.begin() + i, tokens.begin() + i + 8);
+        want.clear();
+        for (int x : t) add(want, m->f, kEmbedding, (size_t)x * 2 * D, 2 * D);
+        embed_rows(m, t.data(), 8);
+        CK(cudaStreamSynchronize(m->st));
+        right = !memcmp(on_gpu(m->embed), want.data(), want.size());
+    }
+    say("the tokens' embeddings are the file's rows", right);
+
+    const std::string table = kText + "layers." + std::to_string(s.c.ple_layers[0]) + ".ple.ple_embedding.ngram_embedding.shard_";
+    const std::string &file = m->f.paths[need(m->f, table + "0.weight").shard];
+    uint64_t blocks = 0;  // bytes in the blocks of 4 KiB around the rows
+    want.clear();
+    for (int i = 0; i < n; i++) {
+        int64_t at[per];
+        qw_ng_hash(s).rows(tokens.data(), i, at);
+        for (int64_t r : at) {
+            const std::string part = table + std::to_string(r / s.c.ngram_part_rows) + ".weight";
+            const size_t from = (size_t)(r % s.c.ngram_part_rows) * row, a = need(m->f, part).offset + from;
+            add(want, m->f, part, from, row);
+            blocks += (a + row + block - 1) / block * block - a / block * block;
+        }
+    }
+    auto forwards = [&](uint8_t *to) {  // of 1 to 8 positions, as qw_begin and the n-gram layer do it
+        s.hist.clear();
+        for (int i = 0, k = 1; i < n; i += k, k = std::min(k % 8 + 1, n - i)) {
+            s.hist.insert(s.hist.end(), tokens.begin() + i, tokens.begin() + i + k);
+            qw_ng_read(m, k), qw_ng_wait(m);
+            memcpy(to + i * per * row, s.ng_stage, k * per * row);
+        }
+    };
+    auto prefill = [&](uint8_t *to) {
+        s.hist = tokens;
+        qw_ng_pool(qw_ng_items(s, 0, n, to));
+    };
+    typedef std::function<void(uint8_t *)> Read;
+    for (auto &[how, read] : {std::pair<const char *, Read>{"forwards of 1 to 8 positions", forwards}, {"a prefill", prefill}}) {
+        Bytes got;
+        size_t before = 0, after = 0;
+        uint64_t drive = 0;
+        int tries = 0;
+        bool past = false;
+        do {  // (other programs read the file, too: test_reader.cpp)
+            if (tries) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            before = cached_pages(file, true);
+            got.assign(want.size(), 0xa5);
+            drive = drive_bytes();
+            read(got.data());
+            drive = drive_bytes() - drive;
+            after = cached_pages(file, false);
+            past = !before && after <= 2 && drive >= blocks && drive <= blocks + (1 << 20);
+        } while (++tries < 5 && got == want && !past);
+        say(std::string("the n-gram rows of ") + how + " are the file's, and come past the page cache", got == want && past,
+            std::to_string(after) + " pages in it, " + std::to_string(drive >> 10) + " KiB from the drive for blocks of " +
+                std::to_string(blocks >> 10) + " KiB, try " + std::to_string(tries) + (got == want ? "" : "; the bytes differ"));
+    }
+    s.hist.clear();
+}
+
+// Every expert of layer il, or of the draft head's (the group after the layers), once it is in the cache: gate_up, then down
+size_t qwen_experts(stbl_model *m, int il, std::set<uint64_t> &sums, std::string &wrong) {
+    const std::string at = (il < m->c.layers ? kText + "layers." + std::to_string(il) : "mtp.layers.0") + ".mlp.experts.";
+    const size_t up = 2 * (size_t)m->c.inter * m->c.dim * 2, down = up / 2;
+    std::vector<uint64_t> keys(m->c.experts);
+    for (int e = 0; e < m->c.experts; e++) keys[e] = (uint64_t)il << 32 | (uint32_t)e;
+    if (stbl_cache_warm(m, keys.data(), (int)keys.size()) != (int)keys.size()) throw std::runtime_error(std::string("the cache: ") + stbl_error(m));
+    for (int e = 0; e < m->c.experts; e++) {
+        Bytes b;
+        add(b, m->f, at + "gate_up_proj", e * up, up), add(b, m->f, at + "down_proj", e * down, down);
+        const uint8_t *slot = on_gpu(m->ec.mem + (uint64_t)m->ec.where.at(keys[e]).first * m->ec.slot_bytes);
+        if (memcmp(slot, b.data(), b.size()) && wrong.empty()) wrong = at + std::to_string(e);
+        sums.insert(qw_ng_piece_sum(slot, up, 0)), sums.insert(qw_ng_piece_sum(slot + up, down, 0));
+    }
+    return keys.size();
+}
+
+void test_qwen(const std::string &dir) {
+    std::set<uint64_t> sums;
+    std::string wrong, left;
+    size_t experts = 0;
+    setenv("STBL_DSPARK", "1", 1);  // the draft head
+    for (int il = 0, all = 1; il < all; il++) {  // (a model for each layer: its cache need not hold more)
+        setenv("STBL_EMBED_RESIDENT", il == 1 ? "1" : "0", 1);  // (not set, it depends on the free memory)
+        stbl_model *m = load(dir, 300);
+        all = m->c.layers + 1;
+        if (!il) qwen_trunk(m), qwen_rows(m);
+        if (il == 1) {
+            const Bytes b = stored(m->f, {kEmbedding});
+            say("the embedding is the file's where the whole of it is loaded", m->emb.fd[0] < 0 && !memcmp(on_gpu(m->embed), b.data(), b.size()));
+        }
+        experts += qwen_experts(m, il, sums, wrong);
+        if (il + 1 == all)
+            for (auto &[name, t] : m->f.tensors)
+                if (!g_compared.count(name)) left += name + " ";
+        stbl_close(m);
+    }
+    unsetenv("STBL_DSPARK"), unsetenv("STBL_EMBED_RESIDENT");
+    say("the experts in the cache are those of the files, " + std::to_string(experts) + " of them", wrong.empty(), wrong);
+    say("  (no two have a matrix in common)", sums.size() == 2 * experts, std::to_string(sums.size()) + " matrices");
+    say("no tensor of the files is left out", left.empty(), left);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
     if (argc != 2) return printf("usage: test_weights DIR\n"), 2;
     try {
-        test_model(argv[1]);
+        printf("NemoChonk\n");
+        test_model(std::string(argv[1]) + "/nemochonk");
+        printf("Qwen4-35B-A3B\n");
+        test_qwen(std::string(argv[1]) + "/qwen");
     } catch (const std::exception &e) {
         say("no error", false, e.what());
     }

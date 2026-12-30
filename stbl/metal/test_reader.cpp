@@ -5,10 +5,8 @@
 //   stbl/build/metal/test_reader speed FILE       the reader's rate on FILE (larger than the memory, or not in the page cache)
 #include "model.cu"  // the reader is in its anonymous namespace
 
-#include <libproc.h>
-#include <sys/resource.h>
-
 #include "metal/mem_runtime.h"
+#include "metal/test_drive.h"
 
 namespace {
 
@@ -43,25 +41,6 @@ File make_file(const std::string &path, size_t bytes, uint64_t seed) {
     f.fd = open(path.c_str(), O_RDONLY | O_DIRECT);
     fcntl(f.fd, F_NOCACHE, 1);
     return f;
-}
-
-// Pages of the file in the page cache; drop: they are dropped first.
-size_t cached_pages(const File &f, bool drop) {
-    const int fd = open(f.path.c_str(), O_RDONLY);
-    const size_t n = f.b.size(), pages = (n + getpagesize() - 1) / getpagesize();
-    char *p = (char *)mmap(nullptr, n, PROT_READ, MAP_SHARED, fd, 0);
-    if (drop) msync(p, n, MS_INVALIDATE);
-    std::vector<char> in(pages);
-    mincore(p, n, in.data());
-    munmap(p, n);
-    close(fd);
-    return (size_t)std::count_if(in.begin(), in.end(), [](char c) { return c & MINCORE_INCORE; });
-}
-
-uint64_t drive_bytes() {  // that this process has read from the drive so far
-    rusage_info_v4 r = {};
-    proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&r);
-    return r.ri_diskio_bytesread;
 }
 
 // A model that has a reader and nothing else.
@@ -203,14 +182,14 @@ void test_page_cache(const std::vector<File> &files) {
     do {
         if (tries) std::this_thread::sleep_for(std::chrono::milliseconds(200));
         before = after = 0;
-        for (const File &f : files) before += cached_pages(f, true);
+        for (const File &f : files) before += cached_pages(f.path, true);
         {
             Reader r(16, 8);
             Pieces p(rng, files, 48);
             read_pieces(r.m, p.ps);
             bad = p.differ();
         }
-        for (const File &f : files) after += cached_pages(f, false);
+        for (const File &f : files) after += cached_pages(f.path, false);
         // (the last block of a file that does not end at one: its page may be read through the cache)
     } while (++tries < 5 && bad.empty() && (before || after > files.size()));
     say("requests with none of the files in the page cache equal them", !before && bad.empty(), std::to_string(before) + " pages in it" + bad);
@@ -387,12 +366,12 @@ void test_direct_rows(const std::vector<File> &files) {
         bool past = false;
         do {  // (other programs read the files, too: test_page_cache)
             if (tries) std::this_thread::sleep_for(std::chrono::milliseconds(200));
-            before = cached_pages(files[0], true) + cached_pages(files[1], true);
+            before = cached_pages(files[0].path, true) + cached_pages(files[1].path, true);
             got.assign(want.size(), 0xa5);
             drive = drive_bytes();
             f(got.data());
             drive = drive_bytes() - drive;
-            after = cached_pages(files[0], false) + cached_pages(files[1], false);
+            after = cached_pages(files[0].path, false) + cached_pages(files[1].path, false);
             past = !before && after <= 2 && drive <= blocks + (1 << 20);
         } while (++tries < 5 && got == want && !past);
         say("2000 rows and their companions " + how + " past the page cache", got == want && past,
