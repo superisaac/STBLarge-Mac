@@ -11,6 +11,9 @@
               from which on the sparse attention leaves some out
   mixed       random programs of all of these, on engines with other settings: every logit has the same bits
   sessions    a state saved and loaded again, also by an engine with other settings: the same bits from there on
+  drafter     every row that the draft head's layer computes, against Transformers' own layer for it from the same streams
+  drafts      passes over drafts give the tokens and the logits of one position after the other, whatever the settings
+  draft_states  the draft head has the same state after 300 positions, whatever way the engine came there
   run         `stblarge run` prints the answer that the engine's logits give, one position after the other
   serve       `stblarge serve`: so do its answers, greedy and sampled, in several conversations by turns, and after a restart
   suite       so do the samples of scripts/bench_suite.py, the README's speed check
@@ -21,6 +24,7 @@
                                                              products of its experts itself, and `official` needs accelerate, too
   STBL_SMALL_QWEN=DIR                                        a checkpoint of small_qwen.py that is there already
 """
+import collections
 import json
 import tempfile
 import types
@@ -28,7 +32,7 @@ import types
 import small_qwen
 import test_model as shared
 from harness import *
-from test_model import Engine, size, wander
+from test_model import DRAFTS, Engine, size, wander
 
 sys.path.insert(0, os.path.join(os.path.dirname(STBL), "ref"))
 CKPT = os.environ.get("STBL_SMALL_QWEN", "")
@@ -50,19 +54,23 @@ def engine(slots=300, path=None, ctx=256, **settings):
     return Engine(ctx, slots, path or CKPT, **{k: v for k, v in settings.items() if v is not None})
 
 
+def close(router):
+    """Where the last expert's score and the first one's behind it are at most two steps of BF16 apart"""
+    last, behind = -np.sort(-router, -1)[:, 7:9].T
+    return last - behind <= 2 * np.exp2(np.floor(np.log2(np.abs(last))) - 7)
+
+
 def compare(name, got, want, own=None, most=0.01):
     """Layer by layer, each of which started from the same streams: how far the streams of a position are off, where both took the same experts.
-    They may take others only where the last expert's score and the first one's behind it are at most two steps of BF16 apart. own: what this
-    gave for the official code against itself, and then the measure: a quarter more on average, and half as much again at the worst position."""
+    They may take others only where the router's scores are close. own: what this gave for the official code against itself, and then the measure: a
+    quarter more on average, and half as much again at the worst position."""
     seen = []
     for il, (a, b, r) in enumerate(zip(got.streams, want.streams, want.router)):
         other = np.array([set(x) != set(y) for x, y in zip(got.experts[il], want.experts[il])])
-        last, behind = -np.sort(-r, -1)[:, 7:9].T
-        close = last - behind <= 2 * np.exp2(np.floor(np.log2(np.abs(last))) - 7)
         off = (size(a - b) / size(b))[~other] if not other.all() else np.array([np.inf])
         mean, worst = (1.25 * own[il][0], 1.5 * own[il][1]) if own else (most, most)
         more = f"; other experts at {other.sum()} of {len(r)} positions" if other.any() else ""
-        say(f"{name}: layer {il}", off.mean() <= mean and off.max() <= worst and not (other & ~close).any(),
+        say(f"{name}: layer {il}", off.mean() <= mean and off.max() <= worst and not (other & ~close(r)).any(),
             f"{off.mean():.2%} off on average, at most {off.max():.2%}, {(a == b).mean():.0%} of the values are the same{more}")
         seen.append((off.mean(), off.max()))
     return seen
@@ -83,6 +91,7 @@ def test_official():
     import run_ref_qwen4_moe as ref
     import torch
     import transformers
+    from transformers.modeling_layers import MtpModel
 
     transformers.logging.set_verbosity_error(), transformers.logging.disable_progress_bar()
     tokens = text(200, 1)
@@ -102,7 +111,12 @@ def test_official():
         else:
             with torch.no_grad():
                 logits = net(input_ids=torch.tensor([tokens])).logits[0].float().numpy()
-            same("  and computes the logits of the reference", ref.Model(d).run(tokens).logits, logits)
+                x, at = torch.from_numpy(values(len(tokens), 8192, lo=-6, hi=2)), torch.arange(len(tokens))[None]
+                out = MtpModel.from_pretrained(net).forward_layer(0, x[None].to(torch.bfloat16), at, None, input_ids=torch.tensor([tokens]))
+            model = ref.Model(d)
+            same("  and computes the logits of the reference", model.run(tokens).logits, logits)
+            same("  and in the draft head's layer the same, from any streams", model.drafts(tokens, x.numpy(), each=True).out, out[0].float().numpy())
+            del model
         del net
     x, w = cancelling(3)
     say("the n-gram rows' convolution has torch's bits", torch.equal(ref.OFFICIAL[0](x, w, None, dilation=3), ref.conv(x, w, None, dilation=3)))
@@ -281,9 +295,101 @@ def test_sessions():
     say("closed models leave no buffer", lib.mtl_allocated() == 0, f"{lib.mtl_allocated():,} bytes")
 
 
-# ---- the programs, with the tests that NemoChonk's have, and without the draft head, which Metal does not have for this model yet
+Row = collections.namedtuple("Row", "at later embedding before streams out")
+
+
+def traced(path):
+    """The rows that the draft head's layer computed, as STBL_QW_MTP_TRACE wrote them: the position, whether it is a draft behind the first one of
+    its round, the embedding and the streams that went in, and the streams and the output head's input that came out"""
+    with open(path, "rb") as f:
+        while head := f.read(12):
+            at, n, kind = np.frombuffer(head, "<i4").tolist()
+            parts = [np.frombuffer(f.read(4 * n * d), "<f4").reshape(n, d) for d in (2048, 8192, 8192, 2048)]
+            yield from (Row(at + i, kind == 2, *(p[i] for p in parts)) for i in range(n))
+
+
+def test_drafter():
+    """Every row that the draft head's layer computes, against Transformers' own layer for it from the same streams"""
+    import run_ref_qwen4_moe as ref
+    import torch
+
+    def stack(rows, what):
+        return np.stack([getattr(r, what) for r in rows])
+
+    def embeddings(tokens):
+        return model.net.model.embed_tokens.weight[tokens].detach().float().numpy()
+
+    model = ref.Model(CKPT)
+    for how, each, settings in ("one norm for the four streams", False, {}), ("a norm for each stream", True, {"STBL_QW_MTP_HNORM": "1"}):
+        tokens, rounds = text(70, 9), []
+        with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
+            e = engine(STBL_DSPARK="1", STBL_QW_MTP_TRACE=d + "/rows", **settings)
+            e.prefill(tokens[:64])
+            token = e.step(tokens[64:])[0][-1]
+            for _ in range(8):
+                rounds.append((len(tokens) - 1, e.draft(token)))  # the newest position, whose row gives the first draft, and the drafts
+                after = e.step_n([token] + rounds[-1][1])[0]
+                k = next((k for k, t in enumerate(rounds[-1][1]) if t != after[k]), 7)
+                lib.stbl_rollback(e.m, k + 1)
+                tokens, token = tokens + [token] + rounds[-1][1][:k], after[k]
+            e.close()
+            rows = list(traced(d + "/rows"))
+            e = engine(STBL_DUMP=d + "/streams")
+            e.step(tokens)
+            e.close()
+            last = np.fromfile(d + "/streams", "<f4").reshape(len(tokens), 5, -1)[:, -1]
+        true, later = [r for r in rows if not r.later], [r for r in rows if r.later]
+        n = len(true)
+        say(f"{how}: one row for each position of the text", [r.at for r in true] == list(range(rounds[-1][0] + 1)), f"{n} rows")
+        same("  with the embedding of the token behind it", stack(true, "embedding"), embeddings(tokens[1 : n + 1]))
+        same("  and with the streams after the last layer", stack(true, "before"), last[:n])
+        rounds = [(at, drafts, later[6 * i : 6 * i + 6]) for i, (at, drafts) in enumerate(rounds)]
+        say("  the later drafts' are behind them", [r.at for r in later] == [at + k for at, *_ in rounds for k in range(1, 7)])
+        same("  with the embeddings of the drafts before them", stack(later, "embedding"), embeddings([t for _, drafts, _ in rounds for t in drafts[:6]]))
+        same("  and with the streams of their rows", stack(later, "before"), stack([r for at, _, own in rounds for r in [true[at], *own[:5]]], "streams"))
+
+        def computed(back):
+            """What the reference gives for these rows; for a round's later drafts it goes on from the text's rows up to there"""
+            parts = [model.drafts(tokens[1 : n + 1], stack(true, "before"), each, back)]
+            parts += [model.drafts(tokens[1 : at + 2] + drafts[:6], stack(true[: at + 1] + own, "before"), each, back) for at, drafts, own in rounds]
+            return {k: np.concatenate([getattr(p, k)[-6 if i else 0 :] for i, p in enumerate(parts)]) for k in ("streams", "out", "router")}
+
+        want, back = computed(False), computed(True)
+        sure = ~close(want["router"])  # (elsewhere they may take other experts)
+        for what, k in ("the text's rows", slice(n)), ("the later drafts'", slice(n, None)):
+            for name, part in ("the streams", "streams"), ("the output head's input", "out"):
+                off, own = ((size(x - want[part]) / size(want[part]))[k][sure[k]] for x in (stack(true + later, part), back[part]))
+                say(f"  {what}, {name}", off.mean() <= 1.25 * own.mean() and off.max() <= 1.5 * own.max(), f"{off.mean():.2%} off on average, at most "
+                    f"{off.max():.2%}; the reference from itself, its sums backwards, {own.mean():.2%} and {own.max():.2%}; {len(off)} of {len(sure[k])} rows")
+        with torch.no_grad():
+            x = stack([r for at, _, own in rounds for r in [true[at], *own]], "out")
+            logits = model.net.lm_head(torch.from_numpy(x).to(torch.bfloat16)).float().numpy()
+        below = logits.max(1) - logits[np.arange(len(x)), [t for _, drafts, _ in rounds for t in drafts]]  # (the drafts' output head has fewer bits)
+        say("  a draft is the most likely token by the BF16 head, or one next to it", (below == 0).mean() >= 0.9 and below.max() < 1,
+            f"{(below == 0).sum()} of {len(below)} are; the logits of the others are at most {below.max():.2f} smaller")
+
+
+SEVEN = tuple((name.replace("three", "seven"), *how) for name, *how in DRAFTS if "seven" not in name)
+
+
+def test_drafts():
+    shared.test_drafts(lambda **s: engine(**s), text(40, 10), (
+        *SEVEN, ("the same, one or two at a time", False, True, {"STBL_MTP_DRAFTS": "2"}),
+        ("the same, scored on every row of the head", False, True, {"STBL_QW_DRAFT_ROWS": "0"}),
+        ("the same, with a norm for each stream", False, True, {"STBL_QW_MTP_HNORM": "1"}),
+        ("the same, with the embedding's rows from the drive and the experts read ahead", False, True,
+         {"STBL_EMBED_RESIDENT": "0", "STBL_PREFETCH": "1", "STBL_LOOKAHEAD": "1", "STBL_WAVE": "1"})))
+
+
+def test_draft_states():
+    # a state holds for the draft head, in BF16, 2 x 512 keys and values and 128 of its indexer for each position, and 128 floats for every four
+    shared.test_draft_states(lambda **s: engine(ctx=400, **s), text(400, 11), 300 * (256 + 256 + 64) + 75 * 128, False,
+                             (("the embedding's rows from the drive", {"STBL_EMBED_RESIDENT": "0"}), ("50 at a time", {"STBL_PF_SUB": "50"})))
+
+
+# ---- the programs, with the tests that NemoChonk's have
 CACHE = {"STBL_CACHE_MAX_GIB": "2"}  # 341 of the 1,280 experts, and 682 in FP8, so that they come from the drive, too
-WAYS = (("without the draft head", CACHE),)
+WAYS = ("with the draft head", CACHE), ("without it", {**CACHE, "STBL_DSPARK": "0"})
 
 
 def test_run():

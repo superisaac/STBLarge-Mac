@@ -86,6 +86,23 @@ def test_norm():
     same("hc_norm, to the last bit", out, norm(x, w, COLUMNS))
 
 
+def test_rms1p():
+    for dim in D, HC * D:  # (the draft head's: a row of the embedding, and the four streams of a position together)
+        order = np.arange(dim).reshape(-1, 256)
+        for n in 1, 3, 8:
+            x, w, out = rows(n, dim), values(dim, lo=-8, hi=2), room((n, dim))
+            w[5] = -1
+            lib.stbl_qw_rms1p(out, dev(x), dev(bf16(w)), n, dim, HF, None)
+            sync()
+            same(f"rms1p, {n} rows of {dim}", out, norm(x, w, order))
+            norm_in_double("  in double", out, x, w)
+        w = values(dim, lo=-8, hi=-1)
+        x, out = beside(few(32, order), w, order), room((32, dim))
+        lib.stbl_qw_rms1p(out, dev(x), dev(bf16(w)), 32, dim, HF, None)
+        sync()
+        same("  to the last bit", out, norm(x, w, order))
+
+
 def test_lowrank_act():
     for n, k, d in ((255, 256, FINITE), (3, 100, values(300, lo=-6, hi=6)), (64, 256, floats(64 * 256, lo=-6, hi=6))):
         out = room((n, k))

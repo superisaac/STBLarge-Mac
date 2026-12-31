@@ -102,7 +102,19 @@ class QwMtp final : public Drafter {
     ~QwMtp() override {  // EMBASYNC's events (stbl_close destroys the model's own)
         for (cudaEvent_t e : {ev_rows, ev_ctx, ev_id})
             if (e) cudaEventDestroy(e);
+#ifdef __APPLE__
+        if (trace) fclose(trace);
+#endif
     }
+#ifdef __APPLE__
+    // STBL_QW_MTP_TRACE=FILE (metal/test_qwen_model.py reads it): a record for each call of layer(): int32 {p0, n, r}, then in fp32 what goes in
+    // for its n rows, the embeddings and the streams, and what comes out, the streams and the output head's inputs
+    FILE *trace = nullptr;
+    void record(stbl_model *m, const float *x, int count) {
+        const std::vector<float> v = to_host(m, x, count);
+        fwrite(v.data(), 4, v.size(), trace);
+    }
+#endif
     // the feedback's norms and projections, the layer's attention and indexer, the shared expert, the Gated Residual sites
     QwLinear fc_e, fc_h, q, k, v, o, idx_qk, sh_gate, sh_up, sh_down, sh_g;
     const uint16_t *n_emb = nullptr, *n_hid = nullptr, *q_norm = nullptr, *k_norm = nullptr, *idx_qn = nullptr, *idx_kn = nullptr;
@@ -294,6 +306,13 @@ void QwMtp::layer(stbl_model *m, int n, int p0, Run r, const float *e_in, const 
     const QwRound &R = *s.round;
     const size_t D = m->c.dim, H = (size_t)m->c.hc * D, A = (size_t)h.heads * h.hd;
     const QwRole dec = QwRole::kDecode;
+#ifdef __APPLE__
+    if (trace) {  // (h_in may be X)
+        const int32_t head[3] = {p0, n, (int32_t)r};
+        fwrite(head, 4, 3, trace);
+        record(m, e_in, n * (int)D), record(m, h_in, n * (int)H);
+    }
+#endif
     // the feedback: X[s] = bf16(fc_hidden(norm(H))[s] + fc_embedding(norm(e))), the add as a write-back with coefficients 1
     stbl_qw_rms1p(tn, e_in, n_emb, n, (int)D, R.rms, m->st);
     qw_lin(m, fc_e, tp, tn, D, n, dec);
@@ -336,6 +355,9 @@ void QwMtp::layer(stbl_model *m, int n, int p0, Run r, const float *e_in, const 
     // the final mixer: the next step's streams in X, the output head's input
     stbl_qw_hc_combine_norm(X, N, X, ffn, inj1, mixer.norm, n, (int)D, R.gr_wb, s.fma_cnorm(), m->st);
     mix(m, mixer, head_out, nullptr, n);
+#ifdef __APPLE__
+    if (trace) record(m, X, n * (int)H), record(m, head_out, n * (int)D);
+#endif
 }
 
 // core/draft_moe.cu group_moe for two-matrix experts (gate and up merged in matrix 0, act2; core/moe_sched.cu run_set): the
@@ -347,6 +369,9 @@ void QwMtp::experts(stbl_model *m, const float *xin, const float *shared, float 
     const size_t GI = 2 * (size_t)c.inter;
     const Layer &l = moe;
     const ExpertOp &xo = *l.xop;
+#ifdef __APPLE__
+    if (xo.matrices == 3) return group_moe(m, g, l, xin, shared, o, n, hits, misses);  // the FP8 release's
+#endif
     if (XW != c.dim || xo.matrices != 2 || xo.at != WeightAt::kOnOutput) throw std::runtime_error("mtp: the experts' form is not the main layers'");
     router_gemv(l, m->router, xin, E, c.dim, n, m->st);
     route_scores(c.router, m->router, n * E, m->st);
@@ -599,6 +624,9 @@ void QwMtp::alloc(stbl_model *m) {
     const QwCfg &h = s.c;
     const int D = c.dim, H = c.hc * D, L = h.hc_lowrank, A = h.heads * h.hd, KV = h.kv_heads * h.hd, I = h.shared_inter;
     kv_only = s.kind == QwKind::kNvfp4;
+#ifdef __APPLE__
+    if (const char *e = getenv("STBL_QW_MTP_TRACE"); e && e[0] && !(trace = fopen(e, "wb"))) throw std::runtime_error("cannot open STBL_QW_MTP_TRACE");
+#endif
     // STBL_QW_MTP_HNORM: "1" per stream, "0" one group; unset or empty, QwState::mtp_hnorm_def (BF16: the recipe's, Transformers' 1
     // but qwen4_moe's 0; 4-bit: 1, the head's note); one line either way
     const char *hv = getenv("STBL_QW_MTP_HNORM");

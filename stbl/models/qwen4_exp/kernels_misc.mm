@@ -4,10 +4,15 @@
 #include "models/qwen4_exp/kq_dense_dev.h"
 
 namespace {
-constexpr MtlKernel k_shared_act{"kq_shared_act"}, k_shared_gate{"kq_shared_gate"};
+constexpr MtlKernel k_rms1p{"kq_rms1p"}, k_shared_act{"kq_shared_act"}, k_shared_gate{"kq_shared_gate"};
 }  // namespace
 
 extern "C" {
+
+void stbl_qw_rms1p(float *out, const float *x, const uint16_t *w, int rows, int dim, int mode, cudaStream_t st) {
+    kq_only(mode == kHf, "stbl_qw_rms1p");
+    if (rows > 0) launch(k_rms1p, rows, 256, 0, st, out, x, w, dim);
+}
 
 void stbl_qw_shared_act(float *mid, const float *g, const float *u, int n, int inter, int mode, cudaStream_t st) {
     kq_only(mode == kHf, "stbl_qw_shared_act");

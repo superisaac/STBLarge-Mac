@@ -544,9 +544,21 @@ def test_drafter():
         f"{same_token} of {len(below)} are; the logits of the others are at most {max(below):.2f} smaller")
 
 
-def test_drafts():
-    start = [int(t) for t in np.random.default_rng(12).integers(0, 1024, 40)]
-    e = Engine(256)
+DRAFTS = (  # how a pass gets its drafts; whether all the logits are asked for; whether the draft rule has prices; settings
+    ("three drafts a pass", False, False, {}),
+    ("three drafts a pass, and all the logits asked for", True, False, {}),
+    ("as many drafts as are worth it", False, True, {}),
+    ("the same, with the drafts of the whole MXFP6 head beside them", False, True, {"STBL_DS_SCREEN": "2", "STBL_HEAD_SCREEN": "2"}),
+    ("the same, with too many candidates for the drafts", False, True, {"STBL_DS_SCREEN_C": "9"}),
+    ("the same, without the screens", False, True, {"STBL_DS_SCREEN": "0", "STBL_HEAD_SCREEN": "0"}),
+    ("the same, by the BF16 head alone", False, True, {"STBL_DS_HEAD8": "0"}),
+    ("up to seven drafts a pass", False, True, {"STBL_MTP_DRAFTS": "7"}))
+
+
+def test_drafts(engine=lambda **s: Engine(256, 100, **s), start=None, ways=DRAFTS):
+    """engine: opens one with these settings for 256 positions; start: the first 40 tokens. (The tests of another model give their own.)"""
+    start = start or [int(t) for t in np.random.default_rng(12).integers(0, 1024, 40)]
+    e = engine()
     after, logits = e.step(start)
     tokens, logits = start + after[-1:], [logits]
     while len(tokens) < 256:
@@ -554,16 +566,8 @@ def test_drafts():
         tokens, logits = tokens + after, logits + [more]
     e.close()
     logits = np.concatenate(logits)
-    for text, ask, prices, settings in (
-            ("three drafts a pass", False, False, {}),
-            ("three drafts a pass, and all the logits asked for", True, False, {}),
-            ("as many drafts as are worth it", False, True, {}),
-            ("the same, with the drafts of the whole MXFP6 head beside them", False, True, {"STBL_DS_SCREEN": "2", "STBL_HEAD_SCREEN": "2"}),
-            ("the same, with too many candidates for the drafts", False, True, {"STBL_DS_SCREEN_C": "9"}),
-            ("the same, without the screens", False, True, {"STBL_DS_SCREEN": "0", "STBL_HEAD_SCREEN": "0"}),
-            ("the same, by the BF16 head alone", False, True, {"STBL_DS_HEAD8": "0"}),
-            ("up to seven drafts a pass", False, True, {"STBL_MTP_DRAFTS": "7"})):
-        e = Engine(256, 100, STBL_DSPARK="1", **settings)
+    for text, ask, prices, settings in ways:
+        e = engine(STBL_DSPARK="1", **settings)
         e.step_n(start[:8], False), e.step(start[8:11]), e.step_n(start[11:16], False), e.step_n(start[16:24], False), e.step(start[24:])
         # what a pass takes by the draft rule's reckoning: from a price at which no draft is worth it to one for all of them, also when other
         # programs use the GPU (the rule sets it against the time that the draft head takes)
@@ -575,17 +579,24 @@ def test_drafts():
             f"210 tokens in {len(kept)} passes, {sum(kept)} of them drafts; {wrong} wrong" + (f"; {stats[7]} of {stats[6]} passes needed the whole head" if stats[6] else ""))
 
 
-def test_draft_states():
+def test_draft_states(engine=lambda **s: Engine(400, 300, **s), text=None, part=300 * (128 + 132) + 3073, newest=True,
+                      more=(("8 rows of the draft head at a time", {"STBL_ML5_MTP_PF": "0"}),)):
     """Whatever way the engine came to a position, the draft head has the same state there. (So has the trunk, or its logits would differ, but
-    for old rows in the convolution's rings, which nothing reads again.)"""
+    for old rows in the convolution's rings, which nothing reads again.) The tests of another model give their own `engine`, which opens one with
+    these settings for 400 positions; `text`, 400 tokens (none: some, also with images); `part`, the numbers of a state after 300 positions that are
+    the draft head's (here of each position 256 BF16 and 132 float, and the newest one's h); `newest`: whether it has that of the newest position
+    without a draft, too; and `more` settings for prefills."""
     g = np.random.default_rng(13)
-    text, shown, show = pictured(g.integers(0, 1024, 400).tolist(), [(2, 3, 9), (60, 2, 15), (124, 1, 1), (190, 7, 14), (297, 1, 2)])
+    forms = [("", text, None)]
+    if not text:
+        text, shown, show = pictured(g.integers(0, 1024, 400).tolist(), [(2, 3, 9), (60, 2, 15), (124, 1, 1), (190, 7, 14), (297, 1, 2)])
+        forms = ("", text, None), (", with images", shown, show)
     tokens = text
 
-    def ended(e):  # the drafts from there, and the state's part for the draft head: of each position 256 BF16 and 132 float, and the newest one's h
+    def ended(e):  # the drafts from there, and the draft head's part of the state
         d, s = e.draft(tokens[lib.stbl_pos(e.m)]), e.save()
-        n = next(n for n in range(5, 64) if s[-8 * n - 8 :][:8].tobytes() == n.to_bytes(8, "little"))  # (then the draft rule's numbers, after their count)
-        return d, s[: -8 * n - 8][-(300 * (128 + 132) + 3073) * 4 :]
+        n = next(n for n in range(5, 512) if s[-8 * n - 8 :][:8].tobytes() == n.to_bytes(8, "little"))  # (then the draft rule's numbers, after their count)
+        return d, s[: -8 * n - 8][-part * 4 :]
 
     def one(e):
         e.step(tokens[:300])
@@ -618,6 +629,8 @@ def test_draft_states():
     def loaded(e):
         e.prefill(tokens[:70])
         e.step_n(tokens[70:73] + [5] * 4, False), lib.stbl_rollback(e.m, 3)
+        if not newest:
+            e.draft(tokens[73])
         state = e.save()
         lib.stbl_reset(e.m)
         e.step(tokens[200:210])
@@ -628,17 +641,17 @@ def test_draft_states():
     first = None
     for how, way, settings in (("one position after the other", one, {}), ("up to 8 at once, some of them taken back", several, {}),
                                ("with drafts between", drafts_between, {}), ("by prefills", prefills, {}),
-                               ("by prefills, 8 rows of the draft head at a time", prefills, {"STBL_ML5_MTP_PF": "0"}),
+                               *((f"by prefills, {name}", prefills, settings) for name, settings in more),
                                ("by prefills of at most 90 positions, 40 at a time", prefills, {"STBL_PREFILL_MAX": "90", "STBL_PF_SUB": "40"}),
                                ("by prefills of 9 to 63 positions", short, {}), ("from a saved state", loaded, {})):
-        for tokens in text, shown:
-            e = Engine(400, 300, STBL_DSPARK="1", **settings)
-            if tokens is shown:
-                show(e)
+        for form, tokens, images in forms:
+            e = engine(STBL_DSPARK="1", **settings)
+            if images:
+                images(e)
             way(e)
             d, state = ended(e)
             first = first or (d, state)
-            say(f"300 positions {how}{', with images' if tokens is shown else ''}: the same drafts, and the same state of the draft head",
+            say(f"300 positions {how}{form}: the same drafts, and the same state of the draft head",
                 d == first[0] and (state == first[1]).all(), f"{d}, {(state != first[1]).sum()} of {len(state)} bytes differ")
             e.close()
 

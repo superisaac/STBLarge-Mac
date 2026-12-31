@@ -113,7 +113,7 @@ BACKENDS = [
     {"name": "metal", "label": "Metal", "system": "Darwin", "lib": "libstbl-metal.dylib",
      "build": "make -C {stbl} libstbl-metal.dylib", "device": "Apple GPU",
      "models": ["mistral_large5", "qwen4_moe"], "probe": metal, "doctor": _metal_doctor,
-     "lacks": {"qwen4_moe": ("drafts", "images", "copies", "parallel")}},  # docs/qwen4-metal.md, step 6
+     "lacks": {"qwen4_moe": ("images", "copies", "parallel")}},  # docs/qwen4-metal.md, steps 11 and 12
 ]
 
 

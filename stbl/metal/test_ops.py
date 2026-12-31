@@ -81,6 +81,13 @@ def test_embed():
     lib.stbl_embed_dev(h, dev(table), dev(np.int32([4])), 3072, None)
     sync()
     same("embed_dev, the row of a token in device memory", h, f32(table[4]))
+    codes = np.arange(65536, dtype=np.uint16)
+    codes = codes[codes & 0x7F80 != 0x7F80]  # (no NaN)
+    for n in 700, len(codes):
+        h = room(n)
+        lib.stbl_bf16_to_f32_async(h, dev(codes), ctypes.c_size_t(n), None)
+        sync()
+        same(f"bf16_to_f32_async, {n} values", h, f32(codes[:n]))
 
 
 def test_act_quant():

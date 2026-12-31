@@ -1,4 +1,4 @@
-// The embedding's kernels on Metal: those of ops/embed.cu, and k_pf_embed of ops/prefill_attn.cu. embed.mm launches them.
+// The embedding's kernels on Metal: those of ops/embed.cu, and k_pf_embed and k_pf_from_bf16 of ops/prefill_attn.cu. embed.mm launches them.
 #include "metal/ops/common.h"
 
 struct EmbedArgs {
@@ -23,6 +23,17 @@ struct EmbedDevArgs {
 kernel void embed_dev(constant EmbedDevArgs &a [[buffer(0)]]) {
     const int i = blockIdx.x * blockDim.x + threadIdx_x();
     if (i < a.dim) a.h[i] = float(a.table[(size_t)*a.token * a.dim + i]);
+}
+
+// The values of `in`, for a row that comes from the drive
+struct FromBf16Args {
+    device float *out;
+    device const bfloat *in;
+    size_t n;
+};
+kernel void pf_from_bf16(constant FromBf16Args &a [[buffer(0)]]) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx_x();
+    if (i < a.n) a.out[i] = float(a.in[i]);
 }
 
 // h[j] = hc copies of the table's row tokens[j] (tokens null: row j): grid (values, position)

@@ -1,7 +1,7 @@
 <!-- docs/qwen4-metal.zh-CN.md is this page in 简体中文: change them together. -->
 # Qwen4-35B-A3B on Metal: the plan
 
-This is the plan to run Qwen4-35B-A3B (`qwen4_moe`) on Apple-silicon Macs: step 6.1 of [docs/metal.md](metal.md) for one model. What that file says about the port (the CUDA runtime on Metal, the reader, the memory, the rules of CONTRIBUTING, how a kernel is checked) holds here too and is not repeated. **Steps 1 to 7 are built so far:** `stblarge run` and `stblarge serve` answer text on a Mac with small checkpoints, which have this model's layers and random weights, in the form of the BF16 release or of the FP8 one. The released weights have not run on a Mac yet (step 8). NemoChonk, the first model there, is M1 in that file.
+This is the plan to run Qwen4-35B-A3B (`qwen4_moe`) on Apple-silicon Macs: step 6.1 of [docs/metal.md](metal.md) for one model. What that file says about the port (the CUDA runtime on Metal, the reader, the memory, the rules of CONTRIBUTING, how a kernel is checked) holds here too and is not repeated. **Steps 1 to 7 and 10 are built so far:** `stblarge run` and `stblarge serve` answer text on a Mac, with the draft head and without it, from small checkpoints, which have this model's layers and random weights, in the form of the BF16 release or of the FP8 one. The released weights have not run on a Mac yet (step 8). NemoChonk, the first model there, is M1 in that file.
 
 **The plan starts from the BF16 release, not from the FP8 one.** [Section 2](#2-which-release-bf16-first-then-fp8) says why, and why FP8 comes soon after.
 
@@ -22,7 +22,7 @@ Each number says where it comes from. "The measured Mac" is an Apple M2 Max with
 | 7 | The FP8 release | M | 6 | Done |
 | 8 | The first run with released weights | S | 6, for FP8 also 7; a decision on the download | Not started |
 | 9 | Speed | L | 5; what comes first, 8 | Not started |
-| 10 | The draft head | M | 5 | Not started |
+| 10 | The draft head | M | 5 | Done |
 | 11 | Images | M | 5 | Not started |
 | 12 | The F11 copies of the BF16 release | M | 6 | Not started |
 
@@ -100,7 +100,7 @@ What follows on the measured Mac:
 
 ## 5. What is missing
 
-When the recipe was registered, 178 entry points (the C functions through which the host code starts its kernels) had no Metal version; without it there were 126. Step 1 wrote 16 of them, step 3 wrote 22 and steps 5 and 7 one each, so 138 are left. Most belong to other models, to the 4-bit releases or to forms that only CUDA has. Text in BF16 needs 40 of the 178, as steps 4 and 5 showed: a call of a missing entry point fails with its name, and none was called. From reading the recipe, everything in this plan needs 63, and FP8 four more, three of which the host code on a Mac calls only since step 7.
+When the recipe was registered, 178 entry points (the C functions through which the host code starts its kernels) had no Metal version; without it there were 126. Step 1 wrote 16 of them, step 3 wrote 22, steps 5 and 7 one each and step 10 two, so 136 are left. Most belong to other models, to the 4-bit releases or to forms that only CUDA has. Text in BF16 needs 40 of the 178, as steps 4 and 5 showed: a call of a missing entry point fails with its name, and none was called. From reading the recipe, everything in this plan needs 63, and FP8 four more, three of which the host code on a Mac calls only since step 7.
 
 | Group | Entry points | Step |
 |---|---|---|
@@ -112,7 +112,7 @@ When the recipe was registered, 178 entry points (the C functions through which 
 | The experts (3) | `stbl_qw_expert_bf16_gemv`, `stbl_swiglu2_bf16`, `stbl_moe_sum_wx` | 3e, done |
 | The prefill (1) | `stbl_qw_nvfp4_scatter` | 5, done |
 | The experts in FP8 (4) | `stbl_act_quant_b128`, `stbl_qa128_floats`, `stbl_gemv_fp8b_cols`, `stbl_glm_swiglu_q` | 7, done |
-| The draft head (2) | `stbl_qw_rms1p`, `stbl_bf16_to_f32_async` | 10 |
+| The draft head (2) | `stbl_qw_rms1p`, `stbl_bf16_to_f32_async` | 10, done |
 | Images (15) | `stbl_qv_*` | 11 |
 | The F11 copies (6) | `stbl_gemv_f11`, `stbl_f11_decode`, `stbl_f11_cols`, `stbl_qw_f11w_m`, `_f11w_pair`, `_f11rd_cols` | 12 |
 
@@ -240,8 +240,8 @@ The tests find all of the 27 faults that were put into copies of the prefill and
 
 **Done.** What was built:
 
-1. The metal row of `stbl/backends.py` lists `qwen4_moe`, and with it what the Metal engine does not have for this model yet: the draft head, images, the copies and sequence slots. The programs ask for that before they start something (`backends.lacks`).
-2. So `run` and `serve` start without the draft head where `STBL_DSPARK` is not set, and the README's speed check (`scripts/bench_suite.py`) decodes one token a pass, as with `SUITE_NOSPEC=1`. The programs make no F11 copies, and `doctor` misses none. A request with an image is a 400, and `serve --parallel` above 1 is an error, each with the reason.
+1. The metal row of `stbl/backends.py` lists `qwen4_moe`, and with it what the Metal engine does not have for this model: until step 10 the draft head, and images, the copies and sequence slots. The programs ask for that before they start something (`backends.lacks`).
+2. So, until step 10, `run` and `serve` started without the draft head where `STBL_DSPARK` is not set, and the README's speed check (`scripts/bench_suite.py`) decoded one token a pass, as with `SUITE_NOSPEC=1`. The programs make no F11 copies, and `doctor` misses none. A request with an image is a 400, and `serve --parallel` above 1 is an error, each with the reason.
 3. A release in a format that the engine does not read is refused by its config.json, before its weights are downloaded, on Linux too. The FP8 release has the same `model_type`, and so it was taken for this one: from reading the code, `run` would have downloaded 60 GB, and the load would have failed. Now the BF16 release is a variant in `model.json`, and `model_registry.entry` chooses among variants by the `quant_method`.
 4. The small checkpoint has a tokenizer in the release's form.
 
@@ -275,9 +275,20 @@ Step 8 decides what comes first. The candidates:
 
 ### Step 10: the draft head (M)
 
-Its layer runs with the kernels of step 3 and the two of section 5. The copies of the output head that its screens read have Metal versions already.
+**Done**, for both releases. What was built:
 
-*Exit:* the same tokens and logits with and without drafts, whatever the settings.
+1. **Two kernels**: the norm of what goes into the layer (`stbl_qw_rms1p`, in `kernels_misc.*`), and an embedding row that comes from the drive (`stbl_bf16_to_f32_async`, in `embed.*` of `stbl/metal/ops`). The others of the layer are those of step 3, and the screens that score its drafts were there already.
+2. **The experts of the FP8 release** in this layer. The drafts read them as the trunk reads its own.
+3. **The programs** draft by default, up to 7 tokens at a time as on CUDA. `STBL_DSPARK=0` turns that off.
+
+*Checked:* `stbl/metal/test_qwen_kernels.py` and `test_ops.py` compare the two kernels with numpy, bit for bit. `stbl/metal/test_qwen_model.py` checks on both small checkpoints:
+
+1. **The layer, row by row, against Transformers' own** from the same inputs: the 78 to 87 rows of a text, and the 48 of the drafts after the first, each of which goes on from the row before it. The recipe takes one norm for the four streams of a position, and with `STBL_QW_MTP_HNORM=1` one for each, as Transformers does; both are compared. Rows are left out where the router's 8th and 9th scores are at most two steps of BF16 apart, because the two may take different experts there; 49 to 52 of the text's rows and 28 to 35 of the others are compared. The streams are at most 0.69% off on average and 0.94% at the worst row, and the reference with its sums backwards is 0.71% and 0.98% off itself. All 56 drafts of each run are the most likely token of the BF16 output head; the head that scores them has fewer bits.
+2. **The same tokens and logits as without drafts**, bit for bit: 7 at a time or fewer, scored on every row of the output head, with either norm, and with embedding rows and experts that come from the drive.
+3. **The same state of the draft head** after 300 positions, whatever way the engine came there.
+4. **The programs.** `run`, `serve` and the speed check give the same answers with the draft head as without it.
+
+The tests find all of the 19 faults that were put into copies of the code on purpose. NemoChonk's tests of its draft head and of the programs pass as before. How often a draft is right, and so how much faster an answer comes, is for steps 8 and 9 to show: the small checkpoint is made so that its drafts are often right, for the tests to have some that are kept.
 
 ### Step 11: images (M)
 

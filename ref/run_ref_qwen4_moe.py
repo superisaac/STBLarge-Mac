@@ -1,5 +1,5 @@
 """Official reference for Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B @ c93e56b, and in FP8 Qwen/Qwen4-35B-A3B-FP8 @ 96ea0a8), text only, on the CPU: the
-streams after every layer, the experts that each layer takes, and the logits.
+streams after every layer, the experts that each layer takes, and the logits. Model.drafts computes the draft head's layer, too.
 
 The arithmetic is Transformers' own (models/qwen4_moe/modeling_qwen4_moe.py as installed; written with 5.27.1): Qwen4MoeForCausalLM, built
 without weights and given the checkpoint's by name ("model.X" is the checkpoint's "model.language_model.X"). They are mapped from the files,
@@ -33,6 +33,7 @@ import torch
 from transformers import FineGrainedFP8Config
 from transformers.cache_utils import DynamicCache
 from transformers.integrations import finegrained_fp8 as F
+from transformers.modeling_layers import MtpLayerHC
 from transformers.models.qwen4_moe import configuration_qwen4_moe as C
 from transformers.models.qwen4_moe import modeling_qwen4_moe as M
 
@@ -126,6 +127,20 @@ def mapped(path):
         yield name, torch.from_numpy(np.memmap(path, kind, "c", 8 + n + t["data_offsets"][0], tuple(t["shape"]))).view(as_)
 
 
+def official(name):
+    """The checkpoint's name for a tensor or a module of Qwen4MoeForCausalLM"""
+    return name.replace("model.", "model.language_model.", 1) if name.startswith("model.") else name
+
+
+def drafter(name):
+    """And for one of MtpLayerHC (Transformers' conversion_mapping.py)"""
+    for its, theirs in (("mtp_block.", "layers.0."), ("enorm", "pre_fc_norm_embedding"), ("hnorm", "pre_fc_norm_hidden"), ("e_proj", "fc_embedding"),
+                        ("h_proj", "fc_hidden"), ("hyper_", "hyper_")):
+        if name.startswith(its):
+            return "mtp." + theirs + name[len(its) :]
+    return name
+
+
 class Model:
     def __init__(self, ckpt, attn="sdpa"):
         with open(os.path.join(ckpt, "model.safetensors.index.json"), encoding="utf-8") as f:
@@ -134,17 +149,23 @@ class Model:
         whole = C.Qwen4MoeConfig.from_pretrained(ckpt)
         self.cfg = whole.text_config
         self.cfg._attn_implementation = attn
+        fp8 = getattr(whole, "quantization_config", None)
+        self.net = self.built(lambda: M.Qwen4MoeForCausalLM(self.cfg), official, have, fp8)
+        self.net.model.rotary_emb = M.Qwen4MoeTextRotaryEmbedding(self.cfg)
+        self.mtp = self.built(lambda: MtpLayerHC(self.cfg.get_mtp_config(), M.Qwen4MoeTextDecoderLayer, M.Qwen4MoeTextRMSNorm,
+                                                 M.Qwen4MoeTextGatedResidual, 0), drafter, have, fp8)
+
+    def built(self, make, theirs, have, fp8):
+        """The module that make() makes, with the tensors that the checkpoint has for it by the names that theirs() gives"""
         torch.set_default_dtype(BF)
         with torch.device("meta"):
-            net = self.net = M.Qwen4MoeForCausalLM(self.cfg).eval()
+            net = make().eval()
         torch.set_default_dtype(torch.float32)
-        net.model.rotary_emb = M.Qwen4MoeTextRotaryEmbedding(self.cfg)
-        fp8 = getattr(whole, "quantization_config", None)
         if fp8:
-            skip = [name.replace("model.language_model.", "model.", 1) for name in fp8["modules_to_not_convert"]]
+            skip = [name for name, _ in net.named_modules() if theirs(name) in fp8["modules_to_not_convert"]]
             F.replace_with_fp8_linear(net, skip, FineGrainedFP8Config(**fp8), pre_quantized=True)
         for name, mod in list(net.named_modules()):
-            at = name.replace("model.", "model.language_model.", 1) + "."
+            at = theirs(name) + "."
             if isinstance(mod, M.Qwen4MoeTextNGramEmbedding):
                 table = at + "ngram_embedding."
                 parts = [have[table + f"shard_{i}.weight"] for i in range(self.cfg.split_ngram_parts)]
@@ -155,8 +176,8 @@ class Model:
                     for ending, kind in ("", "weight"), ("_scale_inv", "weight_scale_inv"):
                         delattr(mod, to + ending)
                         setattr(mod, to + ending, Joined([have[f"{at}{e}.{x}.{kind}"] for x in names] for e in range(mod.num_experts)))
-        net.load_state_dict({k: have[k.replace("model.", "model.language_model.", 1) if k.startswith("model.") else k] for k in net.state_dict()},
-                            assign=True)
+        net.load_state_dict({k: have[theirs(k)] for k in net.state_dict()}, assign=True)
+        return net
 
     @torch.no_grad()
     def run(self, tokens, step=0, streams=None, back=False):
@@ -193,6 +214,26 @@ class Model:
         for name, x in vars(got).items():  # (a forward's layers follow each other)
             setattr(got, name, np.stack([np.concatenate(x[i :: len(layers)]) for i in range(len(layers))]))
         got.logits = np.concatenate(logits)
+        return got
+
+    @torch.no_grad()
+    def drafts(self, tokens, streams, each=False, back=False):
+        """The draft head's layer for the positions from the first one on: streams [positions][8192], those after the last layer for a position of
+        the text and those that the layer gave for the position before it for a draft, and the token that follows each. Its streams, what the
+        output head gets [positions][2048], and the router's logits. each: a norm for each of the streams that go in, as Transformers has it. The
+        engine has one for them all (STBL_QW_MTP_HNORM in mtp.cu). The positions are the engine's: Transformers' are larger by one."""
+        got, at = types.SimpleNamespace(), torch.arange(len(tokens))[None]
+        self.mtp.hnorm.group_size = self.cfg.hidden_size if each else None
+        hooks = (self.mtp.mtp_block.register_forward_hook(lambda _, args, out: setattr(got, "streams", out[0].float().numpy())),
+                 self.mtp.mtp_block.mlp.gate.register_forward_hook(lambda _, args, out: setattr(got, "router", out[0].float().numpy())))
+        x, embeds = torch.from_numpy(streams)[None].to(BF), self.net.model.embed_tokens(torch.tensor([tokens]))
+        mask = M.create_compression_mask(config=self.mtp.config, inputs_embeds=embeds, attention_mask=None)
+        try:
+            with backwards() if back else contextlib.nullcontext():
+                got.out = self.mtp(embeds, x, self.net.model.rotary_emb(embeds, at), mask, at, None)[0].float().numpy()
+        finally:
+            for h in hooks:
+                h.remove()
         return got
 
 
