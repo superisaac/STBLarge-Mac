@@ -1,7 +1,7 @@
 <!-- docs/qwen4-metal.zh-CN.md is this page in 简体中文: change them together. -->
 # Qwen4-35B-A3B on Metal: the plan
 
-This is the plan to run Qwen4-35B-A3B (`qwen4_moe`) on Apple-silicon Macs: step 6.1 of [docs/metal.md](metal.md) for one model. What that file says about the port (the CUDA runtime on Metal, the reader, the memory, the rules of CONTRIBUTING, how a kernel is checked) holds here too and is not repeated. **Only steps 1 to 4 are built so far.** Today the engine on a Mac runs NemoChonk alone (that file calls it M1), and `run` and `serve` refuse this model with an error.
+This is the plan to run Qwen4-35B-A3B (`qwen4_moe`) on Apple-silicon Macs: step 6.1 of [docs/metal.md](metal.md) for one model. What that file says about the port (the CUDA runtime on Metal, the reader, the memory, the rules of CONTRIBUTING, how a kernel is checked) holds here too and is not repeated. **Only steps 1 to 5 are built so far.** Today the engine on a Mac runs NemoChonk alone (that file calls it M1), and `run` and `serve` refuse this model with an error.
 
 **The plan starts from the BF16 release, not from the FP8 one.** [Section 2](#2-which-release-bf16-first-then-fp8) says why, and why FP8 comes soon after.
 
@@ -17,7 +17,7 @@ Each number says where it comes from. "The measured Mac" is an Apple M2 Max with
 | 3d | Kernels: the n-gram rows | S | — | Done |
 | 3e | Kernels: the router, the experts in BF16, the output head | M | — | Done |
 | 4 | Text, one position after the other, against the reference | M | 2, 3a to 3e | Done |
-| 5 | The prefill; the same bits from prefill, verification and decode | M | 4 | Not started |
+| 5 | The prefill; the same bits from prefill, verification and decode | M | 4 | Done |
 | 6 | `run`, `serve`, `doctor` | S | 5 | Not started |
 | 7 | The FP8 release | M | 6 | Not started |
 | 8 | The first run with released weights | S | 6, for FP8 also 7; a decision on the download | Not started |
@@ -100,7 +100,7 @@ What follows on the measured Mac:
 
 ## 5. What is missing
 
-When the recipe was registered, 178 entry points (the C functions through which the host code starts its kernels) had no Metal version; without it there were 126. Step 1 wrote 16 of them and step 3 wrote 22, so 140 are left. Most belong to other models, to the 4-bit releases or to forms that only CUDA has. Text in BF16 needs 40 of the 178, one of them for the prefill alone. Step 4 confirmed it for the others: a call of a missing entry point fails with its name, and none was called. From reading the recipe, everything in this plan needs 63.
+When the recipe was registered, 178 entry points (the C functions through which the host code starts its kernels) had no Metal version; without it there were 126. Step 1 wrote 16 of them, step 3 wrote 22 and step 5 one, so 139 are left. Most belong to other models, to the 4-bit releases or to forms that only CUDA has. Text in BF16 needs 40 of the 178, as steps 4 and 5 showed: a call of a missing entry point fails with its name, and none was called. From reading the recipe, everything in this plan needs 63.
 
 | Group | Entry points | Step |
 |---|---|---|
@@ -110,7 +110,7 @@ When the recipe was registered, 178 entry points (the C functions through which 
 | The sparse attention and its indexer (6) | `stbl_qw_qk_post`, `_kv_write`, `_qsa_attn`, `_idx_post`, `_idx_pool`, `_idx_select` | 3c, done |
 | The n-gram rows (2) | `stbl_qw_ngram_bf16`, `_ple` | 3d, done |
 | The experts (3) | `stbl_qw_expert_bf16_gemv`, `stbl_swiglu2_bf16`, `stbl_moe_sum_wx` | 3e, done |
-| The prefill (1) | `stbl_qw_nvfp4_scatter` | 5 |
+| The prefill (1) | `stbl_qw_nvfp4_scatter` | 5, done |
 | The draft head (2) | `stbl_qw_rms1p`, `stbl_bf16_to_f32_async` | 10 |
 | Images (15) | `stbl_qv_*` | 11 |
 | The F11 copies (6) | `stbl_gemv_f11`, `stbl_f11_decode`, `stbl_f11_cols`, `stbl_qw_f11w_m`, `_f11w_pair`, `_f11rd_cols` | 12 |
@@ -223,9 +223,17 @@ The tests find all of the 24 faults that were put into copies of the host's code
 
 ### Step 5: the prefill (M)
 
-The engine's layer-wise prefill computes the experts with the decode kernels when CUDA's batched form is off. It needs one more kernel, which copies rows. Two things are new here. The linear attention takes up to 256 positions in one launch, so its longest threadgroup is timed against the limit of 3 ms (docs/metal.md, Phase 0 item 7). And the tests need texts of more than 2,051 positions, for only from there on does the indexer leave any out.
+**Done.** The engine's layer-wise prefill computes the experts with the decode kernels when CUDA's batched form is off, so its code runs as it is. It needed one more kernel (`kernels_nvfp4.metal`), which copies the experts' rows to their places.
 
-*Exit:* prefill, verification and decode give the same bits for the same positions, whatever the batch, and so does a state that was saved and loaded.
+*Checked* by `stbl/metal/test_qwen_model.py` on the small checkpoint, with random weights:
+
+1. Prefills of 16 to 2,180 positions, and 8 positions after each, have the bits of one position at a time. So do prefills in pieces of 50 positions instead of 256, also after 1 to 8 positions of the pass before, whose records the linear attention takes into its matrices only then. From position 2,051 on the indexer leaves positions out; there 1 to 8 positions at once have these bits too.
+2. 8 random programs of single positions, passes of up to 8 with some of them taken back, prefills and new starts, each on an engine with another cache and other settings: every logit has the same bits.
+3. A state that was saved goes on with the same bits, also in an engine with another `--ctx` and a smaller cache: one after a pass of which positions were taken back, and one at position 2,061, where the indexer's keys count.
+
+The tests find all of the 27 faults that were put into copies of the prefill and of the list of what a state holds. NemoChonk's tests pass as before.
+
+*Measured* on the M2 Max, with the GPU at its full clock for the second: the recurrence of the linear attention takes 1.8 ms for 256 positions in one launch, so no threadgroup runs for more than the 3 ms of docs/metal.md (Phase 0 item 7). The sparse attention over 2,048 keys takes 1.1 ms for one position and 2.2 ms for 8, which is what the prefill gives it at a time. That is slow for what it computes, because each of the 16 heads adds in one chain after the other, and it is one of the candidates of step 9.
 
 ### Step 6: `run`, `serve` and `doctor` (S)
 
@@ -256,6 +264,7 @@ Step 8 decides what comes first. The candidates:
 - **The reads**, most of a token's time on a Mac with 32 GiB. The engine reads the next layer's experts ahead, and during a stall it guesses them (`STBL_SPEC_PF`): both are to be measured here.
 - **The round trips**, 6 ms for a token. Step 5.1 of docs/metal.md starts NemoChonk's routers before the attention. Here that is not possible, because the router reads a mix that is made after the attention. A lookup of the cache on the GPU is the alternative.
 - **The products**, at the bar of docs/metal.md: 70% of the rate of a kernel that only reads.
+- **The sparse attention**, 1.1 ms in each of its 10 layers for a position with 2,048 keys (step 5). The blocks of 128 keys can be computed at the same time, and the 8 heads that share keys and values can read them once.
 - **The prefill's products** on the GPU's matrix functions, as in step 5.3 there.
 - **The draft rule's first prices**, which come from a DGX Spark, as in step 5.5 there.
 
@@ -313,7 +322,7 @@ stbl/models/qwen4_exp/
   kernels_hc.*, kernels_misc.*, kernels_gdn.*, kernels_qsa.*, kernels_ple.*, kernels_bf16x.*
                          there already: .metal and .mm files beside the .cu files of these names (step 3)
   kq_dense_dev.h         there already: what these kernels share
-  kernels_nvfp4.*        the kernel of step 5
+  kernels_nvfp4.*        there already: the kernel of step 5
   kernels_off.mm         there already: the forms that are off (step 1)
   kernels_vision.*       there already with one kernel; the tower's come in step 11
 stbl/models/glm5_next/kernels_misc.*

@@ -768,7 +768,7 @@ stbl/models/mistral_large5/
                          (with the kernels of kernels_ml5_pf.cu), ml5_mx, mtp, vision
 stbl/models/qwen4_exp/
   kernels_vision.*       the kernel that writes a sequence's image rows, which NemoChonk uses too
-  kernels_hc.*, kernels_misc.*, kernels_gdn.*, kernels_qsa.*, kernels_ple.*, kernels_bf16x.*, kq_dense_dev.h
+  kernels_hc.*, kernels_misc.*, kernels_gdn.*, kernels_qsa.*, kernels_ple.*, kernels_bf16x.*, kernels_nvfp4.*, kq_dense_dev.h
                          Qwen4-35B-A3B's kernels so far (docs/qwen4-metal.md), and what they share
   kernels_off.mm         what needs no kernel for this model
 stbl/Makefile            one branch for Darwin; the rules for Linux are not touched

@@ -7,6 +7,10 @@
               to it as it is to itself when its sums run backwards
   batches     1 to 8 positions at once, rollbacks and a new start, against one position at a time: the same bits
   settings    the same with other sizes of the expert cache and with other ways to read the experts
+  prefill     the layer-wise prefill, of other lengths and in other pieces, against one position at a time, also past the 2,051 positions
+              from which on the sparse attention leaves some out
+  mixed       random programs of all of these, on engines with other settings: every logit has the same bits
+  sessions    a state saved and loaded again, also by an engine with other settings: the same bits from there on
 
   python3 stbl/metal/test_qwen_model.py [NAME...]    needs numpy, torch and transformers (5.27.1 was tried)
   STBL_SMALL_QWEN=DIR                                a checkpoint of small_qwen.py that is there already
@@ -16,7 +20,7 @@ import types
 
 import small_qwen
 from harness import *
-from test_model import Engine, size
+from test_model import Engine, size, wander
 
 sys.path.insert(0, os.path.join(os.path.dirname(STBL), "ref"))
 CKPT = os.environ.get("STBL_SMALL_QWEN", "")
@@ -176,6 +180,87 @@ def test_settings():
             got.append(np.concatenate([e.step(tokens)[1]] + [e.step_n(tokens[:8])[1]]))
             e.close()
         same("two layers, whose experts all fit into the cache", got[1], got[0])
+
+
+def test_prefill():
+    tokens = text(2200, 4)
+    e = engine(500, ctx=2304)
+    after, logits = e.step(tokens)
+
+    def check(name, n):  # n positions from where the engine is, and 8 after them, which need all that the prefill left
+        at = lib.stbl_pos(e.m) + n
+        token, last = e.prefill(tokens[at - n : at])
+        same(name, np.concatenate([last[None], e.step_n(tokens[at : at + 8])[1]]), logits[at - 1 : at + 8])
+        say("  the greedy token", token == after[at - 1])
+
+    for n in 16, 23, 63, 64, 255, 256, 257, 500, 2050, 2051, 2052, 2180:  # (256 positions at a time)
+        lib.stbl_reset(e.m)
+        check(f"a prefill of {n} positions and 8 after it", n)
+    for n in range(1, 9):  # at once, past the positions that the sparse attention takes all
+        lib.stbl_reset(e.m)
+        e.prefill(tokens[:2040])
+        got = [e.step_n(tokens[i : i + n])[1] for i in range(2040, 2040 + 8 * n, n)]
+        same(f"past 2,051 positions, {n} at once", np.concatenate(got), logits[2040 : 2040 + 8 * n])
+    e.close()
+    e = engine(500, ctx=2304, STBL_PF_SUB="50")
+    for keep in 1, 5, 8:  # the linear attention takes the last positions' records into its state when it is known how many of them stay
+        lib.stbl_reset(e.m)
+        e.step_n(tokens[:8]), e.step_n(tokens[8 : 8 + keep] + [5] * (8 - keep)), lib.stbl_rollback(e.m, keep)
+        check(f"50 positions at a time: after 8 positions and {keep} of another 8, a prefill of 120", 120)
+        check("  and one of 150 after that", 150)
+        check("  and one of 20", 20)
+        check("  and one of 1,800", 1800)
+    e.close()
+
+
+def test_mixed(programs=8, seed=6):
+    g, tokens = np.random.default_rng(seed), text(700, 5)
+    e = engine(ctx=len(tokens))
+    logits = e.step(tokens)[1]
+    e.close()
+    for k in range(programs):
+        slots = int(g.integers(200, 700))
+        settings = {"STBL_PF_SUB": str(g.integers(8, 257)), "STBL_PREFILL_MAX": str(g.integers(30, 700)), "STBL_PF_AHEAD": str(g.choice([64, 512])),
+                    **{k: str(g.integers(2)) for k in ("STBL_PREFETCH", "STBL_LOOKAHEAD", "STBL_WAVE", "STBL_EMBED_RESIDENT")}}
+        e = engine(slots, ctx=len(tokens), **settings)
+        calls = wander(e, tokens, logits, int(g.integers(20, 400)), g)
+        lib.stbl_reset(e.m)
+        calls.update(wander(e, tokens, logits, len(tokens), g))
+        e.close()
+        say(f"program {k}: {slots} slots, " + ", ".join(f"{a[5:]} {b}" for a, b in settings.items()), calls["other logits"] == 0,
+            ", ".join(f"{b} {a}" for a, b in calls.items()))
+
+
+def test_sessions():
+    tokens, other = text(2170, 7), text(90, 8)
+    e, f = engine(ctx=2304), engine(200, ctx=len(tokens))  # (f: the shortest --ctx for the tokens)
+    logits = e.step(tokens[:240])[1]
+    lib.stbl_reset(e.m)
+
+    def on(x):
+        """x goes on with 8 positions at once, a prefill of 92 and 4 single positions: the logits of all but the prefill's first 91"""
+        at = lib.stbl_pos(x.m)
+        return np.concatenate([x.step_n(tokens[at : at + 8])[1], x.prefill(tokens[at + 8 : at + 100])[1][None], x.step(tokens[at + 100 : at + 104])[1]])
+
+    states = []
+    for what, run in (("21 positions, one after the other", lambda at: e.step(tokens[at : at + 21])),
+                      ("3 of 8 positions at once, the others taken back", lambda at: (e.step_n(tokens[at : at + 3] + [5] * 5), lib.stbl_rollback(e.m, 3))),
+                      ("a prefill of 176", lambda at: e.prefill(tokens[at : at + 176])),
+                      ("one up to position 2,061, past those that the sparse attention takes all", lambda at: e.prefill(tokens[at:2061]))):
+        run(lib.stbl_pos(e.m))
+        at = lib.stbl_pos(e.m)
+        states.append((what, e.save(), on(e)))
+        if at + 104 <= len(logits):
+            same("a run goes on after its state was saved", states[-1][2], logits[[*range(at, at + 8), *range(at + 99, at + 104)]])
+    for what, state, after in states:
+        for name, x in ("the same engine", e), ("one of another --ctx and with fewer slots", f):
+            lib.stbl_reset(x.m)
+            x.prefill(other), x.step_n(other[:5])
+            x.load(state)
+            say(f"the state after {what} ({state.nbytes / 2**20:.1f} MiB), loaded by {name}: saved again, the same bytes", (x.save() == state).all())
+            same("  after another sequence, the positions that follow", on(x), after)
+    e.close(), f.close()
+    say("closed models leave no buffer", lib.mtl_allocated() == 0, f"{lib.mtl_allocated():,} bytes")
 
 
 if __name__ == "__main__":
