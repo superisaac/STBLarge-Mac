@@ -32,6 +32,7 @@ from array import array
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import backends  # noqa: E402
 import test_serve as ts  # noqa: E402
 
 TIMEOUT = 30.0
@@ -948,12 +949,18 @@ def queue_and_errors(ckpt):
     lib = FakeConcLib(ts.Model())
     opened, real_open = [], lib.stbl_open
     lib.stbl_open = lambda *x: (opened.append(1), real_open(*x))[1]
-    try:
-        make_conc(q35, 2, lib=lib)
-        r = "opened"
-    except (SystemExit, Exception) as e:  # noqa: BLE001  (past the check, anything the load itself says is not this test's)
-        r = f"{type(e).__name__}: {e}"
-    say("conc.qwen4_moe_to_the_load", "has no sequence slots" not in r and bool(opened), r[:200])
+    here, said = backends.SYSTEM, {}
+    for backends.SYSTEM in "Linux", "Darwin":  # (on a Mac refused before it: the Metal engine has none for this type yet)
+        opened.clear()
+        try:
+            make_conc(q35, 2, lib=lib)
+            r = "opened"
+        except (SystemExit, Exception) as e:  # noqa: BLE001  (past the check, anything the load itself says is not this test's)
+            r = f"{type(e).__name__}: {e}"
+        said[backends.SYSTEM] = r[:200], bool(opened)
+    backends.SYSTEM = here
+    say("conc.qwen4_moe_to_the_load", "no sequence slots" not in said["Linux"][0] and said["Linux"][1], said["Linux"])
+    say("conc.qwen4_moe_on_a_mac", "the Metal engine has no sequence slots for qwen4_moe yet" in said["Darwin"][0] and not said["Darwin"][1], said["Darwin"])
     glm = tempfile.mkdtemp(prefix="stbl-test-conc-glm-")  # GLM-5.3-Flash's type: past the check, to the load
     json.dump({"model_type": "glm5_next"}, open(os.path.join(glm, "config.json"), "w"))
     lib = FakeConcLib(ts.Model())

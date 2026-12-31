@@ -1,6 +1,6 @@
 """A small checkpoint for the tests of Qwen4-35B-A3B (docs/qwen4-metal.md, step 2): its layers in their official shapes, with random
 weights, but five of them, few tokens and a small n-gram table, and the draft head's layer. It has the files of the BF16 release that the
-engine and the reference (ref/run_ref_qwen4_moe.py) read: config.json, the shards and their index.
+engine and the reference (ref/run_ref_qwen4_moe.py) read: config.json, the shards and their index, and a tokenizer of the release's form.
 
     python3 stbl/metal/small_qwen.py DIR       files of 10.4 GB that take 2.4 GB of the drive; needs numpy and a drive with APFS
 
@@ -28,6 +28,12 @@ H = HC * D
 EXPERTS, INTER = 256, 512
 PARTS, HEADS = 128, 16  # the n-gram table's parts, and the rows of a position
 TEXT = "model.language_model."
+# the release's added tokens from the id vocab - 276 on, by their ids
+SPECIAL = ("<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|object_ref_start|>", "<|object_ref_end|>", "<|box_start|>", "<|box_end|>", "<|quad_start|>",
+           "<|quad_end|>", "<|vision_start|>", "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>", "<tool_call>", "</tool_call>",
+           "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<tool_response>", "</tool_response>",
+           "<think>", "</think>")
+WORDS = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 
 
 def config(pattern, vocab, base):
@@ -57,6 +63,36 @@ def config(pattern, vocab, base):
             "use_cache": True, "vocab_size": vocab},
         "tie_word_embeddings": False, "transformers_version": "5.26.0.dev0", "video_token_id": end + 13, "vision_end_token_id": end + 10,
         "vision_start_token_id": end + 9}
+
+
+def tokenizer(vocab):
+    """The files of the release's tokenizer that the engine reads, for these tokens: the 256 bytes, pairs of them up to the special tokens, and
+    these. As in the release the ids behind them have no text."""
+    end = vocab - 276
+    shown = [*range(33, 127), *range(161, 173), *range(174, 256)]  # (the bytes that stand for themselves; the others are the characters from 256 on)
+    letters = sorted(map(chr, shown), key=lambda c: not "a" <= c <= "z") + [chr(256 + i) for i in range(256 - len(shown))]
+    pairs = [(a, b) for a in letters for b in letters][: end - 256]
+    level = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}
+    split = {"type": "Split", "pattern": {"Regex": WORDS}, "behavior": "Isolated", "invert": False}
+    plain = {"single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": True}
+    return {
+        "tokenizer-compat/tokenizer.json": {
+            "version": "1.0", "truncation": None, "padding": None, "added_tokens": [{"id": end + i, "content": t, **plain} for i, t in enumerate(SPECIAL)],
+            "normalizer": None, "pre_tokenizer": {"type": "Sequence", "pretokenizers": [split, level]}, "post_processor": None, "decoder": level,
+            "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": "", "end_of_word_suffix": "", "fuse_unk": False,
+                      "byte_fallback": False, "ignore_merges": False, "vocab": {t: i for i, t in enumerate(letters + [a + b for a, b in pairs])},
+                      "merges": [f"{a} {b}" for a, b in pairs]}},
+        "tokenizer_config.json": {"eos_token": "<|im_end|>", "pad_token": "<|endoftext|>", "tokenizer_class": "Qwen4Tokenizer"},
+        "generation_config.json": {"bos_token_id": end, "do_sample": True, "eos_token_id": [end + 2, end], "pad_token_id": end, "temperature": 1.0,
+                                   "top_k": 20, "top_p": 0.95}}
+
+
+def write(d, files):
+    for name, content in files.items():
+        path = os.path.join(d, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(content, f)
 
 
 def primes(n, count):
@@ -213,9 +249,7 @@ def make(d, pattern="LNLSL", vocab=12288, seed=1):
     residual("mtp.hyper_connection_mixer.", False)
     end()
     assert files == count
-    for name, text in ("model.safetensors.index.json", {"metadata": {}, "weight_map": where}), ("config.json", config(pattern, vocab, base)):
-        with open(os.path.join(d, name), "w", encoding="utf-8") as f:
-            json.dump(text, f)
+    write(d, {"model.safetensors.index.json": {"metadata": {}, "weight_map": where}, "config.json": config(pattern, vocab, base), **tokenizer(vocab)})
 
 
 def cut(d, to, layers):
@@ -228,9 +262,7 @@ def cut(d, to, layers):
     os.makedirs(to, exist_ok=True)
     for file in set(where.values()):
         os.symlink(os.path.join(os.path.realpath(d), file), os.path.join(to, file))
-    for name, text in ("model.safetensors.index.json", {"metadata": {}, "weight_map": where}), ("config.json", c):
-        with open(os.path.join(to, name), "w", encoding="utf-8") as f:
-            json.dump(text, f)
+    write(to, {"model.safetensors.index.json": {"metadata": {}, "weight_map": where}, "config.json": c, **tokenizer(c["text_config"]["vocab_size"])})
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ from contextlib import contextmanager, nullcontext
 
 import numpy as np
 
+import backends
 import model_registry
 from run import VerifyCost
 
@@ -582,6 +583,9 @@ def conc_engine(srv):
             if mt is not None and mt not in SLOTS_MODELS:
                 raise SystemExit(f"stblarge serve: --parallel {a.parallel}: {mt} has no sequence slots (only Qwen3.8-Flash-Next, "
                                  "Qwen4-35B-A3B, GLM-5.3-Flash and Hy4-flash have them); --parallel 1 serves one request at a time on any model")
+            if here := backends.lacks(mt, "parallel"):
+                raise SystemExit(f"stblarge serve: --parallel {a.parallel}: the {here} engine has no sequence slots for {mt} yet; "
+                                 "--parallel 1 serves one request at a time")
             super().__init__(a)
             raw, n = self._raw, a.parallel
             V, I = ctypes.c_void_p, ctypes.c_int

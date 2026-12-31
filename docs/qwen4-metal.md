@@ -1,7 +1,7 @@
 <!-- docs/qwen4-metal.zh-CN.md is this page in 简体中文: change them together. -->
 # Qwen4-35B-A3B on Metal: the plan
 
-This is the plan to run Qwen4-35B-A3B (`qwen4_moe`) on Apple-silicon Macs: step 6.1 of [docs/metal.md](metal.md) for one model. What that file says about the port (the CUDA runtime on Metal, the reader, the memory, the rules of CONTRIBUTING, how a kernel is checked) holds here too and is not repeated. **Only steps 1 to 5 are built so far.** Today the engine on a Mac runs NemoChonk alone (that file calls it M1), and `run` and `serve` refuse this model with an error.
+This is the plan to run Qwen4-35B-A3B (`qwen4_moe`) on Apple-silicon Macs: step 6.1 of [docs/metal.md](metal.md) for one model. What that file says about the port (the CUDA runtime on Metal, the reader, the memory, the rules of CONTRIBUTING, how a kernel is checked) holds here too and is not repeated. **Steps 1 to 6 are built so far:** `stblarge run` and `stblarge serve` answer text on a Mac with a small checkpoint, which has this model's layers and random weights. Its released weights have not run on a Mac yet (step 8). NemoChonk, the first model there, is M1 in that file.
 
 **The plan starts from the BF16 release, not from the FP8 one.** [Section 2](#2-which-release-bf16-first-then-fp8) says why, and why FP8 comes soon after.
 
@@ -18,7 +18,7 @@ Each number says where it comes from. "The measured Mac" is an Apple M2 Max with
 | 3e | Kernels: the router, the experts in BF16, the output head | M | — | Done |
 | 4 | Text, one position after the other, against the reference | M | 2, 3a to 3e | Done |
 | 5 | The prefill; the same bits from prefill, verification and decode | M | 4 | Done |
-| 6 | `run`, `serve`, `doctor` | S | 5 | Not started |
+| 6 | `run`, `serve`, `doctor` | S | 5 | Done |
 | 7 | The FP8 release | M | 6 | Not started |
 | 8 | The first run with released weights | S | 6, for FP8 also 7; a decision on the download | Not started |
 | 9 | Speed | L | 5; what comes first, 8 | Not started |
@@ -37,7 +37,7 @@ S, M and L compare the steps with each other. They are not dates. The numbers ar
 Not in this plan:
 
 - Qwen3.8-Flash-Next (`qwen4_exp`), which runs the same recipe at other sizes. Its 4-bit releases need kernels of their own.
-- `serve --parallel` above 1, the cluster mode and `STBL_PF_FAST`.
+- `serve --parallel` above 1, which is refused on a Mac (step 6), the cluster mode and `STBL_PF_FAST`.
 - The older copies `f12` and `f12res`. For this model `model.json` lists the `f11` ones.
 
 ## 2. Which release: BF16 first, then FP8
@@ -181,7 +181,7 @@ flowchart LR
 
 **Done.** What was built:
 
-1. `stbl/core/registry.cu` registers `qwen4_moe` on macOS. The metal row of `stbl/backends.py` lists it only in step 6, so `run` and `serve` go on refusing it, while the tests open the library directly.
+1. `stbl/core/registry.cu` registers `qwen4_moe` on macOS. The metal row of `stbl/backends.py` lists it since step 6. Until then `run` and `serve` refused it, and the tests opened the library directly.
 2. The switches have the values of section 6, set in `__APPLE__` blocks of the recipe's own files. They hold while this model loads, and for no other model. A value that the user has set is kept.
 3. 16 of the 17 entry points without a kernel answer: in `kernels_misc.mm`, `kernels_gdn.mm` and `kernels_off.mm` of the recipe, and in `router_softmax.mm` and `head_bf16.mm` of `stbl/metal/ops`. The 17th, `stbl_rope_table_il`, is not called, because the table is made on the CPU. A form that Metal does not have is off, and asking for it is an error. The load takes the sizes of this model and no others.
 4. Three shared launchers ask first whether the model wants its own arithmetic: `router_sigmoid.mm` for the softmax, `gemv_n.mm` and `head_screen.mm` for logits in BF16. The product of the whole output head is rounded to BF16 since this step. The softmax and the head's screen came with step 3e and threw an error until then, so nothing else was computed in their place.
@@ -237,12 +237,14 @@ The tests find all of the 27 faults that were put into copies of the prefill and
 
 ### Step 6: `run`, `serve` and `doctor` (S)
 
-1. The metal row of `stbl/backends.py` lists `qwen4_moe`.
-2. `run` and `serve` do not make the F11 copies on a Mac.
-3. A release in a format that the engine does not read is refused before its download. Today it is not: the FP8 release has the same `model_type`, and `model_registry.entry` takes its config.json for this model. From reading the code, `run` would then download 60 GB, and the load would fail.
-4. The small checkpoint gets a tokenizer in the release's form, so that the tests can start `run` and `serve`.
+**Done.** What was built:
 
-*Exit:* both answer with the tokens that the engine's logits give, greedy and sampled, in several conversations by turns and after a restart.
+1. The metal row of `stbl/backends.py` lists `qwen4_moe`, and with it what the Metal engine does not have for this model yet: the draft head, images, the copies and sequence slots. The programs ask for that before they start something (`backends.lacks`).
+2. So `run` and `serve` start without the draft head where `STBL_DSPARK` is not set, and the README's speed check (`scripts/bench_suite.py`) decodes one token a pass, as with `SUITE_NOSPEC=1`. The programs make no F11 copies, and `doctor` misses none. A request with an image is a 400, and `serve --parallel` above 1 is an error, each with the reason.
+3. A release in a format that the engine does not read is refused by its config.json, before its weights are downloaded, on Linux too. The FP8 release has the same `model_type`, and so it was taken for this one: from reading the code, `run` would have downloaded 60 GB, and the load would have failed. Now the BF16 release is a variant in `model.json`, and `model_registry.entry` chooses among variants by the `quant_method`.
+4. The small checkpoint has a tokenizer in the release's form.
+
+*Checked:* `stbl/metal/test_qwen_model.py` starts the programs with the small checkpoint and a cache of 2 GiB, which holds 341 of its 1,280 experts. `run` and `serve` answer with the tokens that the engine's logits give, one position after the other: greedy and sampled, whole and streamed, in three conversations by turns and after a restart. So do the two turns of a sample of the speed check. The CPU tests check what each program asks and says, as on Linux and as on a Mac. The tests find all of the 15 faults that were put into copies of the code on purpose. NemoChonk's tests pass as before.
 
 ### Step 7: the FP8 release (M)
 

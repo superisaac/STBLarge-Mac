@@ -44,7 +44,7 @@ STBL_IMAGE_BACKEND=pil stblarge serve "$M"
 
 ## Qwen3.8-Flash-Next 与 Qwen4-35B-A3B
 
-这几个检查点收图：`Qwen/Qwen3.8-Flash-Next`、`local-inference-lab/Qwen3.8-Flash-Next-NVFP4`、`huginnfork/Qwen3.8-Flash-Next-NVFP4-Abliterated`、`Qwen/Qwen4-35B-A3B`。
+这几个检查点收图：`Qwen/Qwen3.8-Flash-Next`、`local-inference-lab/Qwen3.8-Flash-Next-NVFP4`、`huginnfork/Qwen3.8-Flash-Next-NVFP4-Abliterated`、`Qwen/Qwen4-35B-A3B`。在 Mac 上，引擎目前只收 `Qwen/Qwen4-35B-A3B` 的文本（[qwen4-metal.zh-CN.md](qwen4-metal.zh-CN.md)，步骤 11），还不能跑 Qwen3.8-Flash-Next。
 
 它们的图片库是依赖组 `qwen-images`（Pillow）。
 

@@ -11,14 +11,20 @@
               from which on the sparse attention leaves some out
   mixed       random programs of all of these, on engines with other settings: every logit has the same bits
   sessions    a state saved and loaded again, also by an engine with other settings: the same bits from there on
+  run         `stblarge run` prints the answer that the engine's logits give, one position after the other
+  serve       `stblarge serve`: so do its answers, greedy and sampled, in several conversations by turns, and after a restart
+  suite       so do the samples of scripts/bench_suite.py, the README's speed check
+  refused     what the programs say of what a Mac does not have for this model yet, and of a release that the engine does not read
 
   python3 stbl/metal/test_qwen_model.py [NAME...]    needs numpy, torch and transformers (5.27.1 was tried)
   STBL_SMALL_QWEN=DIR                                a checkpoint of small_qwen.py that is there already
 """
+import json
 import tempfile
 import types
 
 import small_qwen
+import test_model as shared
 from harness import *
 from test_model import Engine, size, wander
 
@@ -263,6 +269,57 @@ def test_sessions():
     say("closed models leave no buffer", lib.mtl_allocated() == 0, f"{lib.mtl_allocated():,} bytes")
 
 
+# ---- the programs, with the tests that NemoChonk's have, and without the draft head, which Metal does not have for this model yet
+CACHE = {"STBL_CACHE_MAX_GIB": "2"}  # 341 of the 1,280 experts, so that they come from the drive, too
+WAYS = (("without the draft head", CACHE),)
+
+
+def test_run():
+    shared.test_run(lambda: engine(ctx=1024), WAYS, range(END))
+
+
+def test_serve():
+    shared.test_serve(lambda: engine(ctx=1024), WAYS)
+
+
+def test_suite():
+    shared.test_suite(lambda: engine(ctx=1024), **CACHE)
+
+
+def test_refused():
+    with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
+
+        def told(*args):
+            """The exit status of `stblarge` with these arguments, and what it wrote"""
+            log = os.path.join(d, "log")
+            open(log, "w").close()
+            p = shared.program(d, *args)
+            out = p.communicate()[0].decode()
+            with open(log, encoding="utf-8") as f:
+                return p.returncode, out + f.read()
+
+        _, text = told("doctor", CKPT)
+        for row, want in ("engine", "Picked: Metal"), ("model", "qwen4_moe at "), ("copies", "qwen4_moe reads its checkpoint as is"):
+            line = next((x for x in text.splitlines() if re.match(rf"\w+ +{row}  ", x)), "")
+            say(f"`stblarge doctor`: {row}", line.startswith("ok ") and want in line, line)
+        status, text = told("convert", CKPT)
+        say("`stblarge convert` makes no copies", status == 0 and "needs no copies" in text and not glob.glob(CKPT.rstrip("/") + ".*"), text.strip())
+        status, text = told("serve", CKPT, "--port", "0", "--parallel", "2")
+        say("`stblarge serve --parallel 2`", status == 1 and "the Metal engine has no sequence slots for qwen4_moe yet" in text, text.strip()[-200:])
+        other = os.path.join(d, "Qwen4-35B-A3B-FP8")
+        small_qwen.cut(CKPT, other, 2)
+        with open(os.path.join(other, "config.json"), encoding="utf-8") as f:
+            c = json.load(f)
+        small_qwen.write(other, {"config.json": {**c, "quantization_config": {"quant_method": "fp8"}}})
+        status, text = told("run", other, "-p", "a")
+        say("`stblarge run` with a release in another format", status == 1 and "no variant for" in text and "'fp8'" in text and "stbl:" not in text,
+            text.strip()[-300:])
+        with shared.server(d, **CACHE) as (ask, _):
+            status, r = ask("/v1/chat/completions", max_tokens=4, messages=[{"role": "user", "content": [
+                {"type": "text", "text": "a"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}])
+            say("an image", status == 400 and "the Metal engine takes this model's text only" in json.dumps(r), r)
+
+
 if __name__ == "__main__":
     for k in [k for k in os.environ if k.startswith("STBL_")]:
         del os.environ[k]
@@ -271,4 +328,5 @@ if __name__ == "__main__":
         if not CKPT:
             CKPT = d
             small_qwen.make(d)
+        shared.CKPT = CKPT
         tests(globals())

@@ -257,7 +257,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
     ctx = -(-(sum(map(len, turns)) + len(turns) * (cap + 2) + 64) // 256) * 256
     if os.environ.get("SUITE_CTX"):  # cluster support: a fixed context (a served setup's), at least what the sample needs
         ctx = max(ctx, int(os.environ["SUITE_CTX"]))
-    nospec = os.environ.get("SUITE_NOSPEC", "") not in ("", "0")  # SUITE_NOSPEC=1：不用草稿头，每轮只解一个 token（消融）
+    # SUITE_NOSPEC=1：不用草稿头，每轮只解一个 token（消融）；本机引擎还没有这个模型的草稿头时也是这样
+    nospec = os.environ.get("SUITE_NOSPEC", "") not in ("", "0") or bool(backends.lacks(model_registry.model_type(CKPT), "drafts"))
     if nospec:  # 不载入草稿头；输出头筛选照常（默认它跟着草稿头开）
         os.environ["STBL_DSPARK"] = "0"
         os.environ.setdefault("STBL_HEAD_SCREEN", "1")

@@ -32,6 +32,7 @@ sys.path.insert(0, HERE)
 os.environ["HOME"] = tempfile.mkdtemp(prefix="stbl-qb-home-")
 for k in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "XDG_CACHE_HOME"):
     os.environ.pop(k, None)
+import backends  # noqa: E402
 import model_registry as R  # noqa: E402
 import cli  # noqa: E402
 
@@ -106,7 +107,7 @@ def variants_part(root):
     cli.free_gb = lambda path: 1e9  # the sizes here are the real models': the free space is not what is tested
     others = [t for t in R.MODELS if "variants" not in R.MODELS[t]]
     # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-    check("five model.json without variants", sorted(others) == ["glm5_next", "hy_v4_flash", "inkling2", "mistral_large5", "qwen4_moe"], str(sorted(R.MODELS)))
+    check("four model.json without variants", sorted(others) == ["glm5_next", "hy_v4_flash", "inkling2", "mistral_large5"], str(sorted(R.MODELS)))
     for t in others:
         v = R.MODELS[t]
         d = ckpt_dir(root, t, {"model_type": t, "architectures": [v["architecture"]], "quantization_config": {"quant_method": "fp8"}})
@@ -117,6 +118,22 @@ def variants_part(root):
         check(f"{t}: resolve's download size as before", f"({old_size(v['repo'])} the first time" in err, err.strip()[:120])
         steps = v.get("convert") or []
         check(f"{t}: warn_copies' steps", (R.entry(R.model_type(d), d).get("convert") or []) == steps)
+    # Qwen4-35B-A3B: its checkpoint is a variant, so that a release in another format is refused by its config.json, before its weights are fetched
+    q = R.MODELS["qwen4_moe"]["variants"][0]
+    other = ckpt_dir(root, "hf-config-fp8", {"model_type": "qwen4_moe", "quantization_config": {"quant_method": "fp8"}})
+    ours, hub.hf_hub_download = hub.hf_hub_download, lambda model, name, revision=None: os.path.join(other, name)
+    r, _, _ = quiet(cli.resolve, "Qwen/Qwen4-35B-A3B-FP8")
+    hub.hf_hub_download = ours
+    check("qwen4_moe: its FP8 release is refused, nothing fetched", r[0] == "exit" and "no variant for" in str(r[1]) and "'fp8'" in r[1]
+          and "Qwen/Qwen4-35B-A3B-FP8" not in fetched, str(r)[:200])
+    d, here = ckpt_dir(root, "qwen4_moe", {"model_type": "qwen4_moe"}), backends.SYSTEM
+    for backends.SYSTEM in "Linux", "Darwin":  # what the Metal engine does not have yet: the copies and the images
+        mac = backends.SYSTEM == "Darwin"
+        got = R.entry("qwen4_moe", d), R.by_repo(q["repo"])[1]
+        check(f"qwen4_moe on {'macOS' if mac else 'Linux'}: {'without' if mac else 'with'} its copies", all(x["repo"] == q["repo"] and
+              x.get("convert") == (None if mac else q["convert"]) for x in got), str(got)[:200])
+        check(f"  {'not ' if mac else ''}among the models that take images", (q["repo"] in R.image_models()) != mac, str(R.image_models()))
+    backends.SYSTEM = here
     for m in ("nobody/none", None):
         check(f"by_repo({m!r}) none, as before", R.by_repo(m) == (None, None) and old_convert_type(m) is None)
     _, _, err = quiet(cli.resolve, "nobody/none")

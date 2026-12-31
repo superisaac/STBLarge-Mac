@@ -837,28 +837,35 @@ def answer(e, ids, n, end, sampler=None, show=lambda: None):
         logits = e.step(out[-1:])[1][0]
 
 
+WAYS = ("with the draft head", {}), ("without it", {"STBL_DSPARK": "0"})
+
+
 def prompts(seed):
     g = np.random.default_rng(seed)
     while True:
         yield " ".join("".join(chr(97 + int(c)) for c in g.integers(0, 26, g.integers(1, 9))) for _ in range(g.integers(3, 15)))
 
 
-def test_run():
+def test_run(engine=lambda: Engine(1024, 96), ways=WAYS, shown=range(38, 12288)):
+    """engine: opens one whose logits the answers have to follow; ways: the settings of the program; shown: the tokens that are text. (The
+    tests of another model give their own.)"""
     tok, chat = frontend()
-    e = Engine(1024, 96)
+    e = engine()
     with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
         tried = 0
-        for text in prompts(9):
+        for text in itertools.islice(prompts(9), 100):
             ids = chat.encode_ids([{"role": "user", "content": text}])
             want = answer(e, ids, 24, tok.eos_ids)
-            if min(want) < 38:
+            if not set(want) <= set(shown):
                 continue  # (a special token, which `run` does not show as text)
-            how, settings = (("with the draft head", {}), ("without it", {"STBL_DSPARK": "0"}))[tried]
+            how, settings = ways[tried]
             p = program(d, "run", CKPT, "-p", text, "-n", "24", "--ctx", "1024", "--state-dir", d, **settings)
             out = p.communicate()[0].decode()
             say(f"run {how}: the answer to a prompt of {len(ids)} tokens", p.returncode == 0 and out == tok.decode(want) + "\n", f"{out!r}, exit status {p.returncode}")
-            if (tried := tried + 1) == 2:
+            if (tried := tried + 1) == len(ways):
                 break
+        else:
+            say("of 100 answers there is one of text alone for each way", False)
     e.close()
 
 
@@ -898,12 +905,12 @@ def server(d, **settings):
         p.kill(), p.wait(), p.stdout.close()
 
 
-def test_serve():
+def test_serve(engine=lambda: Engine(1024, 96), ways=WAYS):
     tok, chat = frontend()
     import serve
 
-    e, g, text = Engine(1024, 96), np.random.default_rng(10), prompts(11)
-    for how, settings in ("with the draft head", {}), ("without it", {"STBL_DSPARK": "0"}):
+    e, g, text = engine(), np.random.default_rng(10), prompts(11)
+    for how, settings in ways:
         system = {"role": "system", "content": " ".join(next(text) for _ in range(3))}
         with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
             with server(d, **settings) as (ask, stop):
@@ -931,7 +938,8 @@ def test_serve():
                 status = stop()
                 say("  it ends when it is told to", status == 0, f"exit status {status}")
                 with open(os.path.join(d, "log")) as log:
-                    say(f"  the draft head was {'not ' if settings else ''}there", ("MTP draft head" in log.read()) != bool(settings))
+                    there = how == "with the draft head"  # (either model says so when it loads one)
+                    say(f"  the draft head was {'' if there else 'not '}there", bool(re.search("MTP draft head|STBL_MTP_DRAFTS", log.read())) == there)
             with server(d, **settings) as (ask, stop):
                 messages = [system, {"role": "user", "content": next(text)}]
                 ids = chat.encode_ids(messages)
@@ -1024,9 +1032,9 @@ def test_pictures():
     say("a closed tower and model leave no buffer", lib.mtl_allocated() == 0)
 
 
-def test_suite():
+def test_suite(engine=lambda: Engine(1024, 96), **settings):
     tok, _ = frontend()
-    e, g, context, turns, want = Engine(1024, 96), np.random.default_rng(12), [], [], []
+    e, g, context, turns, want = engine(), np.random.default_rng(12), [], [], []
     for n in 100, 30:  # two turns: the second one's tokens follow the first answer and its end
         turns.append(g.integers(38, 1000, n).tolist())
         context += turns[-1]
@@ -1041,7 +1049,7 @@ def test_suite():
         def suite(*args):  # (machine_state counts the runs since the Mac started, in /tmp: these are none)
             code = "import bench_suite; bench_suite.machine_state = dict; bench_suite.main()"
             return subprocess.run([sys.executable, "-c", code, *args, "--bench", d, "--model", CKPT], cwd=os.path.join(os.path.dirname(STBL), "scripts"),
-                                  env={**os.environ, "HOME": d}, capture_output=True, text=True)
+                                  env={**os.environ, "HOME": d, **settings}, capture_output=True, text=True)
 
         p = suite("run", os.path.join(d, "out"), "chat")
         say("a sample of two turns runs", p.returncode == 0, p.stdout.strip().split("\n")[-1] if p.returncode == 0 else p.stderr[-500:])

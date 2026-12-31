@@ -13,6 +13,7 @@ import inspect
 import json
 import os
 
+import backends
 # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 import ckpt_native  # Mistral native checkpoints (params.json, no config.json)
 
@@ -80,10 +81,10 @@ def entry(t, ckpt=None, repo=None):
     "download", "convert", ...) gives the variant that fits over the rest of its keys: by repo (a Hugging Face repo id) when
     given, else by the checkpoint's quantization_config.quant_method (a variant's "quant_method"; none: no quantization_config).
     Of several variants with that quant_method, the one whose "dir" or "revision" is the checkpoint directory's name (its own
-    directory, or its snapshot in the Hugging Face cache), else the first."""
+    directory, or its snapshot in the Hugging Face cache), else the first. Without its "convert" where the engine reads no copies."""
     v = MODELS[t]
     if "variants" not in v:
-        return v
+        return _read_here(t, v)
     if repo is not None:
         hit = [x for x in v["variants"] if x.get("repo") == repo]
         what = f"repo {repo!r}"
@@ -96,7 +97,11 @@ def entry(t, ckpt=None, repo=None):
     if not hit:
         have = ", ".join(f"{x.get('repo')} (quant_method {x.get('quant_method')!r})" for x in v["variants"])
         raise SystemExit(f"{t}: no variant for {what}; its model.json has {have}")
-    return {**{k: x for k, x in v.items() if k != "variants"}, **hit[0]}
+    return _read_here(t, {**{k: x for k, x in v.items() if k != "variants"}, **hit[0]})
+
+
+def _read_here(t, v):
+    return {k: x for k, x in v.items() if k != "convert"} if backends.lacks(t, "copies") else v
 
 
 def by_repo(repo):
@@ -127,14 +132,18 @@ def vision_module(ckpt):
 
 
 def images_refused(ckpt):
-    """None when the engine takes images on ckpt; else why not: a model without vision_serve.py, a checkpoint without its
-    vision part (vision_serve.missing), or one whose model.json (variant) does not set "images_checked" (the mark that the image
-    path was checked against the official implementation on that checkpoint)."""
+    """None when the engine takes images on ckpt; else why not: a model without vision_serve.py, or whose images this system's
+    engine does not have yet (backends.lacks), a checkpoint without its vision part (vision_serve.missing), or one whose model.json
+    (variant) does not set "images_checked" (the mark that the image path was checked against the official implementation on that
+    checkpoint)."""
     mod = vision_module(ckpt)
     if mod is None:
         if os.path.exists(os.path.join(HERE, "models", model_type(ckpt), "vision_pre.py")):  # images in run.py alone (DeepSeek-V4.1)
             return "this model takes images only in stbl/run.py --image; serve, run and chat take its text only"
         return "this model takes text only"
+    here = backends.lacks(model_type(ckpt), "images")
+    if here:
+        return f"the {here} engine takes this model's text only"
     why = mod.missing(ckpt)
     if why:
         return f"this checkpoint has no vision part ({why} missing): it takes text only"
@@ -149,7 +158,8 @@ def images_refused(ckpt):
 
 def image_models():
     """The Hugging Face repos whose model.json (or variant) sets images_checked."""
-    return [x["repo"] for v in MODELS.values() for x in v.get("variants", [v]) if x.get("images_checked") is True and x.get("repo")]
+    return [x["repo"] for t, v in MODELS.items() if not backends.lacks(t, "images") for x in v.get("variants", [v])
+            if x.get("images_checked") is True and x.get("repo")]
 
 
 class Format:

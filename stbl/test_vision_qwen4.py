@@ -28,7 +28,10 @@ sys.path.insert(0, HERE)
 import test_serve as TS  # noqa: E402
 import test_vision_serve as TV  # noqa: E402
 import serve  # noqa: E402
+import backends  # noqa: E402
 import model_registry  # noqa: E402
+
+backends.SYSTEM = "Linux"  # (on a Mac the engine takes this model's text only: backends.lacks)
 
 say, caught, run = TV.say, TV.caught, TV.run
 

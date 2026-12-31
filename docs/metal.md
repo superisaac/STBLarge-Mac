@@ -1,7 +1,7 @@
 <!-- docs/metal.zh-CN.md is this page in 简体中文: change them together. -->
 # Metal on macOS: the plan
 
-STBLarge runs on Linux with an NVIDIA GPU. This is the plan to run it on Apple-silicon Macs through Metal. **None of the README's models has run on a Mac yet.** What there is: the engine's library builds and loads on macOS, `stblarge doctor` checks a Mac, and `stblarge run` and `stblarge serve` answer text there with a small checkpoint, which has the layers of the first model and random weights.
+STBLarge runs on Linux with an NVIDIA GPU. This is the plan to run it on Apple-silicon Macs through Metal. **None of the README's models has run on a Mac yet.** What there is: the engine's library builds and loads on macOS, `stblarge doctor` checks a Mac, and `stblarge run` and `stblarge serve` answer text there with small checkpoints, which have the layers of NemoChonk-Nano-95B-A7B or of Qwen4-35B-A3B and random weights.
 
 [Section 3](#3-what-was-measured) was measured, on one Mac, and each row says how. In [section 6](#6-the-phases), an item that is done says what was built and how it was checked. Everything else is a plan, a proposal or an open question, and says which. When a phase is done, its section is rewritten as what was checked, and this file turns into the documentation of the macOS port. The README lists "AMD and macOS ports, by the community" as in progress; this is the proposal for the macOS half.
 
@@ -13,7 +13,7 @@ STBLarge runs on Linux with an NVIDIA GPU. This is the plan to run it on Apple-s
 | 3 | NemoChonk decode and prefill, correct | L | Steps 3.1a to 3.1g, 3.3, 3.4, E3a and the CPU's side of 3.2 are done; the other steps are open |
 | 4 | `run` and `serve` on a Mac | M | Steps 4.1 to 4.3 are done; step 4.4 is open |
 | 5 | Speed | L | Steps 5.1 to 5.4 are done, and of 5.5 all but the speed check |
-| 6 | More models | L each | Not started |
+| 6 | More models | L each | Qwen4-35B-A3B has begun: it answers text with a small checkpoint ([its plan](qwen4-metal.md)) |
 
 S, M and L compare the phases with each other. They are not dates. The steps of each phase, and which of them wait for which, are in [Steps and their dependencies](#steps-and-their-dependencies), at the end of section 6.
 
@@ -439,7 +439,7 @@ The tests that are programs (`metal/test_*.cpp`) are built and run by `python3 s
 
 ### Phase 6: more models and formats (L each)
 
-One model per pull request, as CONTRIBUTING asks, in the order of their size and of the kernels already written. The derived copies come last.
+One model per pull request, as CONTRIBUTING asks, in the order of their size and of the kernels already written. The derived copies come last. The first one is Qwen4-35B-A3B, and [docs/qwen4-metal.md](qwen4-metal.md) is its plan, with what is built and checked.
 
 ### Steps and their dependencies
 

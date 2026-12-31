@@ -338,6 +338,7 @@ check(f"this machine ({_sysname}): " + ("runs (Linux or macOS)" if _known else "
       c in (0, 1, 2) if _known else c == 2, text)
 
 # ---- a model's files
+doctor.backends.SYSTEM = "Linux"  # (what an engine lacks for a model goes by it: backends.lacks)
 ds = checkpoint("DeepSeek-V4.1-Flash-1214", "deepseek_v41", ["encoding/encoding.py"])
 h = Fake("dsok")
 calib(h, "spark-test", drive=f"{os.major(os.stat(ds).st_dev)}:{os.minor(os.stat(ds).st_dev)} SOME DRIVE")
@@ -388,6 +389,14 @@ c, r, _ = rows(Fake("q35off"), q)
 del os.environ["STBL_F11"]
 check("a copy switched off (STBL_F11=0): warn, which switch and to leave it out", c == 1 and r["copies"]["status"] == "warn"
       and "STBL_F11=0 is set here, which turns off the f11 copy" in r["copies"]["now"] and "leave out STBL_F11" in r["copies"]["fix"], r["copies"])
+doctor.backends.SYSTEM = "Darwin"
+h = Fake("q35mac", sys=("Darwin", "25.6.0", "arm64"), built=False)
+for f in "libstbl-metal.dylib", "libstbl.metallib":
+    open(os.path.join(h.where, f), "wb").close()
+c, r, _ = rows(h, q)
+doctor.backends.SYSTEM = "Linux"
+check("the same checkpoint on a Mac: ok, for the Metal engine has no copies of this model yet", c == 0 and r["model"]["status"] == "ok"
+      and (r["copies"]["status"], r["copies"]["now"]) == ("ok", "qwen4_moe reads its checkpoint as is"), (c, r["copies"]))
 import fcntl  # noqa: E402
 held = os.open(q, os.O_RDONLY)
 fcntl.flock(held, fcntl.LOCK_EX)  # (as another stblarge making them)

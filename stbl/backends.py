@@ -9,6 +9,8 @@ BACKENDS is the table, one row a backend, in the order they are tried (CUDA, HIP
   build   the command that builds it ({stbl}: the library's directory)
   device  what it runs on, as the messages name it
   models  the model_types it runs (stbl/models/<model_type>/), or None for every one
+  lacks   optional, {model_type: what it does not have yet for a model that it runs}: "drafts" (the draft head), "images",
+          "copies" (model.json's "convert") or "parallel" (serve --parallel above 1)
   probe   () -> (found, detail): whether such a device is here, without starting a GPU runtime in this process (a separate
           program such as nvidia-smi, or the driver's files), within seconds; detail names the device, else why none was found
   doctor  (doctor.Doctor) -> None: stblarge doctor's GPU line and the checks this kind of machine needs
@@ -109,8 +111,14 @@ BACKENDS = [
     # replaces _metal_doctor with the full macOS checks.
     {"name": "metal", "label": "Metal", "system": "Darwin", "lib": "libstbl-metal.dylib",
      "build": "make -C {stbl} libstbl-metal.dylib", "device": "Apple GPU",
-     "models": ["mistral_large5"], "probe": metal, "doctor": _metal_doctor},
+     "models": ["mistral_large5", "qwen4_moe"], "probe": metal, "doctor": _metal_doctor,
+     "lacks": {"qwen4_moe": ("drafts", "images", "copies", "parallel")}},  # docs/qwen4-metal.md, step 6
 ]
+
+
+def lacks(t, what):
+    """The label of this system's backend that runs model_type t without `what` (its row's "lacks"), or None"""
+    return next((b["label"] for b in BACKENDS if b["system"] == SYSTEM and what in b.get("lacks", {}).get(t, ())), None)
 
 
 def model_type(model):

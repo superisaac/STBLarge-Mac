@@ -44,7 +44,7 @@ STBL_IMAGE_BACKEND=pil stblarge serve "$M"
 
 ## Qwen3.8-Flash-Next and Qwen4-35B-A3B
 
-These checkpoints take images: `Qwen/Qwen3.8-Flash-Next`, `local-inference-lab/Qwen3.8-Flash-Next-NVFP4`, `huginnfork/Qwen3.8-Flash-Next-NVFP4-Abliterated`, and `Qwen/Qwen4-35B-A3B`.
+These checkpoints take images: `Qwen/Qwen3.8-Flash-Next`, `local-inference-lab/Qwen3.8-Flash-Next-NVFP4`, `huginnfork/Qwen3.8-Flash-Next-NVFP4-Abliterated`, and `Qwen/Qwen4-35B-A3B`. On a Mac the engine takes only the text of `Qwen/Qwen4-35B-A3B` so far ([qwen4-metal.md](qwen4-metal.md), step 11), and it does not run Qwen3.8-Flash-Next.
 
 Their image libraries are the dependency group `qwen-images` (Pillow).
 

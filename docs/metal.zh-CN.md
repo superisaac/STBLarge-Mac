@@ -1,7 +1,7 @@
 <!-- docs/metal.md is this page in English: change them together. -->
 # macOS 上的 Metal：计划
 
-STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Metal 在 Apple 芯片的 Mac 上运行的计划。**README 里的模型还没有一个在 Mac 上跑过。** 已经有的是：引擎的库能在 macOS 上构建和加载，`stblarge doctor` 会检查一台 Mac，`stblarge run` 和 `stblarge serve` 在那里能用一个小检查点回答文本，它有第一个模型的各种层，权重随机。
+STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Metal 在 Apple 芯片的 Mac 上运行的计划。**README 里的模型还没有一个在 Mac 上跑过。** 已经有的是：引擎的库能在 macOS 上构建和加载，`stblarge doctor` 会检查一台 Mac，`stblarge run` 和 `stblarge serve` 在那里能用小检查点回答文本，它们有 NemoChonk-Nano-95B-A7B 或 Qwen4-35B-A3B 的各种层，权重随机。
 
 [第 3 节](#3-实测结果)是在一台 Mac 上测得的，每一行都写明了是怎么测的。[第 6 节](#6-各阶段)里，做完的项写明做了什么、怎么检查过。其余都是计划、提议或待决的问题，并且会注明是哪一种。一个阶段完成后，它那一节会改写成实际检查过的内容，这个文件也就变成 macOS 移植的文档。README 把“AMD 与 macOS 端的适配，社区在做”列为进行中；本文是 macOS 这一半的提案。
 
@@ -13,7 +13,7 @@ STBLarge 目前在带 NVIDIA GPU 的 Linux 上运行。本文是让它通过 Met
 | 3 | NemoChonk 的解码与预填，结果正确 | L | 步骤 3.1a 到 3.1g、3.3、3.4、E3a 和 3.2 的 CPU 一侧已完成；其他步骤还没做 |
 | 4 | Mac 上的 `run` 与 `serve` | M | 步骤 4.1 到 4.3 已完成；步骤 4.4 还没做 |
 | 5 | 速度 | L | 步骤 5.1 到 5.4 已完成；步骤 5.5 只剩速度检查 |
-| 6 | 更多模型 | 每个 L | 未开始 |
+| 6 | 更多模型 | 每个 L | Qwen4-35B-A3B 已经开始：它能用小检查点回答文本（[它的计划](qwen4-metal.zh-CN.md)） |
 
 S、M、L 只用来在各阶段之间比较大小，不是日期。各阶段的步骤，以及哪一步要等哪一步，见第 6 节末尾的[步骤与依赖关系](#步骤与依赖关系)。
 
@@ -439,7 +439,7 @@ Apple 芯片上 CPU 与 GPU 共用一块内存，所以引擎用的内存，就�
 
 ### 阶段 6：更多模型与格式（每个 L）
 
-每个 PR 一个模型，按 CONTRIBUTING 的要求，顺序按模型大小和已经写好的核函数来排。派生副本放最后。
+每个 PR 一个模型，按 CONTRIBUTING 的要求，顺序按模型大小和已经写好的核函数来排。派生副本放最后。第一个是 Qwen4-35B-A3B，[docs/qwen4-metal.zh-CN.md](qwen4-metal.zh-CN.md) 是它的计划，也写明已经做了什么、检查了什么。
 
 ### 步骤与依赖关系
 

@@ -1,7 +1,7 @@
 <!-- docs/qwen4-metal.md is this page in English: change them together. -->
 # Metal 上的 Qwen4-35B-A3B：计划
 
-本文是让 Qwen4-35B-A3B（`qwen4_moe`）在 Apple 芯片的 Mac 上运行的计划，也就是 [docs/metal.zh-CN.md](metal.zh-CN.md) 的步骤 6.1 用在这一个模型上。那份文档讲的移植方法（Metal 上的 CUDA runtime、读盘模块、内存、CONTRIBUTING 的规则、核函数怎么检查）在这里同样适用，不再重复。**目前只做完了步骤 1 到 5。** 引擎在 Mac 上仍然只能跑 NemoChonk（那份文档里叫 M1），`run` 和 `serve` 遇到这个模型会报错拒绝。
+本文是让 Qwen4-35B-A3B（`qwen4_moe`）在 Apple 芯片的 Mac 上运行的计划，也就是 [docs/metal.zh-CN.md](metal.zh-CN.md) 的步骤 6.1 用在这一个模型上。那份文档讲的移植方法（Metal 上的 CUDA runtime、读盘模块、内存、CONTRIBUTING 的规则、核函数怎么检查）在这里同样适用，不再重复。**目前做完了步骤 1 到 6：** `stblarge run` 和 `stblarge serve` 在 Mac 上能用一个小检查点回答文本，它有这个模型的各种层，权重随机。发布的权重还没有在 Mac 上跑过（步骤 8）。Mac 上的第一个模型 NemoChonk，在那份文档里叫 M1。
 
 **计划从 BF16 发布版开始，不是从 FP8 发布版开始。** 为什么这样定，又为什么接着很快就做 FP8，见[第 2 节](#2-用哪个发布版先-bf16再-fp8)。
 
@@ -18,7 +18,7 @@
 | 3e | 核函数：router、BF16 专家、输出头 | M | — | 已完成 |
 | 4 | 文本，一次一个位置，与参考对比 | M | 2, 3a 到 3e | 已完成 |
 | 5 | 预填；预填、验证和解码给出相同的比特 | M | 4 | 已完成 |
-| 6 | `run`、`serve`、`doctor` | S | 5 | 未开始 |
+| 6 | `run`、`serve`、`doctor` | S | 5 | 已完成 |
 | 7 | FP8 发布版 | M | 6 | 未开始 |
 | 8 | 用发布的权重第一次运行 | S | 6，用 FP8 还要 7；先决定下载哪个 | 未开始 |
 | 9 | 速度 | L | 5；先做哪一项看 8 | 未开始 |
@@ -37,7 +37,7 @@ S、M、L 只用来在各步骤之间比较大小，不是日期。编号就是�
 不在本计划里的：
 
 - Qwen3.8-Flash-Next（`qwen4_exp`）。它用同一份 recipe，尺寸不同；它的 4 位发布版还要另写核函数。
-- 大于 1 的 `serve --parallel`、集群模式和 `STBL_PF_FAST`。
+- 大于 1 的 `serve --parallel`（在 Mac 上会被拒绝，见步骤 6）、集群模式和 `STBL_PF_FAST`。
 - 较早的副本 `f12` 和 `f12res`。对这个模型，`model.json` 列的是 `f11` 的那两份。
 
 ## 2. 用哪个发布版：先 BF16，再 FP8
@@ -181,7 +181,7 @@ flowchart LR
 
 **已完成。** 做了这些：
 
-1. `stbl/core/registry.cu` 在 macOS 上注册 `qwen4_moe`。`stbl/backends.py` 的 Metal 那一行要到步骤 6 才列出它，所以在那之前 `run` 和 `serve` 仍然拒绝它，测试则直接打开引擎的库。
+1. `stbl/core/registry.cu` 在 macOS 上注册 `qwen4_moe`。`stbl/backends.py` 的 Metal 那一行从步骤 6 起列出它；在那之前 `run` 和 `serve` 拒绝它，测试直接打开引擎的库。
 2. 各个开关取第 6 节的值，写在 recipe 自己文件的 `__APPLE__` 块里。它们只在载入这个模型时起作用，不影响别的模型；用户自己设过的值保持不变。
 3. 那 17 个不需要核函数的入口里，有 16 个给出回答：在 recipe 的 `kernels_misc.mm`、`kernels_gdn.mm` 和 `kernels_off.mm` 里，以及 `stbl/metal/ops` 的 `router_softmax.mm` 和 `head_bf16.mm` 里。第 17 个 `stbl_rope_table_il` 不会被调用，因为那张表在 CPU 上算。Metal 没有的形式是关着的，要求打开就报错。载入时只接受这个模型的尺寸。
 4. 三个共享的 launcher 会先问这个模型是不是要用它自己的算术：`router_sigmoid.mm` 问 softmax，`gemv_n.mm` 和 `head_screen.mm` 问 BF16 的 logits。从这一步起，整个输出头的乘积会舍入到 BF16。softmax 和输出头的筛选是步骤 3e 写的，在那之前会报错，这样就不会算出别的东西来代替。
@@ -237,12 +237,14 @@ flowchart LR
 
 ### 步骤 6：`run`、`serve` 和 `doctor`（S）
 
-1. `stbl/backends.py` 的 Metal 那一行列出 `qwen4_moe`。
-2. 在 Mac 上，`run` 和 `serve` 不生成 F11 副本。
-3. 引擎不读的格式，在下载之前就拒绝。现在不是这样：FP8 发布版的 `model_type` 也是这一个，`model_registry.entry` 会把它的 config.json 当成这个模型的。从代码看，`run` 会先下载 60 GB，然后载入失败。
-4. 小检查点配上一个与发布版形式相同的 tokenizer，这样测试才能启动 `run` 和 `serve`。
+**已完成。** 做了什么：
 
-*退出标准：* 两者回答的 token 都是引擎的 logits 给出的那些，贪心和采样都是；几个会话轮流进行时、重启之后也都是。
+1. `stbl/backends.py` 的 Metal 那一行列出 `qwen4_moe`，同时写明 Metal 引擎对这个模型还没有什么：草稿头、图片、副本和序列槽。各个程序在启动一件事之前先问它（`backends.lacks`）。
+2. 所以没有设 `STBL_DSPARK` 时，`run` 和 `serve` 不带草稿头启动；README 的速度检查（`scripts/bench_suite.py`）每轮只解一个 token，与 `SUITE_NOSPEC=1` 一样。各个程序不生成 F11 副本，`doctor` 也不会说缺少副本。带图片的请求返回 400，大于 1 的 `serve --parallel` 会报错，两者都说明原因。
+3. 引擎不读的格式，在下载权重之前，凭 config.json 就拒绝，在 Linux 上也一样。FP8 发布版的 `model_type` 也是这一个，所以以前会被当成这个模型：从代码看，`run` 会先下载 60 GB，然后载入失败。现在 BF16 发布版是 `model.json` 里的一个变体，`model_registry.entry` 按 `quant_method` 选变体。
+4. 小检查点有一个与发布版形式相同的 tokenizer。
+
+*检查：* `stbl/metal/test_qwen_model.py` 用小检查点启动这些程序，缓存 2 GiB，放得下它 1,280 个专家里的 341 个。`run` 和 `serve` 回答的 token，就是引擎一次一个位置的 logits 给出的那些：贪心和采样、整体返回和流式返回、三个会话轮流进行、重启之后，都是这样。速度检查里一个样本的两轮也是。每个程序问什么、说什么，由 CPU 测试按 Linux 和按 Mac 各检查一遍。故意放进代码拷贝里的 15 个错误，测试都能发现。NemoChonk 的测试照旧通过。
 
 ### 步骤 7：FP8 发布版（M）
 
