@@ -76,6 +76,13 @@ def quant_method(ckpt):
         return (json.load(f).get("quantization_config") or {}).get("quant_method")
 
 
+def variants(t):
+    """model_type t's checkpoints that this system's engine reads: its model.json's "variants" (without them the model.json itself),
+    less those whose "quant_method" the engine does not have for this model (backends.lacks)."""
+    v = MODELS[t]
+    return [x for x in v.get("variants", [v]) if not backends.lacks(t, x.get("quant_method"))]
+
+
 def entry(t, ckpt=None, repo=None):
     """model_type t's model.json. One with "variants" (one model_type, several checkpoints: each variant its own "dir", "repo",
     "download", "convert", ...) gives the variant that fits over the rest of its keys: by repo (a Hugging Face repo id) when
@@ -85,17 +92,18 @@ def entry(t, ckpt=None, repo=None):
     v = MODELS[t]
     if "variants" not in v:
         return _read_here(t, v)
+    each = variants(t)
     if repo is not None:
-        hit = [x for x in v["variants"] if x.get("repo") == repo]
+        hit = [x for x in each if x.get("repo") == repo]
         what = f"repo {repo!r}"
     else:
         q = quant_method(ckpt)
-        hit = [x for x in v["variants"] if x.get("quant_method") == q]
+        hit = [x for x in each if x.get("quant_method") == q]
         what = f"{ckpt}/config.json quantization_config.quant_method {q!r}"
         name = os.path.basename(os.path.abspath(ckpt))
         hit = [x for x in hit if name in (os.path.basename(os.path.expanduser(x.get("dir", ""))), x.get("revision"))] or hit
     if not hit:
-        have = ", ".join(f"{x.get('repo')} (quant_method {x.get('quant_method')!r})" for x in v["variants"])
+        have = ", ".join(f"{x.get('repo')} (quant_method {x.get('quant_method')!r})" for x in each)
         raise SystemExit(f"{t}: no variant for {what}; its model.json has {have}")
     return _read_here(t, {**{k: x for k, x in v.items() if k != "variants"}, **hit[0]})
 
@@ -106,8 +114,8 @@ def _read_here(t, v):
 
 def by_repo(repo):
     """(model_type, entry) of the model.json (or variant) whose repo is repo; (None, None) for none."""
-    for t, v in MODELS.items():
-        if repo and any(x.get("repo") == repo for x in v.get("variants", [v])):
+    for t in MODELS:
+        if repo and any(x.get("repo") == repo for x in variants(t)):
             return t, entry(t, repo=repo)
     return None, None
 
@@ -158,7 +166,7 @@ def images_refused(ckpt):
 
 def image_models():
     """The Hugging Face repos whose model.json (or variant) sets images_checked."""
-    return [x["repo"] for t, v in MODELS.items() if not backends.lacks(t, "images") for x in v.get("variants", [v])
+    return [x["repo"] for t in MODELS if not backends.lacks(t, "images") for x in variants(t)
             if x.get("images_checked") is True and x.get("repo")]
 
 

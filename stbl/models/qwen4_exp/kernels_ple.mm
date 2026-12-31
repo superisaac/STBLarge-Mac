@@ -7,7 +7,7 @@
 #include <algorithm>
 
 namespace {
-constexpr MtlKernel k_gate{"kq_ple_gate"}, k_conv{"kq_ple_conv"}, k_ngram_bf16{"kq_ngram_bf16"};
+constexpr MtlKernel k_gate{"kq_ple_gate"}, k_conv{"kq_ple_conv"}, k_ngram_bf16{"kq_ngram_bf16"}, k_ngram_fp8{"kq_ngram_fp8"};
 constexpr int kSpan = 9;  // the convolution looks back so many positions
 }  // namespace
 
@@ -30,6 +30,11 @@ void stbl_qw_ple(float *X, float *key, const float *val, const uint16_t *knorm, 
 void stbl_qw_ngram_bf16(float *e, const uint16_t *rows, int n, int dim, cudaStream_t st) {
     kq_only(dim == kDim, "stbl_qw_ngram_bf16");
     if (n > 0) launch(k_ngram_bf16, n * (kDim / 256), 256, 0, st, e, rows);
+}
+
+void stbl_qw_ngram_fp8(float *e, const uint8_t *rows, float scale, int n, int dim, cudaStream_t st) {
+    kq_only(dim == kDim, "stbl_qw_ngram_fp8");
+    if (n > 0) launch(k_ngram_fp8, n * (kDim / 256), 256, 0, st, e, rows, scale);
 }
 
 }  // extern "C"

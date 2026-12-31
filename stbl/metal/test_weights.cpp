@@ -185,7 +185,7 @@ void test_model(const std::string &dir) {
     stbl_close(m);
 }
 
-// Qwen4-35B-A3B: every tensor is BF16 and stays as it is stored
+// Qwen4-35B-A3B: every tensor stays as it is stored, in BF16, and the experts and the n-gram rows of the FP8 release in FP8
 const std::string kText = "model.language_model.", kEmbedding = kText + "embed_tokens.weight";
 typedef std::vector<std::pair<const void *, const char *>> Held;  // what the model has, and the tensor's name
 
@@ -231,6 +231,10 @@ void qwen_trunk(const stbl_model *m) {
             const Bytes b = stored(m->f, {n + name});
             t.note(n + name, b.size(), b.size() == v.size() * 8 && !memcmp(v.data(), b.data(), b.size()));
         }
+        if (s.fp8) {
+            const Bytes b = stored(m->f, {n + "ngram_embedding.weight_scale"});
+            t.note(n + "ngram_embedding.weight_scale", b.size(), widened(b) == std::vector<float>{y.ng_scale2});
+        }
     }
     const QwMtp &d = *static_cast<const QwMtp *>(m->drafter.get());
     qwen_held(t, "mtp.", {{d.n_emb, "pre_fc_norm_embedding.weight"}, {d.n_hid, "pre_fc_norm_hidden.weight"}, {d.fc_e.w, "fc_embedding.weight"},
@@ -244,7 +248,7 @@ void qwen_trunk(const stbl_model *m) {
 void qwen_rows(stbl_model *m) {
     QwState &s = *qw_of(m);
     const int n = 512, per = 16, D = m->c.dim;
-    const size_t row = 256, block = 4096;
+    const size_t row = s.fp8 ? 128 : 256, block = 4096;
     std::mt19937 rng(2);
     std::vector<int64_t> tokens(n);
     for (int i = 0; i < n; i++) tokens[i] = i % 50 == 7 ? s.c.eos : (int64_t)(rng() % s.c.eos);  // (some end a text)
@@ -311,7 +315,8 @@ void qwen_rows(stbl_model *m) {
     s.hist.clear();
 }
 
-// Every expert of layer il, or of the draft head's (the group after the layers), once it is in the cache: gate_up, then down
+// Every expert of layer il, or of the draft head's (the group after the layers), once it is in the cache: gate_up, then down; in FP8 gate, up and
+// down, each with its scales behind it
 size_t qwen_experts(stbl_model *m, int il, std::set<uint64_t> &sums, std::string &wrong) {
     const std::string at = (il < m->c.layers ? kText + "layers." + std::to_string(il) : "mtp.layers.0") + ".mlp.experts.";
     const size_t up = 2 * (size_t)m->c.inter * m->c.dim * 2, down = up / 2;
@@ -320,24 +325,43 @@ size_t qwen_experts(stbl_model *m, int il, std::set<uint64_t> &sums, std::string
     if (stbl_cache_warm(m, keys.data(), (int)keys.size()) != (int)keys.size()) throw std::runtime_error(std::string("the cache: ") + stbl_error(m));
     for (int e = 0; e < m->c.experts; e++) {
         Bytes b;
-        add(b, m->f, at + "gate_up_proj", e * up, up), add(b, m->f, at + "down_proj", e * down, down);
         const uint8_t *slot = on_gpu(m->ec.mem + (uint64_t)m->ec.where.at(keys[e]).first * m->ec.slot_bytes);
+        auto matrix = [&](const std::string &name, size_t from, size_t bytes) {
+            sums.insert(qw_ng_piece_sum(slot + b.size(), bytes, 0));
+            add(b, m->f, name, from, bytes);
+        };
+        if (qw_of(m)->fp8) {
+            for (const char *name : {".gate_proj.weight", ".up_proj.weight", ".down_proj.weight"}) {
+                const std::string of = at + std::to_string(e) + name;
+                matrix(of, 0, down / 2), add(b, m->f, of + "_scale_inv", 0, down / 2 / (128 * 128) * 4);
+            }
+        } else {
+            matrix(at + "gate_up_proj", e * up, up), matrix(at + "down_proj", e * down, down);
+        }
         if (memcmp(slot, b.data(), b.size()) && wrong.empty()) wrong = at + std::to_string(e);
-        sums.insert(qw_ng_piece_sum(slot, up, 0)), sums.insert(qw_ng_piece_sum(slot + up, down, 0));
     }
     return keys.size();
 }
 
-void test_qwen(const std::string &dir) {
+void test_qwen(const std::string &dir, size_t matrices) {  // of an expert
     std::set<uint64_t> sums;
     std::string wrong, left;
     size_t experts = 0;
+    g_compared.clear();
     setenv("STBL_DSPARK", "1", 1);  // the draft head
     for (int il = 0, all = 1; il < all; il++) {  // (a model for each layer: its cache need not hold more)
         setenv("STBL_EMBED_RESIDENT", il == 1 ? "1" : "0", 1);  // (not set, it depends on the free memory)
         stbl_model *m = load(dir, 300);
         all = m->c.layers + 1;
-        if (!il) qwen_trunk(m), qwen_rows(m);
+        if (!il) {
+            qwen_trunk(m), qwen_rows(m);
+            const QwFitSum q = qw_fit_sum(m, *qw_of(m), QwXf::kBf16, "", 300);  // (by which the recipe chooses where the memory is short)
+            double table = 0, whole = 0;
+            for (auto &[name, t] : m->f.tensors) whole += t.nbytes, table += name.find(".shard_") == std::string::npos ? 0 : t.nbytes;
+            say("the recipe counts the bytes of the experts, of the table and of the rest",
+                q.experts == (double)all * m->c.experts * (matrices == 2 ? 6 << 20 : 3 * ((1 << 20) + 256)) && q.table == table &&
+                    q.experts + q.table + q.rest == whole, std::to_string(q.experts) + " " + std::to_string(q.table) + " " + std::to_string(q.rest));
+        }
         if (il == 1) {
             const Bytes b = stored(m->f, {kEmbedding});
             say("the embedding is the file's where the whole of it is loaded", m->emb.fd[0] < 0 && !memcmp(on_gpu(m->embed), b.data(), b.size()));
@@ -350,7 +374,7 @@ void test_qwen(const std::string &dir) {
     }
     unsetenv("STBL_DSPARK"), unsetenv("STBL_EMBED_RESIDENT");
     say("the experts in the cache are those of the files, " + std::to_string(experts) + " of them", wrong.empty(), wrong);
-    say("  (no two have a matrix in common)", sums.size() == 2 * experts, std::to_string(sums.size()) + " matrices");
+    say("  (no two have a matrix in common)", sums.size() == matrices * experts, std::to_string(sums.size()) + " matrices");
     say("no tensor of the files is left out", left.empty(), left);
 }
 
@@ -362,7 +386,9 @@ int main(int argc, char **argv) {
         printf("NemoChonk\n");
         test_model(std::string(argv[1]) + "/nemochonk");
         printf("Qwen4-35B-A3B\n");
-        test_qwen(std::string(argv[1]) + "/qwen");
+        test_qwen(std::string(argv[1]) + "/qwen", 2);
+        printf("Qwen4-35B-A3B-FP8\n");
+        test_qwen(std::string(argv[1]) + "/qwen-fp8", 3);
     } catch (const std::exception &e) {
         say("no error", false, e.what());
     }

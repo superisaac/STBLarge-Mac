@@ -59,6 +59,9 @@ class QwRecipe final : public Recipe {
     const char *type;              // qwen4_exp (Qwen3.8-Flash-Next) or qwen4_moe (Qwen4-35B-A3B: the same classes at other sizes)
     int mtp_hnorm_bf16;            // STBL_QW_MTP_HNORM where unset on the BF16 checkpoint (QwState::mtp_hnorm_def; the factory's)
     std::vector<const char *> bf16_on;  // switches "1" where unset on the BF16 checkpoint (load.cu qw_config; the factory's)
+#ifdef __APPLE__
+    bool fp8 = false;  // QwState::fp8, for expert_op (set at LoadStep::kConfig)
+#endif
 };
 
 void QwRecipe::meta(CkptMeta &g, const std::string &dir) const {
@@ -84,6 +87,9 @@ RouterSpec QwRecipe::router(const CkptMeta &g) const {
 }
 
 const ExpertOp &QwRecipe::expert_op(int il) const {
+#ifdef __APPLE__
+    if (fp8) return kQwXopFp8;
+#endif
     if (kind != QwKind::kNvfp4) return kQwXopBf16;
     if (!x_fuse && x_old != 7 && !(x_old & kQwXOldTail)) return x_sum_g ? kQwXopNvfp4GO : kQwXopNvfp4O;  // the official FC1 tail
     return x_sum_g ? (x_fuse ? kQwXopNvfp4FG : kQwXopNvfp4G) : (x_fuse ? kQwXopNvfp4F : kQwXopNvfp4);

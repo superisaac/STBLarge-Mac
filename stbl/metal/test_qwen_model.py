@@ -16,8 +16,10 @@
   suite       so do the samples of scripts/bench_suite.py, the README's speed check
   refused     what the programs say of what a Mac does not have for this model yet, and of a release that the engine does not read
 
-  python3 stbl/metal/test_qwen_model.py [NAME...]    needs numpy, torch and transformers (5.27.1 was tried)
-  STBL_SMALL_QWEN=DIR                                a checkpoint of small_qwen.py that is there already
+  python3 stbl/metal/test_qwen_model.py [--fp8] [NAME...]    needs numpy, torch and transformers (5.27.1 was tried)
+  --fp8                                                      the checkpoint has the form of the FP8 release. The reference computes the
+                                                             products of its experts itself, and `official` needs accelerate, too
+  STBL_SMALL_QWEN=DIR                                        a checkpoint of small_qwen.py that is there already
 """
 import json
 import tempfile
@@ -31,6 +33,7 @@ from test_model import Engine, size, wander
 sys.path.insert(0, os.path.join(os.path.dirname(STBL), "ref"))
 CKPT = os.environ.get("STBL_SMALL_QWEN", "")
 VOCAB, END = 12288, 12012  # the tokens of the checkpoint, and the one that ends a text
+FP8 = "--fp8" in sys.argv
 
 
 def text(n, seed):
@@ -56,7 +59,7 @@ def compare(name, got, want, own=None, most=0.01):
         other = np.array([set(x) != set(y) for x, y in zip(got.experts[il], want.experts[il])])
         last, behind = -np.sort(-r, -1)[:, 7:9].T
         close = last - behind <= 2 * np.exp2(np.floor(np.log2(np.abs(last))) - 7)
-        off = (size(a - b) / size(b))[~other]
+        off = (size(a - b) / size(b))[~other] if not other.all() else np.array([np.inf])
         mean, worst = (1.25 * own[il][0], 1.5 * own[il][1]) if own else (most, most)
         more = f"; other experts at {other.sum()} of {len(r)} positions" if other.any() else ""
         say(f"{name}: layer {il}", off.mean() <= mean and off.max() <= worst and not (other & ~close).any(),
@@ -85,13 +88,22 @@ def test_official():
     tokens = text(200, 1)
     with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:  # (four layers, for it holds them all in memory: a kind of each)
         small_qwen.cut(CKPT, d, 4)
-        net, info = ref.M.Qwen4MoeForCausalLM.from_pretrained(d, dtype=torch.bfloat16, output_loading_info=True)
-        lost = [*info["missing_keys"], *info["mismatched_keys"]]
-        say("Transformers finds all its tensors in the checkpoint", not lost, lost or "")
-        with torch.no_grad():
-            logits = net(input_ids=torch.tensor([tokens])).logits[0].float().numpy()
+        config = ref.C.Qwen4MoeConfig.from_pretrained(d)
+        if FP8:
+            config.text_config.quantization_config = config.quantization_config  # (the class for text alone looks for it there)
+        net, info = ref.M.Qwen4MoeForCausalLM.from_pretrained(d, config=config.text_config, dtype=torch.bfloat16, output_loading_info=True)
+        lost = [name for kind in ("missing", "mismatched", "unexpected") for name in info[kind + "_keys"]]
+        say("Transformers finds all its tensors in the checkpoint, and no others", not lost, lost[:9] or "")
+        if FP8:  # (without a CUDA GPU or an XPU it makes BF16 of the experts' matrices, and does not round their inputs to FP8)
+            model = ref.Model(d)
+            whole, model.net = model.run(tokens), net
+            compare("  and computes nearly the same without its FP8 kernel", model.run(tokens, 0, whole.streams), whole, most=0.05)
+            del model
+        else:
+            with torch.no_grad():
+                logits = net(input_ids=torch.tensor([tokens])).logits[0].float().numpy()
+            same("  and computes the logits of the reference", ref.Model(d).run(tokens).logits, logits)
         del net
-        same("  and computes the logits of the reference", ref.Model(d).run(tokens).logits, logits)
     x, w = cancelling(3)
     say("the n-gram rows' convolution has torch's bits", torch.equal(ref.OFFICIAL[0](x, w, None, dilation=3), ref.conv(x, w, None, dilation=3)))
     x, w = cancelling(1)
@@ -270,7 +282,7 @@ def test_sessions():
 
 
 # ---- the programs, with the tests that NemoChonk's have, and without the draft head, which Metal does not have for this model yet
-CACHE = {"STBL_CACHE_MAX_GIB": "2"}  # 341 of the 1,280 experts, so that they come from the drive, too
+CACHE = {"STBL_CACHE_MAX_GIB": "2"}  # 341 of the 1,280 experts, and 682 in FP8, so that they come from the drive, too
 WAYS = (("without the draft head", CACHE),)
 
 
@@ -306,13 +318,13 @@ def test_refused():
         say("`stblarge convert` makes no copies", status == 0 and "needs no copies" in text and not glob.glob(CKPT.rstrip("/") + ".*"), text.strip())
         status, text = told("serve", CKPT, "--port", "0", "--parallel", "2")
         say("`stblarge serve --parallel 2`", status == 1 and "the Metal engine has no sequence slots for qwen4_moe yet" in text, text.strip()[-200:])
-        other = os.path.join(d, "Qwen4-35B-A3B-FP8")
+        other = os.path.join(d, "Qwen4-35B-A3B-GPTQ")
         small_qwen.cut(CKPT, other, 2)
         with open(os.path.join(other, "config.json"), encoding="utf-8") as f:
             c = json.load(f)
-        small_qwen.write(other, {"config.json": {**c, "quantization_config": {"quant_method": "fp8"}}})
+        small_qwen.write(other, {"config.json": {**c, "quantization_config": {"quant_method": "gptq"}}})
         status, text = told("run", other, "-p", "a")
-        say("`stblarge run` with a release in another format", status == 1 and "no variant for" in text and "'fp8'" in text and "stbl:" not in text,
+        say("`stblarge run` with a release in another format", status == 1 and "no variant for" in text and "'gptq'" in text and "stbl:" not in text,
             text.strip()[-300:])
         with shared.server(d, **CACHE) as (ask, _):
             status, r = ask("/v1/chat/completions", max_tokens=4, messages=[{"role": "user", "content": [
@@ -327,6 +339,9 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="stbl-test-") as d:
         if not CKPT:
             CKPT = d
-            small_qwen.make(d)
+            small_qwen.make(d, fp8=FP8)
+        with open(os.path.join(CKPT, "config.json"), encoding="utf-8") as f:
+            assert ("quantization_config" in json.load(f)) == FP8, "a checkpoint of the other release"
         shared.CKPT = CKPT
+        sys.argv = [a for a in sys.argv if a != "--fp8"]
         tests(globals())

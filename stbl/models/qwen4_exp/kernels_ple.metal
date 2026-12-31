@@ -61,3 +61,14 @@ kernel void kq_ngram_bf16(constant NgramBf16Args &a [[buffer(0)]]) {
     const size_t i = (size_t)blockIdx.x * 256 + threadIdx_x();
     a.e[i] = bfw(a.rows[i]);
 }
+
+// The FP8 release's rows, whose table has one scale: e = bf16(value scale)
+struct NgramFp8Args {
+    device float *e;
+    device const uchar *rows;
+    float scale;
+};
+kernel void kq_ngram_fp8(constant NgramFp8Args &a [[buffer(0)]]) {
+    const size_t i = (size_t)blockIdx.x * 256 + threadIdx_x();
+    a.e[i] = bf16r(e4m3_value(a.rows[i]) * a.scale);
+}

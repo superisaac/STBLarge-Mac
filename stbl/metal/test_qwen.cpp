@@ -86,7 +86,8 @@ void test_config(const std::string &dir) {
         QwState &s = *qw_of(x.m.get());
         say("config.json of the release gives the recipe and its sizes",
             !strcmp(x.m->recipe->name(), "qwen4_moe") && c.layers == 5 && c.dim == 2048 && c.experts == 256 && c.topk == 8 && c.hc == 4 &&
-                s.kind == QwKind::kBf16 && s.round == &kQwRoundHf && s.c.lv_heads == 32 && s.c.heads == 16 && s.c.ngram_hd == 128,
+                s.kind == QwKind::kBf16 && s.round == &kQwRoundHf && s.c.lv_heads == 32 && s.c.heads == 16 && s.c.ngram_hd == 128 && !s.fp8 &&
+                &x.m->recipe->expert_op(0) == &kQwXopBf16,
             x.m->recipe->name());
         say("a position's record has the 6208 values of 16 keys and 32 values, gates and factors", stbl_qw_gdn_rec_row(s.c.lv_heads) == 6208);
         std::string bad;
@@ -110,6 +111,15 @@ void test_config(const std::string &dir) {
         say("a switch that is set keeps its value", in == "10" && env("STBL_QW_ENGRAM_MEM") + env("STBL_QW_ROPE_HOST") == "10", in);
         say("STBL_SPEC_PF asks for the guess", x.m->recipe->guesses());
         for (const char *k : {"STBL_QW_ENGRAM_MEM", "STBL_QW_ROPE_HOST", "STBL_SPEC_PF"}) unsetenv(k);
+    }
+    {
+        std::string t = kConfig;
+        t.insert(t.rfind('}'), R"(, "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]})");
+        Config x(dir, t);
+        const QwState &s = *qw_of(x.m.get());
+        say("config.json of the FP8 release gives the same with FP8 experts",
+            s.fp8 && s.kind == QwKind::kBf16 && s.round == &kQwRoundHf && &x.m->recipe->expert_op(0) == &kQwXopFp8);
+        qw_env_restore(*qw_of(x.m.get()));
     }
     // Qwen3.8-Flash-Next's sizes, one at a time (an n-gram's row is as wide as the hidden size)
     std::string taken;
@@ -194,6 +204,7 @@ void test_refused() {
                   stbl_qw_ple(out, out + 8192, in, w, w, w, w, out + 16384, 17, 0, 1, 1, i == 1 ? 2560 : 2048, i != 2, nullptr, i == 3 ? 0 : -1, 0);
               }},
              {"stbl_qw_ngram_bf16", 1, [&](int i) { stbl_qw_ngram_bf16(out, w, 1, i == 1 ? 2560 : 2048, nullptr); }},
+             {"stbl_qw_ngram_fp8", 1, [&](int i) { stbl_qw_ngram_fp8(out, (const uint8_t *)in, 1.f, 1, i == 1 ? 2560 : 2048, nullptr); }},
          }) {
         bool right = error([&] { e.call(0); }).empty();
         for (int i = 1; i <= e.wrong; i++) {
@@ -204,6 +215,22 @@ void test_refused() {
     }
     CK(cudaDeviceSynchronize());
     say("the recipe's kernels refuse other sizes, and the forms that Metal does not have", taken.empty(), taken);
+    auto products = [&](int rows, int k, int dot) {
+        const void *matrix = in;
+        const float *x[8] = {in};
+        float *y[8] = {out};
+        const int cols = 1;
+        return stbl_gemv_fp8b_cols(&matrix, &cols, x, y, 1, rows, k, 1, dot, nullptr);
+    };
+    say("the FP8 products say which matrices they take", products(512, 2048, 0) == 1 && products(500, 2048, 0) == 0 && products(512, 2000, 0) == 0);
+    std::string why;
+    for (auto &[name, call] : std::vector<std::pair<const char *, std::function<void()>>>{
+             {"Metal has no dot 1", [&] { products(512, 2048, 1); }},
+             {"stbl_act_quant_b128", [&] { stbl_act_quant_b128(out, 512, in, 500, 500, 1, nullptr); }},
+             {"stbl_glm_swiglu_q", [&] { stbl_glm_swiglu_q(out, in, in, 500, 1, 500, INFINITY, nullptr); }}})
+        if (!has(error(call), name)) why += std::string(name) + " ";
+    CK(cudaDeviceSynchronize());
+    say("  and are an error in the form of CUDA's tensor cores, and with rows that have no whole blocks", why.empty(), why);
 }
 
 void test_softmax() {

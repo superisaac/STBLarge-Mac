@@ -35,6 +35,7 @@ for k in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "XDG_CACHE_HOME"):
 import backends  # noqa: E402
 import model_registry as R  # noqa: E402
 import cli  # noqa: E402
+import run  # noqa: E402
 
 bad = 0
 
@@ -118,21 +119,37 @@ def variants_part(root):
         check(f"{t}: resolve's download size as before", f"({old_size(v['repo'])} the first time" in err, err.strip()[:120])
         steps = v.get("convert") or []
         check(f"{t}: warn_copies' steps", (R.entry(R.model_type(d), d).get("convert") or []) == steps)
-    # Qwen4-35B-A3B: its checkpoint is a variant, so that a release in another format is refused by its config.json, before its weights are fetched
-    q = R.MODELS["qwen4_moe"]["variants"][0]
-    other = ckpt_dir(root, "hf-config-fp8", {"model_type": "qwen4_moe", "quantization_config": {"quant_method": "fp8"}})
-    ours, hub.hf_hub_download = hub.hf_hub_download, lambda model, name, revision=None: os.path.join(other, name)
-    r, _, _ = quiet(cli.resolve, "Qwen/Qwen4-35B-A3B-FP8")
-    hub.hf_hub_download = ours
-    check("qwen4_moe: its FP8 release is refused, nothing fetched", r[0] == "exit" and "no variant for" in str(r[1]) and "'fp8'" in r[1]
-          and "Qwen/Qwen4-35B-A3B-FP8" not in fetched, str(r)[:200])
-    d, here = ckpt_dir(root, "qwen4_moe", {"model_type": "qwen4_moe"}), backends.SYSTEM
-    for backends.SYSTEM in "Linux", "Darwin":  # what the Metal engine does not have yet: the copies and the images
+    # Qwen4-35B-A3B: its checkpoints are variants, so that a release in a format that this system's engine does not read is refused by its
+    # config.json, before its weights are fetched. The FP8 release is for the Metal engine alone, and that one has no copies and no images yet
+    q, f = R.MODELS["qwen4_moe"]["variants"]
+    d = ckpt_dir(root, "qwen4_moe", {"model_type": "qwen4_moe"})
+    dq = {m: ckpt_dir(root, f"qwen4_moe-{m}", {"model_type": "qwen4_moe", "quantization_config": {"quant_method": m}}) for m in ("fp8", "gptq")}
+    here, ours = backends.SYSTEM, hub.hf_hub_download
+    for backends.SYSTEM in "Linux", "Darwin":
         mac = backends.SYSTEM == "Darwin"
+        print(f"qwen4_moe on {'macOS' if mac else 'Linux'}:")
+        for m, repo in ("fp8", f["repo"]), ("gptq", "nobody/Qwen4-35B-A3B-GPTQ"):
+            hub.hf_hub_download = lambda model, name, revision=None, m=m: os.path.join(dq[m], name)
+            fetched.clear()
+            r, _, err = quiet(cli.resolve, repo)
+            if mac and m == "fp8":
+                check("  its FP8 release is fetched, at the revision checked", r == (fetched.get(repo), repo) and "(about 60 GB the first time" in err
+                      and f"revision {f['revision'][:7]}" in err, f"{r} {err.strip()[:200]}")
+            else:
+                check(f"  its release in {m} is refused, nothing fetched", r[0] == "exit" and "no variant for" in str(r[1]) and f"'{m}'" in r[1]
+                      and not fetched, str(r)[:200])
+        hub.hf_hub_download = ours
+        r = quiet(R.entry, "qwen4_moe", dq["fp8"])[0]
+        check(f"  its FP8 checkpoint in a directory: {'its variant' if mac else 'refused'}", R.by_repo(f["repo"]) == (("qwen4_moe", r) if mac else (None, None))
+              and (r["repo"] == f["repo"] and "convert" not in r if mac else r[0] == "exit" and f["repo"] not in r[1]), str(r)[:200])
+        r = quiet(run.use_model, os.path.join(root, "none"))[0]
+        check(f"  the FP8 release is {'' if mac else 'not '}named for a directory without a model", r[0] == "exit" and q["repo"] in r[1]
+              and (f["repo"] in r[1]) == mac, str(r)[:300])
         got = R.entry("qwen4_moe", d), R.by_repo(q["repo"])[1]
-        check(f"qwen4_moe on {'macOS' if mac else 'Linux'}: {'without' if mac else 'with'} its copies", all(x["repo"] == q["repo"] and
+        check(f"  its BF16 checkpoint {'without' if mac else 'with'} its copies", all(x["repo"] == q["repo"] and
               x.get("convert") == (None if mac else q["convert"]) for x in got), str(got)[:200])
-        check(f"  {'not ' if mac else ''}among the models that take images", (q["repo"] in R.image_models()) != mac, str(R.image_models()))
+        check(f"  {'not ' if mac else ''}among the models that take images", (q["repo"] in R.image_models()) != mac and f["repo"] not in R.image_models(),
+              str(R.image_models()))
     backends.SYSTEM = here
     for m in ("nobody/none", None):
         check(f"by_repo({m!r}) none, as before", R.by_repo(m) == (None, None) and old_convert_type(m) is None)

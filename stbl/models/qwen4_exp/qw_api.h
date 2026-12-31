@@ -42,6 +42,11 @@ extern const ExpertOp kQwXopNvfp4O, kQwXopNvfp4GO;  // the official FC1 tail wit
 // the slot's bytes.
 uint64_t qw_layout_nvfp4(stbl_model *m, const std::string &prefix, int experts, bool w4a16, ExpertLayout &xs);
 uint64_t qw_layout_bf16(stbl_model *m, const std::string &prefix, int experts, ExpertLayout &xs);
+#ifdef __APPLE__
+// The FP8 release of Qwen4-35B-A3B (experts_fp8.cu): three segments, gate, up and down, each with its scales
+extern const ExpertOp kQwXopFp8;
+uint64_t qw_layout_fp8(stbl_model *m, const std::string &prefix, int experts, ExpertLayout &xs);
+#endif
 
 // A recipe step not written yet: throws "qwen4_exp: <what> is not implemented".
 [[noreturn]] inline void qw_todo(const char *what) {

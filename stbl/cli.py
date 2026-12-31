@@ -277,7 +277,7 @@ def resolve(model, revision=None, copies=True, sub="run"):
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")  # stblarge's own line (Ticker) instead of a bar per file
     from huggingface_hub import errors, snapshot_download
     import model_registry
-    repos = [x["repo"] for v in model_registry.MODELS.values() for x in v.get("variants", [v])]
+    repos = [x["repo"] for t in model_registry.MODELS for x in model_registry.variants(t)]
     offline = os.environ.get("HF_HUB_OFFLINE", "").upper() in ("1", "ON", "YES", "TRUE")
     v, pinned = pin(model)
     rev = revision or pinned

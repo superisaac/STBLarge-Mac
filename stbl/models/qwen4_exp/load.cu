@@ -429,6 +429,9 @@ QwFitSum qw_fit_sum(const stbl_model *m, const QwState &s, QwXf xf, const std::s
     double f11man = 0;
     const bool man = xf == QwXf::kF11 && qw_f11_manifest_bytes(f11dir, draft, f11man);
     q.form = xf == QwXf::kF12 ? "f12" : xf == QwXf::kF11 ? (man ? "F11" : "F11, by shape") : "BF16";
+#ifdef __APPLE__
+    if (s.fp8) q.form = "FP8";
+#endif
     for (const auto &[name, t] : f.tensors) {
         const bool mtp = name.rfind("mtp.", 0) == 0, main = name.rfind(kQwPre, 0) == 0 || name == "lm_head.weight";
         if (!(main || (mtp && draft))) continue;
@@ -439,6 +442,10 @@ QwFitSum qw_fit_sum(const stbl_model *m, const QwState &s, QwXf xf, const std::s
             q.experts += xf == QwXf::kF12 ? e * std::ceil((rows * k / 2 * 3 + rows * 16) / 4096) * 4096
                          : xf == QwXf::kF11 ? (man ? 0.0 : e * (double)f11::expert_block_bytes((int)t.dims[1], (int)t.dims[0]))
                                             : (double)t.nbytes;
+#ifdef __APPLE__
+        } else if (s.fp8 && name.find(".mlp.experts.") != std::string::npos) {  // (a tensor for each matrix of an expert, and one for its scales)
+            q.experts += (double)t.nbytes;
+#endif
         } else {
             q.rest += (double)t.nbytes;
         }
@@ -465,6 +472,9 @@ void qw_config(stbl_model *m, const CkptMeta &g, const char *type, const std::ve
     auto qm = g.kv.find("quantization_config.quant_method");
     s.kind = qm != g.kv.end() && qm->second.size() == 1 && qm->second[0] == "modelopt" ? QwKind::kNvfp4 : QwKind::kBf16;
     s.round = s.kind == QwKind::kNvfp4 ? &kQwRoundVllm : &kQwRoundHf;
+#ifdef __APPLE__
+    s.fp8 = qm != g.kv.end() && qm->second == std::vector<std::string>{"fp8"};
+#endif
     if (s.kind == QwKind::kNvfp4) qw_off_rules(s);
     qw_eng_switches(s);
     qw_fma_switches(s);
@@ -739,6 +749,13 @@ void qw_ple_weights(stbl_model *m, QwLayer &y, const std::string &b, QwResIo *re
         if (s2.size() != 1) throw std::runtime_error(e + "ngram_embedding.weight_scale_2: not one value");
         y.ng_scale2 = s2[0];
     }
+#ifdef __APPLE__
+    if (s.fp8) {
+        const std::vector<float> scale = host_f32(f, e + "ngram_embedding.weight_scale");
+        if (scale.size() != 1) throw std::runtime_error(e + "ngram_embedding.weight_scale: not one value");
+        y.ng_scale2 = scale[0];
+    }
+#endif
     y.ng.resize(h.ngram_parts);
     int64_t rows = -1;
     for (int k = 0; k < h.ngram_parts; k++) {
@@ -753,6 +770,12 @@ void qw_ple_weights(stbl_model *m, QwLayer &y, const std::string &b, QwResIo *re
                 throw std::runtime_error(t + ": unexpected 4-bit n-gram part");
             r.off[1] = sc.offset, r.bytes[1] = (uint32_t)(h.ngram_hd / 16), r.fd[1] = f.fd[sc.shard], r.shard[1] = sc.shard;
             r.bytes[0] = (uint32_t)(h.ngram_hd / 2);
+#ifdef __APPLE__
+        } else if (s.fp8) {
+            if (w.type != DT_F8_E4M3 || w.dims.size() != 2 || w.dims[0] != (uint64_t)h.ngram_hd || w.dims[1] != (uint64_t)rows)
+                throw std::runtime_error(t + ": unexpected FP8 n-gram part");
+            r.bytes[0] = (uint32_t)h.ngram_hd;
+#endif
         } else {
             if (w.type != DT_BF16 || w.dims.size() != 2 || w.dims[0] != (uint64_t)h.ngram_hd || w.dims[1] != (uint64_t)rows)
                 throw std::runtime_error(t + ": unexpected BF16 n-gram part");
@@ -1132,6 +1155,9 @@ void qw_weights(stbl_model *m) {
         y.sh_g = qw_linear(f, b + "mlp.shared_expert_gate", 1, D, r);
         const std::string xp = b + "mlp.experts.";
         if (s.kind == QwKind::kNvfp4) qw_layout_nvfp4(m, xp, c.experts, false, l.xs);
+#ifdef __APPLE__
+        else if (s.fp8) qw_layout_fp8(m, xp, c.experts, l.xs);
+#endif
         else qw_layout_bf16(m, xp, c.experts, l.xs);
     }
     if (const uint64_t mv = qw_res_io_max_vals(r); mv && qw_res_io_is_f11(r)) CK(cudaMalloc(&s.f11_ws, mv * 2));  // qw_lin's n > kMaxPos
@@ -1304,6 +1330,9 @@ void QwRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         stbl_ledger_on_idle(qw_pipes_idle);
         qw_config(m, g, type, bf16_on);
         kind = qw_of(m)->kind;
+#ifdef __APPLE__
+        fp8 = qw_of(m)->fp8;
+#endif
         qw_of(m)->mtp_hnorm_def = kind == QwKind::kBf16 ? mtp_hnorm_bf16 : 1;
         x_fuse = qw_of(m)->xsw.fuse;
         x_sum_g = qw_of(m)->round->moe_sum == kQwSumGrouped;

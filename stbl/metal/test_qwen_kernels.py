@@ -729,6 +729,16 @@ def test_ngram_bf16():
         same(f"ngram_bf16, {n} positions", e, f32(c))
 
 
+def test_ngram_fp8():
+    codes = np.arange(256, dtype=np.uint8)[np.arange(256) & 0x7F != 0x7F]  # (without NaN)
+    for n, scale in (1, 1.0), (8, 0.01123046875), (33, 3.265625):  # (a BF16 value in the release: some products are in the middle of two)
+        c, e = rng.choice(codes, (n, D)), room((n, D))
+        c[0, : len(codes)] = codes
+        lib.stbl_qw_ngram_fp8(e, dev(c), scale, n, D, None)
+        sync()
+        same(f"ngram_fp8, {n} positions, a scale of {scale}", e, bf16r(E4M3[c] * np.float32(scale)))
+
+
 # ---- the router, the experts and the output head ----
 
 
@@ -885,6 +895,122 @@ def test_head():
     cand = screen("made-up scores", z, cb)[0]
     say("  with all rows that round to the greatest", cand[bf16r(z.np) == bf16r(top)[:, None]].all(), f"{(bf16r(z.np) == bf16r(top)[:, None]).sum(1).tolist()}")
     lib.stbl_hb_close(dw)
+
+
+# ---- the experts of the FP8 release ----
+
+
+def fp8(x):
+    """x [n][k] as the products take it: for each 128 values the codes over their scale, and behind all codes the scales. (Bytes, and the scales)"""
+    b = x.reshape(len(x), -1, 128)
+    s = flush(np.abs(b).max(-1) * np.float32(1 / 448))
+    c = e4m3(b / np.maximum(s, np.float32(1e-12))[..., None])
+    return np.concatenate([c.reshape(len(x), -1), s.view(np.uint8).reshape(len(x), -1)], 1), s
+
+
+def fp8_inputs(n, k):
+    """Rows whose blocks have every kind of value: ordinary ones, with a scale of 1 also those in the middle of two codes, one value alone, none, and
+    values so small that the scale is not taken"""
+    x = floats(n, k, lo=-12, hi=4)
+    b = x.reshape(-1, 128)
+    codes = np.sort(np.abs(E4M3[np.isfinite(E4M3)]))
+    middle = (codes[1:] + codes[:-1]).astype(np.float32) / 2
+    b[1::6] = rng.choice(middle, b[1::6].shape) * rng.choice(np.float32([-1, 1]), b[1::6].shape)
+    b[1::6, 0] = 448
+    b[2::6, np.arange(128) != 77] = 0
+    b[3::6] = np.float32(-0.0)
+    b[4::6] *= np.float32(2.0**-40)
+    return x
+
+
+def test_fp8_quant():
+    for n, k in (1, 128), (3, 512), (40, 2048):
+        x, wide = fp8_inputs(n, k), room((n, 2 * k), np.uint8)
+        dx = dev((n, k + 7))
+        dx.np[:, :k] = x
+        want = wide.np.copy()
+        want[:, : k + k // 32], s = fp8(x)
+        lib.stbl_act_quant_b128(wide, k // 2, dx, k + 7, k, n, None)
+        sync()
+        same(f"act_quant_b128, {n} x {k}", wide, want)
+        say("  its bytes", lib.stbl_qa128_floats(k) * 4 == k + k // 32)
+        # (the codes are over a scale of at least 1e-12, and the scale beside them is the smaller one: as in the official code, such values shrink)
+        s = s.reshape(-1, 1).astype(np.float64)
+        b = x.reshape(-1, 128) * s / np.maximum(s, 1e-12)
+        near("  in double", E4M3[wide.np[:, :k]].reshape(-1, 128) * s, b, 1, np.maximum(np.abs(b) / 15.99, s / 1023 + 1e-300))
+
+
+def fp8_dots(w, ws, x, xs):
+    """[columns][rows]: the codes w [rows][k] and x [columns][k], a scale ws for each block of 128 x 128, and xs for 128 values. The products in a
+    block are added in pairs, those 8 apart first, then 4, 2, 1, 16, 32 and 64 apart; its sum times its scales goes to that of the blocks before it."""
+    t = np.zeros((len(x), len(w)), np.float32)
+    for b in range(w.shape[1] // 128):
+        p = (E4M3[x[:, None, b * 128 : b * 128 + 128]] * E4M3[w[None, :, b * 128 : b * 128 + 128]]).reshape(t.shape + (8, 16))
+        for o in 8, 4, 2, 1:
+            p = p[..., :o] + p[..., o:]
+        p = p[..., 0]
+        for _ in range(3):
+            p = p[..., ::2] + p[..., 1::2]
+        t = fma(flush(p[..., 0] * xs[:, b, None]), ws[np.arange(len(w)) // 128, b], t)
+    return t
+
+
+def fp8_codes(*shape, lo, hi):
+    """Random codes of both signs, whose magnitudes are those of the codes from lo to hi"""
+    return rng.integers(lo, hi + 1, shape, np.uint8) | rng.choice(np.uint8([0, 0x80]), shape)
+
+
+def test_fp8_experts():
+    """The products of several experts with their own columns, which lie anywhere. In each block 16 large products cancel each other in pairs, and in
+    every other row and column the second half of the blocks takes away what the first one adds: what is left shows the order of the additions, and
+    each fma."""
+    for r, k, cols in (512, 2048, (1,) * 16), (2048, 512, (3, 1, 8, 0, 2, 5, 4, 7, 6, 1, 1, 8, 2, 1, 3, 1)), (128, 512, (8, 2, 8)), (256, 1024, (4,) * 20):
+        n, blocks, first = sum(cols), k // 128, np.cumsum((0,) + cols).tolist()
+        x, xs = fp8_codes(n, k, lo=0, hi=0x27), np.exp2(rng.uniform(-10, -4, (n, blocks))).astype(np.float32)
+        w = [fp8_codes(r, k, lo=0, hi=0x27) for _ in cols]
+        ws = [np.exp2(rng.uniform(-14, -8, (r // 128, blocks))).astype(np.float32) for _ in cols]
+        for b in range(blocks):
+            at = rng.permutation(128)[:16] + b * 128
+            for m, minus in (x, 0), *((m, 0x80) for m in w):
+                m[:, at] = fp8_codes(len(m), 16, lo=0x68, hi=0x7E)  # (from 64 to 448, and the others are below 1/4)
+                m[:, at[8:]] = m[:, at[:8]] ^ minus
+        x[1::2, k // 2 :], xs[1::2, blocks // 2 :] = x[1::2, : k // 2], xs[1::2, : blocks // 2]
+        for m, s in zip(w, ws):
+            m[1::2, k // 2 :], s[:, blocks // 2 :] = m[1::2, : k // 2] ^ 0x80, s[:, : blocks // 2]
+        at_x, at_y = rng.permutation(n).tolist(), rng.permutation(n).tolist()
+        dw, dx = [dev(np.concatenate([m.reshape(-1), s.reshape(-1).view(np.uint8)])) for m, s in zip(w, ws)], dev((n, k + k // 32 + 12), np.uint8)
+        dx.np[at_x, :k], dx.np[at_x, k : k + k // 32] = x, xs.view(np.uint8).reshape(n, -1)
+        X, Y = ((ctypes.c_void_p * (8 * len(cols)))() for _ in range(2))
+        products = np.concatenate([fp8_dots(m, s, x[a : a + c], xs[a : a + c]) for m, s, a, c in zip(w, ws, first, cols) if c])
+        for rounded in 1, 0:
+            y = room((n, r + 3))
+            want = y.np.copy()
+            want[at_y, :r] = bf16r(products) if rounded else products
+            for j, c in enumerate(cols):
+                for i in range(c):
+                    X[8 * j + i], Y[8 * j + i] = dx.at(at_x[first[j] + i]), y.at(at_y[first[j] + i])
+            W, N = (ctypes.c_void_p * len(cols))(*(m.ptr for m in dw)), (ctypes.c_int * len(cols))(*cols)
+            took = lib.stbl_gemv_fp8b_cols(W, N, X, Y, len(cols), r, k, rounded, 0, None)
+            sync()
+            same(f"gemv_fp8b_cols, {len(cols)} experts of {r} x {k}, {n} columns{', rounded to BF16' if rounded else ''}", y, want)
+            say("  it took them", took == 1)
+        c = cols[0]
+        a, b = E4M3[x[:c]] * np.repeat(xs[:c], 128, 1).astype(np.float64), E4M3[w[0]] * np.repeat(np.repeat(ws[0], 128, 0), 128, 1).astype(np.float64)
+        near("  in double", y.np[at_y[:c], :r], a @ b.T, 1, (blocks + 9) * 2.0**-24 * (np.abs(a) @ np.abs(b).T))
+
+
+def test_fp8_swiglu():
+    for n, k, ld, limit in (255, 256, 256, np.inf), (3, 512, 515, np.inf), (40, 128, 130, 1.5):
+        g, u, mid = values(n, ld, lo=-8, hi=5), values(n, ld, lo=-8, hi=5), room((n, 4 * ld), np.uint8)
+        if n == 255:
+            g[:], u[:] = FINITE.reshape(n, k), values(n, k, lo=-8, hi=0)
+        want, lim = mid.np.copy(), np.float32(limit)
+        lib.stbl_glm_swiglu_q(mid, dev(g), dev(u), ld, n, k, limit, None)
+        sync()
+        g, u = np.minimum(g[:, :k], lim), np.clip(u[:, :k], -lim, lim)
+        y = bf16r(flush(bf16r(silu(g)) * u))
+        want[:, : k + k // 32] = fp8(y)[0]
+        same(f"glm_swiglu_q, {n} x {k}{f', within {limit}' if limit < 9 else ''}", mid, want)
 
 
 if __name__ == "__main__":

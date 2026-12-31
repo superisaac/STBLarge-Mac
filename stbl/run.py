@@ -45,7 +45,7 @@ def use_model(path):
     global CKPT
     CKPT = os.path.expanduser(path)
     name = os.path.basename(os.path.abspath(CKPT))  # a model's own directory name names its repo
-    each = [x for v in model_registry.MODELS.values() for x in v.get("variants", [v])]  # a model.json's checkpoints
+    each = [x for t in model_registry.MODELS for x in model_registry.variants(t)]  # a model.json's checkpoints
     repos = [x["repo"] for x in each if os.path.basename(os.path.expanduser(x["dir"])) == name] or [x["repo"] for x in each]
     # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
     if not os.path.isfile(os.path.join(CKPT, "config.json")) and not model_registry.ckpt_native.is_native(CKPT):
@@ -57,7 +57,7 @@ def use_model(path):
         try:
             repos = [model_registry.entry(t, CKPT)["repo"]]
         except SystemExit:
-            repos = [x["repo"] for x in model_registry.MODELS[t].get("variants", [])]
+            repos = [x["repo"] for x in model_registry.variants(t)]
         sys.exit(f"stblarge: {CKPT} lacks {', '.join(miss)}, which its model's chat format reads: copy "
                  f"{'it' if len(miss) == 1 else 'them'} from where the checkpoint came from (from Hugging Face: hf download "
                  f"{' or '.join(repos)} {' '.join(miss)} --local-dir {CKPT})")

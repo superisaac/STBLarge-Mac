@@ -276,4 +276,9 @@ struct QwState : RecipeState {
     // the sequence's images (vision.h stbl_qv_mm_*; null: none ever registered for this model), looked up at each forward's start
     // (begin, pf_begin): their 3-D RoPE rows (qw_cs) and the features in place of their placeholders' embeddings
     QvMm *mm = nullptr;  // (last: the members before it keep their offsets)
+#ifdef __APPLE__
+    // Qwen4-35B-A3B's FP8 release (docs/qwen4-metal.md, step 7): its kind is kBf16, for all but two things in it are the BF16 release's. The
+    // routed experts are in FP8 (experts_fp8.cu), and so are the n-gram rows, with one scale for the table (QwLayer::ng_scale2).
+    bool fp8 = false;
+#endif
 };

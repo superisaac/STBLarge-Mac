@@ -42,6 +42,9 @@ const char *qw_conc_refuse(stbl_model *m) {
     // (the BF16 checkpoint's stall-time guess is on by default: a batched forward makes none, core/conc.cu)
     if (s.kind == QwKind::kNvfp4 && m->recipe->guesses()) return "qwen4_exp: batched forwards do not go with the stall-time guess (STBL_SPEC_PF)";
     if (s.lens) return "qwen4_exp: batched forwards do not go with the look-ahead lens (STBL_LENS)";
+#ifdef __APPLE__
+    if (s.fp8) return "qwen4_moe: no batched forwards with the FP8 release yet";
+#endif
     if (s.kind != QwKind::kNvfp4) return nullptr;  // the BF16 checkpoint: experts resident or from the drive alike
     size_t want = 0;
     for (const ExpertGroup &g : m->xg)

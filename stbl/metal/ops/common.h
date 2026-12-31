@@ -100,3 +100,12 @@ inline uint e4m3_code(float v) {
     const uint u = as_type<uint>(v), a = u & 0x7fffffffu;
     return (a < 0x3c800000u ? uint(fabs(v) * 512.f) : (a >> 20) - 960u) | (u >> 24 & 0x80u);
 }
+// The FP8 activations with a scale for each block of 128 values: CUDA's helpers in their default form, whose scale is a product with 1 / 448.
+inline float fp8_act_scale(float amax) { return amax * (1.f / 448.f); }
+inline uint fp8_act_code(float a, float s) { return e4m3_code(e4m3_round(clamp(a / max(s, 1e-12f), -448.f, 448.f))); }
+// A warp's block, of which each lane has 4 values: their codes, the first one's in the lowest byte, and the block's scale
+inline uint fp8_act_codes(float4 v, thread float &s) {
+    const float4 a = fabs(v);
+    s = fp8_act_scale(warp_max(max(max(a.x, a.y), max(a.z, a.w))));
+    return fp8_act_code(v.x, s) | fp8_act_code(v.y, s) << 8 | fp8_act_code(v.z, s) << 16 | fp8_act_code(v.w, s) << 24;
+}

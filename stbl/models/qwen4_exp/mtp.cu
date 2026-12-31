@@ -850,9 +850,15 @@ std::unique_ptr<Drafter> qw_mtp_make(stbl_model *m, const CkptMeta &g, uint64_t 
                         "%.3f GB (the main model untouched)\n", mx8_bytes / 1e9, mx8_bytes / 2 * (1 + 1.0 / 32) / 1e9);
     d->moe.bias_h.assign(c.experts, 0.f);
     const bool q4 = s.kind == QwKind::kNvfp4;
+#ifdef __APPLE__
+    const uint64_t bytes = q4 ? qw_layout_nvfp4(m, y + "mlp.experts.", c.experts, true, d->moe.xs)
+                              : (s.fp8 ? qw_layout_fp8 : qw_layout_bf16)(m, y + "mlp.experts.", c.experts, d->moe.xs);
+    d->moe.xop = q4 ? &kQwXopW4a16 : s.fp8 ? &kQwXopFp8 : &kQwXopBf16;
+#else
     const uint64_t bytes = q4 ? qw_layout_nvfp4(m, y + "mlp.experts.", c.experts, true, d->moe.xs)
                               : qw_layout_bf16(m, y + "mlp.experts.", c.experts, d->moe.xs);
     d->moe.xop = q4 ? &kQwXopW4a16 : &kQwXopBf16;
+#endif
     if (bytes > slot) throw std::runtime_error("mtp: experts larger than the cache slot");
     d->alloc(m);
     return d;

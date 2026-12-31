@@ -166,6 +166,9 @@ void qw_ple(stbl_model *m, const QwLayer &W, float *X, int n, int pos0, const ui
     } else {
         CK(cudaMemcpyAsync(dev, stage, n * per * s.ng_row, cudaMemcpyHostToDevice, m->st));
         if (s.kind == QwKind::kNvfp4) stbl_qw_ngram_nvfp4(e, (const uint8_t *)dev, W.ng_scale2, n, m->st);
+#ifdef __APPLE__
+        else if (s.fp8) stbl_qw_ngram_fp8(e, (const uint8_t *)dev, W.ng_scale2, n, (int)D, m->st);
+#endif
         else stbl_qw_ngram_bf16(e, (const uint16_t *)dev, n, (int)D, m->st);
     }
     qw_lin(m, W.key, key, e, D, n, role, ws);

@@ -755,8 +755,8 @@ stbl/metal/
   ops/row.h              the loads and stores of a block that works on a row of values
   ops/argmax.h           the merges of the argmaxes
   ops/*.metal, ops/*.mm  shared kernels and their launchers, the C functions of stbl/ops/*.cu: act_quant, argmax, bw_probe,
-                         draft_screen, embed, expert_cols, gemv_mx6, gemv_n, head_bf16, head_screen, moe_sum_w, router_sigmoid,
-                         router_softmax, swiglu_bf16;
+                         draft_screen, embed, expert_cols, gemv_fp8_b128, gemv_mx6, gemv_n, head_bf16, head_screen, moe_sum_w,
+                         router_sigmoid, router_softmax, swiglu_bf16;
                          and the kernels of core/leaf.cu and core/sample.cu
   gen_stubs.sh           makes a function that throws for each entry point without a Metal version
   canary.metal           the kernels that check the compiler flags and the threads of a quad-group
@@ -771,6 +771,8 @@ stbl/models/qwen4_exp/
   kernels_hc.*, kernels_misc.*, kernels_gdn.*, kernels_qsa.*, kernels_ple.*, kernels_bf16x.*, kernels_nvfp4.*, kq_dense_dev.h
                          Qwen4-35B-A3B's kernels so far (docs/qwen4-metal.md), and what they share
   kernels_off.mm         what needs no kernel for this model
+stbl/models/glm5_next/
+  kernels_misc.*         the activation of its FP8 experts, which Qwen4-35B-A3B's use too
 stbl/Makefile            one branch for Darwin; the rules for Linux are not touched
 stbl/backends.py         the table of backends: CUDA, Metal
 stbl/doctor.py, serve.py, vision_mem.py

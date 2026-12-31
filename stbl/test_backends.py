@@ -318,7 +318,9 @@ check("doctor on macOS without one: exit 2, nothing checked", code == 2 and r ==
 keep = backends.SYSTEM
 backends.BACKENDS[:] = [CUDA, dict(MTL, models=("deepseek_v41", "qwen4_moe"), lacks={"qwen4_moe": ("drafts", "images")})]
 for backends.SYSTEM, t, what, want in (("Darwin", "qwen4_moe", "drafts", "Metal"), ("Darwin", "qwen4_moe", "copies", None),
-                                       ("Darwin", "deepseek_v41", "drafts", None), ("Linux", "qwen4_moe", "drafts", None)):
+                                       ("Darwin", "deepseek_v41", "drafts", None), ("Linux", "qwen4_moe", "drafts", None),
+                                       ("Linux", "qwen4_moe", "fp8", "CUDA"), ("Darwin", "qwen4_moe", "fp8", None),
+                                       ("Linux", "qwen4_moe", None, None)):
     check(f"lacks({t}, {what}) on {backends.SYSTEM}: {want}", backends.lacks(t, what) == want, backends.lacks(t, what))
 backends.BACKENDS[:], backends.SYSTEM = [CUDA], keep
 
@@ -328,7 +330,7 @@ for b in backends.BACKENDS:
     check(f"row {b['name']}: every field", need <= set(b) and callable(b["probe"]) and callable(b["doctor"]), sorted(set(b)))
     want = "libstbl.so" if b["name"] == "cuda" else f"libstbl-{b['name']}" + (".dylib" if b["system"] == "Darwin" else ".so")
     check(f"row {b['name']}: its library is stbl/{want}", b["lib"] == want, b["lib"])
-    check(f"row {b['name']}: what it lacks, of models that it runs", all(t in (b["models"] or [t]) and set(x) <= {"drafts", "images", "copies", "parallel"}
+    check(f"row {b['name']}: what it lacks, of models that it runs", all(t in (b["models"] or [t]) and set(x) <= {"drafts", "images", "copies", "parallel", "fp8"}
                                                                         for t, x in b.get("lacks", {}).items()), b.get("lacks"))
 if backends.SYSTEM == "Darwin":
     check("Metal's probe: an Apple chip with macOS 15 or later", backends.metal("Apple M1", "15.0") == (True, "Apple M1")

@@ -22,6 +22,9 @@
 #include "ngram.cu"
 #include "experts_nvfp4.cu"
 #include "experts_bf16.cu"
+#ifdef __APPLE__
+#include "experts_fp8.cu"
+#endif
 #elif STBL_MODEL_PART == STBL_PART_REGISTRY
 {"qwen4_exp", "Qwen4ExpForConditionalGeneration", qwen4_exp_recipe},
 #elif STBL_MODEL_PART == STBL_PART_PREFILL
@@ -29,6 +32,9 @@
 #include "prefill.cu"
 #include "experts_nvfp4_pf.cu"
 #include "experts_bf16_pf.cu"
+#ifdef __APPLE__
+#include "experts_fp8_pf.cu"
+#endif
 #include "mtp.cu"
 #elif STBL_MODEL_PART == STBL_PART_CONC
 #include "conc.cu"

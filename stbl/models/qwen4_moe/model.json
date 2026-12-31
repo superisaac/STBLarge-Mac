@@ -34,6 +34,11 @@
                 "model.language_model.layers.{L}.attn_hyper_connection.input_mix_weight_up.weight",
                 "model.language_model.layers.{L}.mlp_hyper_connection.input_mix_weight_up.weight",
                 "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight"]}
-     ]}
+     ]},
+    {"quant_method": "fp8",
+     "dir": "~/models/Qwen4-35B-A3B-FP8",
+     "repo": "Qwen/Qwen4-35B-A3B-FP8",
+     "revision": "96ea0a8503cae69ab63ba4710bce595e50d2998e",
+     "download": "about 60 GB"}
   ]
 }

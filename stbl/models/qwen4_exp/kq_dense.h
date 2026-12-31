@@ -153,6 +153,10 @@ void stbl_qw_ple(float *X, float *key, const float *val, const uint16_t *knorm, 
 // (A leaf, lc / lp as the QSA entries take them: its convolution's own tap reads ring row (pos0 + lc) % R, where its U went.)
 // B line: n positions' 16 rows of dim / 16 BF16 values (rows [n][16][dim / 16], device) into e [n][dim].
 void stbl_qw_ngram_bf16(float *e, const uint16_t *rows, int n, int dim, cudaStream_t st);
+#ifdef __APPLE__
+// The FP8 release's rows, E4M3 codes [n][16][dim / 16]: e = bf16(value * scale), as Transformers' FP8Embedding (kernels_ple.mm)
+void stbl_qw_ngram_fp8(float *e, const uint8_t *rows, float scale, int n, int dim, cudaStream_t st);
+#endif
 
 // ---- misc (kernels_misc.cu)
 // The embeddings of n <= 8 positions in one launch (STBL_QW_EMBED1), bit for bit n calls of the core's stbl_embed(h + j hc dim,

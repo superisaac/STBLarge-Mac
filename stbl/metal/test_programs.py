@@ -34,6 +34,7 @@ def main():
 
                 small_model.make(os.path.join(d, "nemochonk"))
                 small_qwen.make(os.path.join(d, "qwen"))
+                small_qwen.make(os.path.join(d, "qwen-fp8"), fp8=True)
             r = subprocess.run([os.path.join(STBL, "build", "metal", f"test_{n}"), d], stderr=subprocess.PIPE, text=True, errors="replace")
         if r.returncode:
             print(r.stderr[-4000:], file=sys.stderr)

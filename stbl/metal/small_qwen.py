@@ -1,17 +1,19 @@
 """A small checkpoint for the tests of Qwen4-35B-A3B (docs/qwen4-metal.md, step 2): its layers in their official shapes, with random
 weights, but five of them, few tokens and a small n-gram table, and the draft head's layer. It has the files of the BF16 release that the
-engine and the reference (ref/run_ref_qwen4_moe.py) read: config.json, the shards and their index, and a tokenizer of the release's form.
+engine and the reference (ref/run_ref_qwen4_moe.py) read: config.json, the shards and their index, and a tokenizer of the release's form. Or
+those of the FP8 release, in which the experts and the n-gram table are in FP8, and all else is BF16.
 
     python3 stbl/metal/small_qwen.py DIR       files of 10.4 GB that take 2.4 GB of the drive; needs numpy and a drive with APFS
+    python3 stbl/metal/small_qwen.py DIR fp8   files of 5.6 GB that take 1.6 GB
 
     import small_qwen
-    small_qwen.make(DIR, pattern="LNLSL", vocab=12288, seed=1)
+    small_qwen.make(DIR, pattern="LNLSL", vocab=12288, seed=1, fp8=False)
     small_qwen.cut(DIR, TO, layers)            the same without the layers from this one on: links to its files
 
 pattern: a letter for each layer. L has linear attention, S sparse attention, and N linear attention and before it the n-gram rows; the
-engine takes one N, and not as the first layer. A layer has 256 experts, no fewer, for the engine takes no other number: 1.5 GiB. To save
-space each layer's experts are in a clone of the first one's file, of which APFS stores only what differs: 8 KiB of every expert, so that no
-two are alike.
+engine takes one N, and not as the first layer. A layer has 256 experts, no fewer, for the engine takes no other number: 1.5 GiB, and half
+of it in FP8. To save space each layer's experts are in a clone of the first one's file, of which APFS stores only what differs: 4 KiB of
+every matrix, so that no two are alike.
 """
 import ctypes
 import json
@@ -100,59 +102,91 @@ def primes(n, count):
     return [p for p in range(n, 2 * n) if all(p % q for q in range(2, math.isqrt(p) + 1))][:count]
 
 
+def e4m3(x):
+    """The codes of the E4M3 values nearest to x, which are at most 448"""
+    code = np.arange(127)
+    value = np.where(code < 8, code / 512, (8 + (code & 7)) * np.exp2((code >> 3) - 10.0))
+    return (np.searchsorted((value[1:] + value[:-1]) / 2, np.abs(x)) | np.where(x < 0, 128, 0)).astype(np.uint8)
+
+
 class Experts:
-    """The files of the layers' experts, whose two matrices are one tensor each for all of them, as in the release"""
+    """The files of the layers' experts. In the BF16 release two tensors have the matrices of them all, and in the FP8 release each matrix is a
+    tensor, whose scales, one for a block of 128 x 128, are in another one, in front of all matrices."""
 
-    HEAD = 1000  # bytes before the tensors, for names of any layer. The release's experts do not begin at a multiple of 4 KiB either
-    MATRICES = ("down_proj", D, INTER, -2), ("gate_up_proj", 2 * INTER, D, -4)  # rows, columns, and the values are between +-2^this
+    def __init__(self, g, fp8):
+        self.g, self.first, r = g, None, np.arange(1 << 16)
+        # an expert's matrices, in the files' order: rows, columns, and the values are between +-2^top
+        inputs = (("gate_proj", INTER, D, -4), ("up_proj", INTER, D, -4)) if fp8 else (("gate_up_proj", 2 * INTER, D, -4),)
+        self.matrices = ("down_proj", D, INTER, -2), *inputs
+        # bytes before the tensors, for names of any layer. The releases' experts do not begin at a multiple of 4 KiB either
+        self.fp8, self.head = fp8, 300000 if fp8 else 1000
+        if fp8:  # a random code, whose values are spread evenly up to +-448; the scales make them smaller
+            self.values = dict.fromkeys((-2, -4), e4m3((r - 32767.5) * (448 / 32767.5)))
+        else:  # a random BF16 value: 1 bit for the sign, 7 for the mantissa, and of the other 8 the zeros in front lower the exponent, which
+            zeros = 8 - np.ceil(np.log2((r >> 7 & 255) + 1)).astype(int)  # spreads the values evenly
+            self.values = {top: (r & 0x807F | 126 + top - zeros << 7).astype(np.uint16) for top in (-2, -4)}
 
-    def __init__(self, g):
-        self.g, self.first = g, None
-        r = np.arange(1 << 16)  # a random BF16 value: 1 bit for the sign, 7 for the mantissa, and of the other 8 the zeros in front lower
-        zeros = 8 - np.ceil(np.log2((r >> 7 & 255) + 1)).astype(int)  # the exponent, which spreads the values evenly
-        self.values = {top: (r & 0x807F | 126 + top - zeros << 7).astype(np.uint16) for _, _, _, top in self.MATRICES}
+    def random(self, size, top):
+        """`size` bytes of values"""
+        v = self.values[top]
+        return v[np.frombuffer(self.g.bytes(size // v.itemsize * 2), np.uint16)].data
 
-    def random(self, n, top):
-        return self.values[top][np.frombuffer(self.g.bytes(2 * n), np.uint16)].data
+    def tensors(self, at):
+        """The header's entries for the layer whose names begin with `at`, and where in the file each expert's matrices are: (begin, end, top)"""
+        head, where, end = {}, [], 0
 
-    def head(self, at):
-        head, end = {}, 0
-        for name, rows, k, _ in self.MATRICES:
-            head[at + name] = {"dtype": "BF16", "shape": [EXPERTS, rows, k], "data_offsets": [end, end + 2 * EXPERTS * rows * k]}
-            end += 2 * EXPERTS * rows * k
-        return (self.HEAD - 8).to_bytes(8, "little") + json.dumps(head).encode().ljust(self.HEAD - 8), list(head)
+        def tensor(name, kind, size, *shape):
+            nonlocal end
+            head[at + name] = {"dtype": kind, "shape": shape, "data_offsets": [end, end + size * math.prod(shape)]}
+            end += size * math.prod(shape)
+            return end
+
+        if self.fp8:
+            for e in range(EXPERTS):
+                for name, rows, k, _ in self.matrices:
+                    tensor(f"{e}.{name}.weight_scale_inv", "F32", 4, rows // 128, k // 128)
+        for e in range(EXPERTS if self.fp8 else 1):
+            for name, rows, k, top in self.matrices:
+                if self.fp8:
+                    where.append((end, tensor(f"{e}.{name}.weight", "F8_E4M3", 1, rows, k), top))
+                else:
+                    begin = end
+                    tensor(name, "BF16", 2, EXPERTS, rows, k)
+                    where += [(b, b + 2 * rows * k, top) for b in range(begin, end, 2 * rows * k)]
+        return head, [(self.head + a, self.head + b, top) for a, b, top in where]
 
     def write(self, path, at):
         """The experts of the layer whose names begin with `at`; returns the tensors' names"""
-        head, names = self.head(at)
-        if self.first is None:
+        head, where = self.tensors(at)
+        text = json.dumps(head).encode()
+        assert len(text) <= self.head - 8
+        first = self.first is None
+        if first:
             self.first = path
-            with open(path, "wb") as f:
-                f.write(head)
-                for _, rows, k, top in self.MATRICES:
-                    for _ in range(EXPERTS):
-                        f.write(self.random(rows * k, top))
-            return names
-        if os.path.exists(path):
-            os.remove(path)
-        if ctypes.CDLL(None, use_errno=True).clonefile(os.fsencode(self.first), os.fsencode(path), 0):
-            raise OSError(ctypes.get_errno(), "cannot be a clone of the first layer's experts, which needs a drive with APFS", path)
+            open(path, "wb").close()
+        else:
+            if os.path.exists(path):
+                os.remove(path)
+            if ctypes.CDLL(None, use_errno=True).clonefile(os.fsencode(self.first), os.fsencode(path), 0):
+                raise OSError(ctypes.get_errno(), "cannot be a clone of the first layer's experts, which needs a drive with APFS", path)
         with open(path, "r+b") as f:
-            f.write(head)
-            start = self.HEAD
-            for _, rows, k, top in self.MATRICES:
-                for _ in range(EXPERTS):  # one of the file's blocks of 4 KiB that this expert has for itself
-                    end = start + 2 * rows * k
-                    f.seek(int(self.g.integers(-(-start // 4096), end // 4096)) * 4096)
-                    f.write(self.random(2048, top))
-                    start = end
-        return names
+            f.write((self.head - 8).to_bytes(8, "little") + text.ljust(self.head - 8))
+            if self.fp8:
+                top = np.repeat(np.exp2([m[3] for m in self.matrices]) / 448, 64)
+                f.write((top * self.g.uniform(0.5, 1, (EXPERTS, len(top)))).astype(np.float32).data)
+            for begin, end, top in where:
+                if not first:  # one of the file's blocks of 4 KiB that this matrix has for itself
+                    begin = int(self.g.integers(-(-begin // 4096), end // 4096)) * 4096
+                    end = begin + 4096
+                f.seek(begin)
+                f.write(self.random(end - begin, top))
+        return list(head)
 
 
-def make(d, pattern="LNLSL", vocab=12288, seed=1):
+def make(d, pattern="LNLSL", vocab=12288, seed=1, fp8=False):
     g, base = np.random.default_rng(seed), 20000
     os.makedirs(d, exist_ok=True)
-    where, files, count, shard, experts = {}, 0, 2 * len(pattern) + 4, None, Experts(g)
+    where, files, count, shard, experts, plain = {}, 0, 2 * len(pattern) + 4, None, Experts(g, fp8), []
 
     def path():
         nonlocal files
@@ -166,6 +200,7 @@ def make(d, pattern="LNLSL", vocab=12288, seed=1):
     def end():
         shard.close()
         where.update({name: os.path.basename(shard.path) for name in shard.head})
+        plain.extend(name.removesuffix(".weight") for name, t in shard.head.items() if t["dtype"] == "BF16" and len(t["shape"]) > 1)
 
     def vector(name, n, mean, dev):
         shard.put(name, bf16(mean + dev * g.standard_normal(n, np.float32)), "BF16")
@@ -211,9 +246,13 @@ def make(d, pattern="LNLSL", vocab=12288, seed=1):
         for name, v in (("layer_multipliers", [2 * int(x) + 1 for x in g.integers(0, 2**62 // vocab, 3)]),  # times a token below 2^63
                         ("ngram_heads_vocab_sizes", sizes), ("ngram_heads_offsets", np.cumsum([0] + sizes[:-1]))):
             shard.put(at + "ple_embedding." + name, np.array(v, np.int64), "I64")
-        rows = -(-sum(sizes) // 512) * 512 // PARTS
+        rows, table = -(-sum(sizes) // 512) * 512 // PARTS, at + "ple_embedding.ngram_embedding."
+        scale = 0.01123046875  # (a BF16 value)
+        if fp8:
+            shard.put(table + "weight_scale", bf16(np.float32([scale])), "BF16")
         for i in range(PARTS):
-            shard.put(at + f"ple_embedding.ngram_embedding.shard_{i}.weight", bf16(g.standard_normal((rows, D // HEADS), np.float32)), "BF16")
+            x = g.standard_normal((rows, D // HEADS), np.float32)
+            shard.put(table + f"shard_{i}.weight", *((e4m3(np.clip(x / scale, -448, 448)), "F8_E4M3") if fp8 else (bf16(x), "BF16")))
 
     def layer(at, kind):
         begin()
@@ -249,7 +288,12 @@ def make(d, pattern="LNLSL", vocab=12288, seed=1):
     residual("mtp.hyper_connection_mixer.", False)
     end()
     assert files == count
-    write(d, {"model.safetensors.index.json": {"metadata": {}, "weight_map": where}, "config.json": config(pattern, vocab, base), **tokenizer(vocab)})
+    c = config(pattern, vocab, base)
+    if fp8:
+        c["quantization_config"] = {
+            "quant_method": "fp8", "weight_per_tensor": False, "act_per_tensor": False, "activation_scheme": "dynamic", "weight_block_size": [128, 128],
+            "modules_to_not_convert": plain, "modules_to_convert": ["ple.ple_embedding.ngram_embedding"]}
+    write(d, {"model.safetensors.index.json": {"metadata": {}, "weight_map": where}, "config.json": c, **tokenizer(vocab)})
 
 
 def cut(d, to, layers):
@@ -266,6 +310,6 @@ def cut(d, to, layers):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ["fp8"]):
         sys.exit(__doc__)
-    make(sys.argv[1])
+    make(sys.argv[1], fp8=len(sys.argv) > 2)

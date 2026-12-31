@@ -1,13 +1,16 @@
-"""Official reference for Qwen4-35B-A3B in BF16 (Qwen/Qwen4-35B-A3B @ c93e56b), text only, on the CPU: the streams after every layer, the
-experts that each layer takes, and the logits.
+"""Official reference for Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B @ c93e56b, and in FP8 Qwen/Qwen4-35B-A3B-FP8 @ 96ea0a8), text only, on the CPU: the
+streams after every layer, the experts that each layer takes, and the logits.
 
 The arithmetic is Transformers' own (models/qwen4_moe/modeling_qwen4_moe.py as installed; written with 5.27.1): Qwen4MoeForCausalLM, built
 without weights and given the checkpoint's by name ("model.X" is the checkpoint's "model.language_model.X"). They are mapped from the files,
-so a forward reads the experts that it needs and no others. Two things are done here instead of there:
+so a forward reads the experts that it needs and no others. Some things are done here instead of there:
   - the n-gram table, one tensor to the model and 128 in the checkpoint, is read row by row;
   - the causal convolutions (causal_conv1d_fn and causal_conv1d_update), of which torch computes one in a quarter of a second on a CPU in
     BF16, however few the positions: here the same products are added in fp32, the oldest position's first, and rounded to BF16 once.
-    That gives torch's bits (stbl/metal/test_qwen_model.py).
+    That gives torch's bits (stbl/metal/test_qwen_model.py);
+  - the products of the FP8 release's experts. The modules are Transformers' (integrations/finegrained_fp8.py), but the kernel that they call
+    is for CUDA and XPU alone (kernels-community/finegrained-fp8, version 4). fp8_products does what its source says. That leaves open in which
+    order the 128 products of a block are added: here their sum is exact and rounded once.
 
 usage: run_ref_qwen4_moe.py OUT.npz --ckpt DIR --ids 1,2,3 [--step N] [--attn eager] [--backwards]
   OUT.npz: streams [layers][positions][8192] and logits [positions][vocab], BF16 values in fp32; experts and weights [layers][positions][8],
@@ -27,11 +30,14 @@ import types
 
 import numpy as np
 import torch
+from transformers import FineGrainedFP8Config
 from transformers.cache_utils import DynamicCache
+from transformers.integrations import finegrained_fp8 as F
 from transformers.models.qwen4_moe import configuration_qwen4_moe as C
 from transformers.models.qwen4_moe import modeling_qwen4_moe as M
 
-BF = torch.bfloat16
+BF, FP8 = torch.bfloat16, torch.float8_e4m3fn
+KINDS = {"BF16": (np.int16, BF), "I64": (np.int64, torch.int64), "F32": (np.float32, torch.float32), "F8_E4M3": (np.uint8, FP8)}
 
 
 def conv(x, weight, bias=None, activation=None, dilation=1, **_):
@@ -54,6 +60,35 @@ OFFICIAL = M.causal_conv1d_fn, M.causal_conv1d_update  # (for the test that comp
 M.causal_conv1d_fn, M.causal_conv1d_update = conv, conv_step
 
 
+def fp8_products(x, weight, scales, offsets, tokens_per_expert=None, block_size=None):
+    """matmul_grouped of the FP8 kernel: the rows of x [n][k], which are sorted by their experts and end at offsets[e] for expert e, with the
+    matrix of their expert, codes weight[e] [rows][k] and a scale for each block of 128 x 128"""
+    out, start = [], 0
+    for e, end in enumerate(offsets.tolist()):
+        if start == end:
+            continue
+        a = x[start:end].float().unflatten(-1, (-1, 128))
+        s = a.abs().amax(-1) / 448
+        a = (a / s.clamp(min=1e-12)[..., None]).to(FP8).double()
+        dots = torch.einsum("abk,wbk->baw", a, weight[e].double().unflatten(-1, (-1, 128))).float()  # (a sum of such products is exact in fp64)
+        y = 0
+        for dot, a_s, w_s in zip(dots, s.T, scales[e].repeat_interleave(128, 0).T):  # block after block
+            y = y + dot * a_s[:, None] * w_s
+        out.append(y.to(x.dtype))
+        start = end
+    return torch.cat(out)
+
+
+F._FINEGRAINED_FP8 = F.FineGrainedFP8(None, None, fp8_products)  # (what its loader would set)
+
+
+class Joined(list):
+    """A tensor of every expert, each from the tensors [expert][part] that the checkpoint has for it"""
+
+    def __getitem__(self, e):
+        return torch.cat(super().__getitem__(e))
+
+
 @contextlib.contextmanager
 def backwards():
     """The sums of the products and of the norms (Qwen4MoeTextRMSNorm) go from the last value to the first. Those of the experts' products, of the
@@ -68,15 +103,16 @@ def backwards():
 
 
 class Rows(torch.nn.Module):
-    """The n-gram table, from its parts"""
+    """The n-gram table, from its parts, and in FP8 its scale (FP8Embedding)"""
 
-    def __init__(self, parts):
+    def __init__(self, parts, scale=None):
         super().__init__()
-        self.parts, self.weight = parts, torch.empty(0)  # (its caller asks where the weight is)
+        self.parts, self.scale, self.weight = parts, scale, torch.empty(0)  # (its caller asks where the weight is)
 
     def forward(self, ids):
         n = len(self.parts[0])
-        return torch.stack([self.parts[i // n][i % n] for i in ids.flatten().tolist()]).view(*ids.shape, -1)
+        rows = torch.stack([self.parts[i // n][i % n] for i in ids.flatten().tolist()]).view(*ids.shape, -1)
+        return rows if self.scale is None else rows.to(self.scale.dtype) * self.scale
 
 
 def mapped(path):
@@ -86,9 +122,8 @@ def mapped(path):
         head = json.loads(f.read(n))
     head.pop("__metadata__", None)
     for name, t in head.items():
-        kind = {"BF16": np.int16, "I64": np.int64}[t["dtype"]]
-        x = torch.from_numpy(np.memmap(path, kind, "c", 8 + n + t["data_offsets"][0], tuple(t["shape"])))
-        yield name, x.view(BF) if kind is np.int16 else x
+        kind, as_ = KINDS[t["dtype"]]
+        yield name, torch.from_numpy(np.memmap(path, kind, "c", 8 + n + t["data_offsets"][0], tuple(t["shape"]))).view(as_)
 
 
 class Model:
@@ -96,17 +131,30 @@ class Model:
         with open(os.path.join(ckpt, "model.safetensors.index.json"), encoding="utf-8") as f:
             shards = sorted(set(json.load(f)["weight_map"].values()))
         have = dict(itertools.chain.from_iterable(mapped(os.path.join(ckpt, s)) for s in shards))
-        self.cfg = C.Qwen4MoeConfig.from_pretrained(ckpt).text_config
+        whole = C.Qwen4MoeConfig.from_pretrained(ckpt)
+        self.cfg = whole.text_config
         self.cfg._attn_implementation = attn
         torch.set_default_dtype(BF)
         with torch.device("meta"):
             net = self.net = M.Qwen4MoeForCausalLM(self.cfg).eval()
         torch.set_default_dtype(torch.float32)
         net.model.rotary_emb = M.Qwen4MoeTextRotaryEmbedding(self.cfg)
+        fp8 = getattr(whole, "quantization_config", None)
+        if fp8:
+            skip = [name.replace("model.language_model.", "model.", 1) for name in fp8["modules_to_not_convert"]]
+            F.replace_with_fp8_linear(net, skip, FineGrainedFP8Config(**fp8), pre_quantized=True)
         for name, mod in list(net.named_modules()):
+            at = name.replace("model.", "model.language_model.", 1) + "."
             if isinstance(mod, M.Qwen4MoeTextNGramEmbedding):
-                table = name.replace("model.", "model.language_model.", 1) + ".ngram_embedding.shard_{}.weight"
-                mod.ngram_embedding = Rows([have[table.format(i)] for i in range(self.cfg.split_ngram_parts)])
+                table = at + "ngram_embedding."
+                parts = [have[table + f"shard_{i}.weight"] for i in range(self.cfg.split_ngram_parts)]
+                mod.ngram_embedding = Rows(parts, have[table + "weight_scale"] if fp8 else None)
+            if isinstance(mod, F.FP8Experts):
+                mod.config._experts_implementation = "grouped_mm"
+                for to, names in ("gate_up_proj", ("gate_proj", "up_proj")), ("down_proj", ("down_proj",)):
+                    for ending, kind in ("", "weight"), ("_scale_inv", "weight_scale_inv"):
+                        delattr(mod, to + ending)
+                        setattr(mod, to + ending, Joined([have[f"{at}{e}.{x}.{kind}"] for x in names] for e in range(mod.num_experts)))
         net.load_state_dict({k: have[k.replace("model.", "model.language_model.", 1) if k.startswith("model.") else k] for k in net.state_dict()},
                             assign=True)
 

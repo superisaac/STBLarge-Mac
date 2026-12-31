@@ -10,7 +10,7 @@ BACKENDS is the table, one row a backend, in the order they are tried (CUDA, HIP
   device  what it runs on, as the messages name it
   models  the model_types it runs (stbl/models/<model_type>/), or None for every one
   lacks   optional, {model_type: what it does not have yet for a model that it runs}: "drafts" (the draft head), "images",
-          "copies" (model.json's "convert") or "parallel" (serve --parallel above 1)
+          "copies" (model.json's "convert"), "parallel" (serve --parallel above 1) or a checkpoint format, by its quant_method ("fp8")
   probe   () -> (found, detail): whether such a device is here, without starting a GPU runtime in this process (a separate
           program such as nvidia-smi, or the driver's files), within seconds; detail names the device, else why none was found
   doctor  (doctor.Doctor) -> None: stblarge doctor's GPU line and the checks this kind of machine needs
@@ -106,7 +106,8 @@ def _metal_doctor(d):
 
 BACKENDS = [
     {"name": "cuda", "label": "CUDA", "system": "Linux", "lib": "libstbl.so", "build": "make -C {stbl}", "device": "NVIDIA GPU",
-     "models": None, "probe": nvidia, "doctor": lambda d: d.gpu(), "hint": nvcc_hint},
+     "models": None, "probe": nvidia, "doctor": lambda d: d.gpu(), "hint": nvcc_hint,
+     "lacks": {"qwen4_moe": ("fp8",)}},  # docs/qwen4-metal.md, step 7
     # macOS (Apple Silicon) Metal backend: docs/metal.md. Phase 1 step 1.1 adds the row; step 1.2
     # replaces _metal_doctor with the full macOS checks.
     {"name": "metal", "label": "Metal", "system": "Darwin", "lib": "libstbl-metal.dylib",
