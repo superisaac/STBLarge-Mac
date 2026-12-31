@@ -9,13 +9,16 @@ so a forward reads the experts that it needs and no others. Two things are done 
     BF16, however few the positions: here the same products are added in fp32, the oldest position's first, and rounded to BF16 once.
     That gives torch's bits (stbl/metal/test_qwen_model.py).
 
-usage: run_ref_qwen4_moe.py OUT.npz --ckpt DIR --ids 1,2,3 [--step N] [--attn eager]
+usage: run_ref_qwen4_moe.py OUT.npz --ckpt DIR --ids 1,2,3 [--step N] [--attn eager] [--backwards]
   OUT.npz: streams [layers][positions][8192] and logits [positions][vocab], BF16 values in fp32; experts and weights [layers][positions][8],
     the best expert first; router [layers][positions][256], its logits.
   --step N: N positions in a forward and the cache in between, instead of all positions in one. The official code computes the linear
     attention of one position and that of several by different formulas, so this shows how far the reference is from itself.
+  --backwards: most of its sums go from the last value to the first. Their order is no part of the official code, for torch's libraries choose
+    it, so this shows how far from the reference another right implementation can be.
 """
 import argparse
+import contextlib
 import itertools
 import json
 import os
@@ -49,6 +52,19 @@ def conv_step(x, state, weight, bias=None, activation=None):
 
 OFFICIAL = M.causal_conv1d_fn, M.causal_conv1d_update  # (for the test that compares them with these)
 M.causal_conv1d_fn, M.causal_conv1d_update = conv, conv_step
+
+
+@contextlib.contextmanager
+def backwards():
+    """The sums of the products and of the norms (Qwen4MoeTextRMSNorm) go from the last value to the first. Those of the experts' products, of the
+    attention and of the gated norm stay as they are."""
+    linear, norm = torch.nn.functional.linear, M.Qwen4MoeTextRMSNorm._norm
+    torch.nn.functional.linear = lambda x, weight, bias=None: linear(x.flip(-1), weight.flip(-1), bias)
+    M.Qwen4MoeTextRMSNorm._norm = lambda self, x: norm(self, x.flip(-1)).flip(-1)
+    try:
+        yield
+    finally:
+        torch.nn.functional.linear, M.Qwen4MoeTextRMSNorm._norm = linear, norm
 
 
 class Rows(torch.nn.Module):
@@ -95,9 +111,9 @@ class Model:
                             assign=True)
 
     @torch.no_grad()
-    def run(self, tokens, step=0, streams=None):
+    def run(self, tokens, step=0, streams=None, back=False):
         """The outputs of the file's head for these tokens. streams [layers][positions][8192]: each layer starts from these of the layer before
-        it, and the logits are made from the last ones, so that what a layer's roundings change does not grow in the next ones."""
+        it, and the logits are made from the last ones, so that what a layer's roundings change does not grow in the next ones. back: --backwards."""
         layers, got, at = self.net.model.layers, types.SimpleNamespace(streams=[], experts=[], weights=[], router=[]), 0
 
         def begin(layer):
@@ -119,9 +135,10 @@ class Model:
             hooks += [x.register_forward_pre_hook(begin(i)) for i, x in enumerate([*layers, self.net.model.hyper_connection_mixer]) if i]
         logits, cache = [], DynamicCache(config=self.cfg)
         try:
-            for at in range(0, len(tokens), step or len(tokens)):
-                part = torch.tensor([tokens[at : at + (step or len(tokens))]])
-                logits.append(self.net(input_ids=part, cache=cache, use_cache=True).logits[0].float().numpy())
+            with backwards() if back else contextlib.nullcontext():
+                for at in range(0, len(tokens), step or len(tokens)):
+                    part = torch.tensor([tokens[at : at + (step or len(tokens))]])
+                    logits.append(self.net(input_ids=part, cache=cache, use_cache=True).logits[0].float().numpy())
         finally:
             for h in hooks:
                 h.remove()
@@ -138,8 +155,9 @@ def main():
     ap.add_argument("--ids", required=True)
     ap.add_argument("--step", type=int, default=0)
     ap.add_argument("--attn", default="sdpa", choices=["sdpa", "eager"])
+    ap.add_argument("--backwards", action="store_true")
     a = ap.parse_args()
-    np.savez(a.out, **vars(Model(a.ckpt, a.attn).run([int(t) for t in a.ids.split(",")], a.step)))
+    np.savez(a.out, **vars(Model(a.ckpt, a.attn).run([int(t) for t in a.ids.split(",")], a.step, back=a.backwards)))
 
 
 if __name__ == "__main__":
